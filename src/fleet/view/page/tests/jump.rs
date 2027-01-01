@@ -223,7 +223,7 @@ fn a_small_window_shows_the_same_when_it_is_drawn_again() {
 
 #[test]
 fn a_jump_away_from_a_prompt_and_back_allows_nothing() {
-    let mut f = fleet();
+    let mut f = asked::able();
     asked::at_prompts(&mut f, "images", &["p1"]);
     let mut p = asked::page_of(f, (104, 40));
     p.read_prompt(asked::install("p1"));

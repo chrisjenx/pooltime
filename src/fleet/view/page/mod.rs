@@ -32,7 +32,7 @@ use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
 use crate::fleet::list::levels::{Area, Level};
-use crate::fleet::list::Running;
+use crate::fleet::list::{Question, Running};
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
@@ -54,6 +54,8 @@ const GIVE_UP: Duration = Duration::from_secs(40);
 /// How long an answer is held, in which it can be changed; and one that can't be undone.
 const HOLD: Duration = Duration::from_secs(5);
 const HOLD_FOR_GOOD: Duration = Duration::from_secs(10);
+/// How long a question's row says that whoever asked has the answer, before it leaves.
+const LEAVES: Duration = Duration::from_secs(5);
 /// How long until one that couldn't be handed over is tried again.
 pub(super) const AGAIN: Duration = Duration::from_secs(5);
 /// An `enter` this soon after a question came up was meant for what was there before.
@@ -399,8 +401,15 @@ struct Page {
     came_up: Option<Instant>,
     /// When words came into the field by themselves.
     moved: Option<Instant>,
-    /// The questions on the page in their order: one that is over stays until the page is left.
+    /// The questions on the page in their order: one that ended without the owner stays until the page
+    /// is left, one that they answered leaves by itself ([`App::answers_leave`]).
     rows: Vec<Row>,
+    /// Since when the page shows that nothing is left to do for one.
+    leaving: HashMap<Key, Instant>,
+    /// The open question that has its answer from elsewhere since the last list, until that is dealt with.
+    elsewhere: Option<Key>,
+    /// When rows last left: a click may have been meant for what stood there before.
+    left: Option<Instant>,
     /// The changes that waited while it was open: one that is over stays too.
     changes: Vec<u64>,
     scripts: script::Scripts,
@@ -490,6 +499,9 @@ impl Page {
             came_up: None,
             moved: None,
             rows: Vec::new(),
+            leaving: HashMap::new(),
+            elsewhere: None,
+            left: None,
             changes: Vec::new(),
             scripts: script::Scripts::default(),
             behind: None,
@@ -514,6 +526,18 @@ impl Page {
             Some(Open::Question(k)) => Some(k),
             _ => None,
         }
+    }
+
+    /// The open question is over: only its row is left, with the cursor on it if that was in it.
+    fn close_question(&mut self) {
+        let Some(key) = self.open_question().cloned() else {
+            return;
+        };
+        if draw::open_of(&self.at) == self.open {
+            self.at = Spot::Question(key);
+            (self.digit, self.lifted) = (None, None);
+        }
+        self.open = None;
     }
 
     fn asks(&self, key: &Key) -> Option<&Asks> {
@@ -852,6 +876,18 @@ impl App {
                 p.words.set_as_written(&read);
                 let has = |h: &Held| matches!(h.state, HeldState::Sent(rev) if rev <= read.rev);
                 self.lists.held.retain(|h| h.list != id || !has(h));
+                // Answered elsewhere while it stands open here: that is no answer opened to change it.
+                let behind = p.behind.as_ref().and_then(|b| b.open.as_ref());
+                if let (Some(Open::Question(Key::Asked(n))), Some(was)) =
+                    (behind.or(p.open.as_ref()), &p.read)
+                {
+                    let q = |r: &Read, is: fn(&Question) -> bool| {
+                        r.whole.questions.get(n).is_some_and(is)
+                    };
+                    if q(was, Question::open) && q(&read, Question::unread) {
+                        p.elsewhere = Some(Key::Asked(*n));
+                    }
+                }
                 let was = p.read.replace(read);
                 let begins = self.setup_came(was.as_ref(), now);
                 self.page_sync();
@@ -913,7 +949,9 @@ impl App {
         };
         let over = |k: &Key| !self.can_change(k) && self.held(k).is_none() && !self.waits(k);
         // One that was answered elsewhere, or that nobody needs any more, says so in its row.
-        let closes = p.open_question().filter(|k| over(k)).cloned();
+        let closes = p.open_question();
+        let closes = closes.filter(|k| over(k) || p.elsewhere.as_ref() == Some(k));
+        let closes = closes.cloned();
         // What the owner was writing there goes on in the field.
         let mut kept: Vec<Key> = (p.words.own.iter())
             .filter(|(_, i)| !i.is_empty())
@@ -933,7 +971,8 @@ impl App {
         let gone: Vec<String> = p.words.asks.keys().filter(gone).cloned().collect();
         // Of another question only once that is in nobody's way.
         let quiet = p.words.field.is_empty() && (p.open_question().is_none() || closes.is_some());
-        let goes = |k: &Key| over(k) && (quiet || closes.as_ref() == Some(k));
+        let now = |k: &Key| closes.as_ref() == Some(k) || p.elsewhere.as_ref() == Some(k);
+        let goes = |k: &Key| now(k) || (over(k) && quiet);
         let mut lost: Vec<Key> = kept.into_iter().filter(goes).collect();
         lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
         let p = self.lists.page.as_mut().expect("it is open");
@@ -944,12 +983,14 @@ impl App {
             let own = key.and_then(|k| p.words.own.remove(&k)).map(|i| i.text);
             left.push(all_of(p.words.asks.remove(&id), own));
         }
-        if let Some(key) = closes {
-            if draw::open_of(&p.at) == p.open {
-                p.at = Spot::Question(key);
-                (p.digit, p.lifted) = (None, None);
+        if closes.is_some() {
+            p.close_question();
+        }
+        if let Some(key) = p.elsewhere.take().map(Open::Question) {
+            // It doesn't come back open from behind "What it decides".
+            if let Some(b) = p.behind.as_mut().filter(|b| b.open.as_ref() == Some(&key)) {
+                b.open = None;
             }
-            p.open = None;
         }
         for key in lost.iter().rev() {
             let own = p.words.own.remove(key).map(|i| i.text);
@@ -978,12 +1019,69 @@ impl App {
         self.prompt_follow();
     }
 
+    /// The questions that the owner has dealt with leave the page, each after its row said so for a while.
+    pub(super) fn answers_leave(&mut self, now: Instant) {
+        let Some(p) = &self.lists.page else {
+            return;
+        };
+        // Other rows are shown in their place.
+        if p.find.is_some() || p.behind.is_some() {
+            return;
+        }
+        let over = p.rows.iter().filter(|r| self.dealt_with(p, r));
+        let over: HashSet<Key> = over.map(|r| r.key.clone()).collect();
+        let p = self.lists.page.as_mut().expect("it is open");
+        p.leaving.retain(|k, _| over.contains(k));
+        for k in over {
+            p.leaving.entry(k).or_insert(now);
+        }
+        let goes = |since: &Instant| now.saturating_duration_since(*since) >= LEAVES;
+        let gone = p.leaving.iter().filter(|(_, since)| goes(since));
+        let gone: HashSet<Key> = gone.map(|(k, _)| k.clone()).collect();
+        if gone.is_empty() {
+            return;
+        }
+        p.rows.retain(|r| !gone.contains(&r.key));
+        p.leaving.retain(|k, _| !gone.contains(k));
+        // A cursor that was on one goes on from what stands there now ([`Page::step`]).
+        p.left = Some(now);
+    }
+
+    /// Whether nothing is left to do for the owner about `r`, nor to know: whoever asked has their answer.
+    fn dealt_with(&self, p: &Page, r: &Row) -> bool {
+        let Some(read) = &p.read else {
+            return false;
+        };
+        let wrote = p.words.own.get(&r.key).is_some_and(|i| !i.is_empty())
+            || p.asks(&r.key).is_some_and(|a| !a.written(false).is_empty());
+        let open = p.open_question() == Some(&r.key);
+        if wrote || open || self.waits(&r.key) || self.held(&r.key).is_some() {
+            return false;
+        }
+        let session = match &r.key {
+            Key::Asked(n) => return read.whole.questions.get(n).is_some_and(|q| q.taken()),
+            Key::Change(_) => return false,
+            Key::Prompt(_, id) if self.lists.prompts.contains_key(id) => return false,
+            Key::Session(s) | Key::Dialog(s, _) | Key::Prompt(s, _) => s,
+        };
+        if let Some((own, _)) = p.told.get(&r.key) {
+            return *own;
+        }
+        // It goes on, so somebody answered it there. Of one that ended or is away that isn't known.
+        let there = data::session(self, session).is_some_and(|s| s.offline_since.is_none());
+        there && data::alive(self, session) && read.closed_in(r).is_none()
+    }
+
     /// The first thing that can be done stands open, or under the cursor.
     fn page_begin(&mut self, now: Instant) {
         if !self.open_next(None, now) {
             // Nothing waits: there is room for what else is of interest, as long as the page is open.
             let p = self.lists.page.as_mut().expect("it is open");
-            p.quiet = p.rows.is_empty();
+            p.quiet = p.rows.iter().all(|r| match &r.key {
+                Key::Asked(n) => (p.read.as_ref())
+                    .is_some_and(|l| l.whole.questions.get(n).is_some_and(|q| q.unread())),
+                _ => false,
+            });
             if p.quiet {
                 p.unfolded.insert(Fold::NotStarted);
             }
@@ -1080,7 +1178,7 @@ impl App {
         self.lists.page.as_ref()?.read.as_ref()
     }
 
-    fn question(&self, n: u64) -> Option<&crate::fleet::list::Question> {
+    fn question(&self, n: u64) -> Option<&Question> {
         self.page_read()?.whole.questions.get(&n)
     }
 

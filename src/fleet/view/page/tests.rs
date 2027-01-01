@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 mod asked;
 mod jump;
+mod leaves;
 mod levels;
 mod scripts;
 pub(in crate::fleet::view) mod setup;
@@ -571,7 +572,8 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     now["questions"]["Q1"]["answer"] = json!({"picked": 3, "at": NOW, "source": "pressed"});
     p.come(&now);
     assert!(p.app.lists.held.is_empty());
-    p.has("✓ Show the delivery day in the cart like this?\n   No, leave it as it is");
+    p.has("✓ Show the delivery day in the cart like this?  ");
+    p.has("waits for the assistant\n   No, leave it as it is");
 }
 
 #[test]
@@ -655,7 +657,8 @@ fn a_question_that_is_settled_elsewhere_closes() {
     now["questions"]["Q1"]["taken_at"] = json!(NOW);
     p.come(&now);
     assert_eq!(p.page().at, Spot::Question(Key::Asked(1)));
-    p.has("❯✓ Show the delivery day in the cart like this?\n   Yes, but only on phones");
+    p.has("❯✓ Show the delivery day in the cart like this?  ");
+    p.has("the assistant has read it\n   Yes, but only on phones");
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
     now["rev"] = json!(7);

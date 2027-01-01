@@ -685,6 +685,10 @@ impl App {
                     return Action::None;
                 };
                 let p = self.page();
+                if within(p.left, now, TOO_SOON) {
+                    p.note("not done: the rows moved, click again", now);
+                    return Action::None;
+                }
                 p.digit = None;
                 // What is chosen already isn't sent by a click that takes a tick away.
                 if let Spot::Choice(k, n) = &spot {

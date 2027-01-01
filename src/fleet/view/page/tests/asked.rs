@@ -45,7 +45,7 @@ pub fn at_dialog(f: &mut Snapshot, name: &str, id: &str, text: &str, ago: u64) {
 }
 
 /// It goes on: nothing is open there any more.
-fn goes_on(f: &mut Snapshot, name: &str) {
+pub fn goes_on(f: &mut Snapshot, name: &str) {
     let i = &mut of(f, name).info;
     (i.state, i.status) = (SessionState::Working, Some(SessionStatus::Busy));
     (i.waiting_for, i.dialog, i.dialog_hook, i.asked) = (None, None, None, None);
