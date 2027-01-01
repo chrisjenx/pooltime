@@ -1190,3 +1190,144 @@ async fn what_alerts_is_what_the_page_says() {
         }
     }
 }
+
+/// What of `who` waits for the owner: by the list's page, and by every view of the session itself.
+async fn waits_of(rig: &Rig, who: &str) -> (Vec<String>, bool) {
+    // The second look has what the first one told the registry.
+    crate::fleet::server::lists::asking::see(&rig.state).await;
+    let lists = crate::fleet::server::lists::asking::see(&rig.state).await;
+    let snap = rig.state.registry().snapshot(Instant::now());
+    let open = (lists[0].whole).open("claude", "o/shop", &snap.sessions);
+    let its = open
+        .into_iter()
+        .filter(|o| o.session.as_deref() == Some(who));
+    let s = snap.sessions.iter().find(|s| s.info.is(who)).unwrap();
+    (its.map(|o| o.text).collect(), watch::needs_owner(s))
+}
+
+/// A session wrote to its assistant that its pictures are final, and its turn ended. Claude Code reads that
+/// as a question, and the assistant has asked the real one on its list: that is the only one.
+#[tokio::test]
+async fn what_a_session_wrote_is_no_question_beside_the_one_on_the_list() {
+    const WROTE: u64 = 1_000;
+    let drawn = |wrote: Option<u64>| SessionInfo {
+        needs: Some("answer the question about the pictures".into()),
+        activity: Some(crate::fleet::proto::Activity {
+            kind: crate::fleet::proto::ActivityKind::Idle,
+            since: wrote,
+            ..Default::default()
+        }),
+        ..session("drawn", SessionState::Blocked)
+    };
+    let about = |rig: &Rig, n: u64, more: Value| {
+        let mut q = json!({"text": "Like these three?", "kind": "look", "at": WROTE, "request": 1});
+        for (k, v) in more.as_object().unwrap() {
+            q[k] = v.clone();
+        }
+        rig.change(|_, l| {
+            l.questions.insert(n, serde_json::from_value(q).unwrap());
+        });
+    };
+    let answer = |at: u64| json!({"answer": {"picked": 1, "at": at, "source": "pressed"}});
+    // While its request is open its assistant answers it, whatever is on the list.
+    for more in [None, Some(json!({})), Some(answer(WROTE + 5))] {
+        let rig = Rig::new().await;
+        rig.request(1, "drawn", None);
+        if let Some(more) = more {
+            about(&rig, 1, more);
+        }
+        rig.report(vec![drawn(Some(WROTE))]);
+        assert_eq!(waits_of(&rig, "drawn").await.0, [""; 0]);
+    }
+    // Once that is closed, or the assistant rests, it is the owner's: but for what is asked on the list.
+    let none = json!(null);
+    let other = json!({"request": null});
+    let named = json!({"request": null, "session": "drawn"});
+    let elses = json!({"session": "other"});
+    let back = json!({"settled_at": WROTE + 5, "settled": "not needed"});
+    for (more, wrote, shows) in [
+        (none, Some(WROTE), true),
+        (json!({}), Some(WROTE), false),
+        (json!({}), None, false),
+        (answer(WROTE + 5), Some(WROTE), false),
+        // It wrote that after the answer, or nobody knows when.
+        (answer(WROTE - 5), Some(WROTE), true),
+        (answer(WROTE + 5), None, true),
+        (other, Some(WROTE), true),
+        (named, Some(WROTE), false),
+        (elses, Some(WROTE), true),
+        (back, Some(WROTE), true),
+    ] {
+        for paused in [false, true] {
+            let rig = Rig::new().await;
+            rig.request(1, "drawn", (!paused).then_some(5));
+            if more.is_object() {
+                about(&rig, 1, more.clone());
+            }
+            if paused {
+                rig.run(Running::Paused);
+            }
+            rig.report(vec![drawn(wrote)]);
+            let (rows, needs) = waits_of(&rig, "drawn").await;
+            let case = format!("{more} {wrote:?} paused: {paused}");
+            assert_eq!((rows.len(), needs), (shows.into(), shows), "{case}");
+        }
+    }
+    // Two are on it: whose question that is nobody can tell.
+    let rig = Rig::new().await;
+    rig.request(1, "drawn", Some(5));
+    rig.change(|_, l| {
+        let who = json!({"id": "other", "name": "other"});
+        let r = l.requests.get_mut(&1).unwrap();
+        r.who.push(serde_json::from_value(who).unwrap());
+    });
+    about(&rig, 1, json!({}));
+    rig.report(vec![drawn(Some(WROTE))]);
+    assert_eq!(waits_of(&rig, "drawn").await.0.len(), 1);
+    // A dialog and a permission prompt show, whatever the list says.
+    for s in [at_dialog("drawn", "t1"), at_prompt("drawn")] {
+        let rig = Rig::new().await;
+        rig.request(1, "drawn", Some(5));
+        about(&rig, 1, json!({"session": "drawn"}));
+        rig.report(vec![s]);
+        assert!(waits_of(&rig, "drawn").await.1);
+    }
+}
+
+/// A flag is another need than a question, unless the assistant says that it asks for that session.
+#[tokio::test]
+async fn a_flag_that_is_asked_on_the_list_stands_there() {
+    let later = 9_000_000_000_000u64;
+    for (who, at, answered, shows) in [
+        (json!("draws"), later, false, false),
+        (json!("draws"), later, true, false),
+        (json!(null), later, false, true),
+        (json!("other"), later, false, true),
+        // Raised after that was asked: something else.
+        (json!("draws"), 1, false, true),
+    ] {
+        let rig = Rig::new().await;
+        rig.request(1, "draws", None);
+        rig.report(vec![working("draws")]);
+        let q =
+            json!({"text": "Like these?", "kind": "look", "at": at, "request": 1, "session": who});
+        rig.change(|_, l| {
+            l.questions.insert(1, serde_json::from_value(q).unwrap());
+        });
+        if answered {
+            rig.answered(1);
+        }
+        let flag = rig.state.raise_flag("draws", "Look at the pictures", false);
+        flag.unwrap();
+        let (rows, needs) = waits_of(&rig, "draws").await;
+        assert_eq!((rows.len(), needs), (shows.into(), shows), "{who} {at}");
+        let lists = crate::fleet::server::lists::asking::see(&rig.state).await;
+        let snap = rig.state.registry().snapshot(Instant::now());
+        let alerts = items(&lists[0], &snap, Instant::now()).len();
+        assert_eq!(
+            alerts,
+            usize::from(shows) + usize::from(!answered),
+            "{who} {at}"
+        );
+    }
+}

@@ -262,6 +262,7 @@ pub(super) fn tools() -> Vec<Value> {
                 },
                 "for_good": { "type": "boolean", "description": "What it leads to can't be undone" },
                 "request": { "type": "string", "description": "The request it is about" },
+                "session": { "type": "string", "description": "The session whose need this is, if it is one's: what that only wrote or flagged until now then asks the user nowhere else" },
                 "stage": { "type": "string", "description": "The stage of the user's that a yes passes" },
                 "yes": { "type": "integer", "description": "The number of the option that is the yes" },
                 "areas": asks_leave,
@@ -656,6 +657,10 @@ fn work(
             let mut ask: Ask = read(args)?;
             for p in &mut ask.pictures {
                 p.session.get_or_insert_with(|| me.info.session_id.clone());
+            }
+            if let Some(name) = ask.session.take().filter(|s| !s.trim().is_empty()) {
+                let of = find_session(state, profile, &name).map_err(String::from)?;
+                ask.session = Some(of.info.session_id);
             }
             let ask = move |l: &mut Whole| {
                 let about = ask.request.as_deref().and_then(|r| number('R', r).ok());
@@ -1747,6 +1752,37 @@ mod tests {
         );
         let can = rig.state.snapshot().server_capabilities;
         assert!(can.iter().any(|c| c == "list_states"));
+    }
+
+    /// A question can say whose need it is, by any name that a session goes by. One that doesn't is as before.
+    #[tokio::test]
+    async fn a_question_says_whose_need_it_is() {
+        let rig = Rig::new().await;
+        let ask = |n: usize, session: Value| {
+            let mut a = json!({"text": format!("Green like shed {n}?"), "kind": "look",
+                "options": [{"label": "Yes"}, {"label": "No"}], "areas": {}});
+            if !session.is_null() {
+                a["session"] = session;
+            }
+            a
+        };
+        for (n, (session, is)) in [
+            (json!(null), json!(null)),
+            (json!(" "), json!(null)),
+            (json!("Shop: w2"), json!("w2")),
+            (json!("w2"), json!("w2")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let said = rig.tool("list_ask", ask(n, session.clone())).await;
+            said.unwrap();
+            let all = rig.view("GET", "/ID", json!(null)).await.1;
+            let q = &all["questions"][format!("Q{}", n + 1)];
+            assert_eq!(q["open"], json!(true), "{session}");
+            assert_eq!(q["session"], is, "{session}");
+        }
+        assert!(rig.tool("list_ask", ask(9, json!("nobody"))).await.is_err());
     }
 
     async fn tools_of(rig: &Rig, token: &str, session: Option<&str>) -> Vec<String> {

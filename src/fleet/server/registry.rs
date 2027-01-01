@@ -28,6 +28,7 @@ use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use super::push::watch::info_busy;
 use super::told_news::{Doing, Told};
+use crate::fleet::list::listed::Listed;
 use crate::fleet::proto::{
     capability, server_capability, ActivityKind, AlertsWith, Automated, Command, CommandResult,
     FlagSource, FleetSession, Job, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry,
@@ -327,6 +328,8 @@ pub struct Registry {
     alerts: HashMap<String, AlertsWith>,
     /// The sessions of assistants that were stopped ([`Registry::set_alerts`]).
     let_go: HashSet<String>,
+    /// What sessions need that stands on an assistant's list, and whose that is ([`Registry::set_listed`]).
+    listed: HashMap<String, (Listed, With)>,
     /// The flags agents raised for their sessions, by session id.
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
@@ -484,6 +487,7 @@ impl Registry {
             paused: HashSet::new(),
             alerts: HashMap::new(),
             let_go: HashSet::new(),
+            listed: HashMap::new(),
             needs_you: HashMap::new(),
             news: HashMap::new(),
             jobs: HashMap::new(),
@@ -679,6 +683,16 @@ impl Registry {
         let changed = (&self.alerts, &self.let_go) != (&alerts, &let_go);
         if changed {
             (self.alerts, self.let_go) = (alerts, let_go);
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// What sessions need that their assistant asks on its list: it stands there. Whether that changed.
+    pub fn set_listed(&mut self, listed: HashMap<String, (Listed, With)>) -> bool {
+        let changed = self.listed != listed;
+        if changed {
+            self.listed = listed;
             self.version = self.version.wrapping_add(1);
         }
         changed
@@ -923,8 +937,10 @@ impl Registry {
         let waits = std::mem::take(&mut info.shell_waits);
         let (flag, has_flag) = self.flag(info, &waits, boards);
         info.needs_you = flag;
+        info.alerts_with = self.alerts.get(&info.session_id).cloned();
         info.with = match covers::asks(info) {
-            true => covers::question(info, boards, self.dialog_age(&info.session_id, now)),
+            true => covers::question(info, boards, self.dialog_age(&info.session_id, now))
+                .or_else(|| self.text_listed(info)),
             false => has_flag,
         };
         info.guessed = covers::guessed(info);
@@ -938,7 +954,6 @@ impl Registry {
         info.handed_over = is_theirs && tag.is_some();
         info.automated = tag.filter(|_| !is_theirs).cloned();
         info.own_again = is_theirs || (for_owner && self.let_go.contains(&info.session_id));
-        info.alerts_with = self.alerts.get(&info.session_id).cloned();
         // What the assistant itself only wrote is its owner's to answer.
         let itself = |a: &AlertsWith| a.session == info.session_id;
         let settles = covers::only_for_owner(info)
@@ -965,6 +980,15 @@ impl Registry {
         }
     }
 
+    /// Whose list has what `s` only wrote. Not for one whose assistant answers that anyway: how long it waits
+    /// for that is counted ([`covers::for_assistant`]).
+    fn text_listed(&self, s: &SessionInfo) -> Option<With> {
+        let (listed, with) = self.listed.get(&s.session_id)?;
+        let wrote = s.activity.as_ref().and_then(|a| a.since);
+        let its = covers::read_in_text(s) && !covers::for_assistant(s) && listed.has_text(wrote);
+        its.then(|| with.clone())
+    }
+
     /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms), and
     /// whether it saw that begin.
     pub fn asks_since(&self, id: &str) -> Option<(u64, bool)> {
@@ -980,7 +1004,12 @@ impl Registry {
         boards: &[covers::Board],
     ) -> (Option<NeedsYou>, Option<With>) {
         let raised = self.agents_flag(&s.session_id);
-        let with = (raised.as_ref()).and_then(|f| covers::flag(s, f, boards));
+        let on_list = |f: &NeedsYou| {
+            let (listed, with) = self.listed.get(&s.session_id)?;
+            listed.has_flag(f).then(|| with.clone())
+        };
+        let with =
+            (raised.as_ref()).and_then(|f| covers::flag(s, f, boards).or_else(|| on_list(f)));
         let shows = raised
             .filter(|_| with.is_none())
             .or_else(|| self.shells_flag(&s.session_id, waits));

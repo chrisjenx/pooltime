@@ -170,6 +170,7 @@ pub struct Ask {
     pub kind: String,
     pub for_good: bool,
     pub request: Option<String>,
+    pub session: Option<String>,
     pub stage: Option<String>,
     pub yes: Option<usize>,
     /// The areas it falls under, each with the level that would let the assistant decide it.
@@ -928,6 +929,7 @@ impl Whole {
             .to_lowercase(),
             for_good: a.for_good,
             request,
+            session: a.session,
             stage,
             yes,
             areas,

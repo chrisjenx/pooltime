@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use super::news::{on_lists, stopped, AWAY_FOR_GOOD, LOOK_EVERY};
 use super::Head;
+use crate::fleet::list::listed::Listed;
 use crate::fleet::list::{Running, Whole};
-use crate::fleet::proto::{AlertsWith, FleetSession, SessionInfo};
+use crate::fleet::proto::{AlertsWith, FleetSession, SessionInfo, With};
 use crate::fleet::server::{covers, FleetState};
 use crate::util::now_ms;
 
@@ -108,12 +109,38 @@ pub(in crate::fleet::server) async fn see(state: &FleetState) -> Arc<Vec<Asking>
             .filter(|s| covers::asks(&s.info))
             .map(|s| s.info.session_id.as_str())
             .collect();
-        reg.set_alerts(alerts, let_go, |id| asking.contains(id))
+        let listed = listed(&all, snap.sessions.iter().chain(&snap.offline_sessions));
+        reg.set_listed(listed) | reg.set_alerts(alerts, let_go, |id| asking.contains(id))
     };
     if changed {
         state.bump();
     }
     all
+}
+
+/// What `sessions` need that stands on a list, and whose that is.
+fn listed<'a>(
+    all: &[Asking],
+    sessions: impl Iterator<Item = &'a FleetSession> + Clone,
+) -> HashMap<String, (Listed, With)> {
+    let mut out = HashMap::new();
+    for a in all {
+        let me = sessions.clone().map(|s| &s.info).find(|i| a.is_its(i));
+        let Some(me) = me else { continue };
+        let with = With {
+            name: me.name.clone(),
+            session: me.session_id.clone(),
+            pending: false,
+        };
+        for s in sessions.clone().map(|s| &s.info) {
+            let its = a.whole.listed(s);
+            if a.may_have(s) && !a.is_its(s) && its != Listed::default() {
+                out.entry(s.session_id.clone())
+                    .or_insert((its, with.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// Whose alert speaks for which of `sessions`, and which are to speak for themselves, as their assistant

@@ -3594,6 +3594,9 @@ The first that fits counts:
 - `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
 - **You are asked once.** After your press, or your word on what is missing, the assistant can't ask about that request until it knows of it, and there is no second question about a step
   while one is open or your answer to it unread. What you say is missing also settles an open question about that step.
+- **Nor does a session ask beside the list.** What a session only wrote in its text is no row of its own while the assistant's question about it is open, nor once you answered that,
+  also when the request is closed or the assistant paused. The question has to name that session, or be about a request that only this session is on. A flag (*Needs you: …*) goes only for a
+  question that names its session and was asked after the flag was raised. Dialogs and permission prompts always show, and so does what the session wrote after your answer.
 
 ### The page of a list
 
