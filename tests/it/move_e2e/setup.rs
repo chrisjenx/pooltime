@@ -4,6 +4,7 @@
 //! and approves it there.
 //! Assistants run on macOS only, so elsewhere this does nothing.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -294,8 +295,17 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
     write(&dir.parent().unwrap().join("other.pem"), KEY);
     let made = |step: &str| ["ran", "wrote"].map(|k| dir.join(format!("{step}.{k}")).exists());
 
-    // Nobody is signed in to GitHub there, whoever runs this.
-    std::env::set_var("GH_CONFIG_DIR", dir.join("gh"));
+    // Nobody is signed in to GitHub there, whoever runs this: a `gh` that says so, as the real one may
+    // take too long to on a busy machine.
+    let bin = dir.parent().unwrap().join("bin");
+    let gh = bin.join("gh");
+    write(
+        &gh,
+        "#!/bin/sh\necho 'To get started with GitHub CLI, please run: gh auth login' >&2\nexit 4\n",
+    );
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{path}", bin.display()));
     std::env::remove_var("GH_TOKEN");
     std::env::remove_var("GITHUB_TOKEN");
     let file = rig.mini.config.join(".claude.json");
