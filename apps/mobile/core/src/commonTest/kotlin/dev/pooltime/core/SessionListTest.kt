@@ -1,5 +1,6 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.sessions.withoutMarks
 import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
@@ -472,5 +473,13 @@ class SessionListTest {
         val choices = repoChoices(fleet)
         assertEquals(listOf("example/app", "tools"), choices.map { it.target })
         assertEquals(listOf("mini-1"), choices[0].machines)
+    }
+
+    /** The line under a session's name is plain text: marks for code and bold stood in it. */
+    @Test
+    fun aRowsLineHasNoMarks() {
+        val s = sess("fix", SessionState.Blocked, 1)
+        assertEquals("Should next win over the default?", summary(s.copy(needs = "Should `next` win over the **default**?", status = SessionStatus.Waiting)).substringAfterLast(" · "))
+        assertEquals("src/**/*.kt and 2 ** 3 ** 4", withoutMarks("src/**/*.kt and 2 ** 3 ** 4"))
     }
 }

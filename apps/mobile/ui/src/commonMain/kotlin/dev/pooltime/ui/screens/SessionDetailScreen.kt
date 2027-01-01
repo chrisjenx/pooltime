@@ -601,7 +601,7 @@ fun SessionDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
                             Column {
-                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: assistant?.ui?.shown?.list?.title ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
+                                Text(s?.let { it.name.ifBlank { it.sessionId.take(8) } } ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: assistant?.ui?.shown?.list?.title ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
@@ -642,7 +642,7 @@ fun SessionDetailScreen(
                                         ?: "A rewind is running.".takeIf { rewind.running != null }
                                     DropdownMenuItem(
                                         text = {
-                                            Column {
+                                            Column(Modifier.padding(vertical = if (why != null) Spacing.s else 0.dp)) {
                                                 Text("Rewind…")
                                                 if (why != null) Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }

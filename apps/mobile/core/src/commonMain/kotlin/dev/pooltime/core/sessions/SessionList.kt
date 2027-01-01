@@ -293,10 +293,13 @@ fun summaryIn(s: FleetSession, fits: (String) -> Boolean): String {
 
 private fun summary(s: FleetSession, with: String?): String {
     val raw = if (asks(s)) question(s) ?: s.detail else s.detail
-    val text = oneLine(raw ?: "")
+    val text = withoutMarks(oneLine(raw ?: ""))
     val held = s.automated?.let { t -> t.waitingOn?.let { "waiting on $it" } ?: t.kept?.let { "not removed: $it" } }
     return listOfNotNull(boardLine(s), with, held, activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
 }
+
+/** [text] without the markdown marks of bold and code, for where it stands as plain text. */
+fun withoutMarks(text: String): String = text.replace(Regex("`+([^`]+)`+"), "$1").replace(Regex("\\*\\*(\\S|\\S.*?\\S)\\*\\*"), "$1")
 
 private fun oneLine(text: String): String = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
 

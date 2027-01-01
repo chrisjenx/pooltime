@@ -286,6 +286,7 @@ fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Col
         is Span.Text -> plain(s.text)
         is Span.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { plain(s.text) }
         is Span.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { plain(s.text) }
+        is Span.Struck -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { plain(s.text) }
         is Span.Code -> {
             val path = codeSpanPath(s.text)
             withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {

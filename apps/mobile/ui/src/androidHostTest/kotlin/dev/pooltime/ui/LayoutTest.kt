@@ -1,5 +1,6 @@
 package dev.pooltime.ui
 
+import dev.pooltime.ui.screens.percent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -280,5 +281,18 @@ class LayoutTest {
             onSend = {},
             modifier = modifier,
         )
+    }
+
+    /** A plan comes cut at 8 KB; approving it without knowing that is no fair question. */
+    @Test
+    fun aCutPlanSaysSo() {
+        fun plan(cut: Boolean) = ToolCall("p1", "ExitPlanMode", JsonObject(mapOf("plan" to JsonPrimitive("Move the lamp"))), null, truncated = cut)
+        show { PlanCard(plan(true), busy = false, onLink = {}, onAnswer = { _, _ -> }) }
+        rule.onNodeWithText("The plan is longer than fits here. Its end shows in the terminal.").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun percentAreNotOneTooFew() {
+        assertEquals(listOf(0, 28, 29, 57, 99, 100), listOf(0.0, 0.289, 0.29, 0.57, 0.999, 1.0).map(::percent))
     }
 }

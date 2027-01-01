@@ -3,7 +3,7 @@ package dev.pooltime.core.markdown
 /**
  * A small Markdown parser for model output: headings, paragraphs, fenced code, bullet and
  * numbered lists (one level of nesting by indent), quotes, rules and tables as plain rows; inline
- * bold, italic, code, links and bare URLs. Anything else stays text. Pure, so it is unit-tested and
+ * bold, italic, struck out, code, links and bare URLs. Anything else stays text. Pure, so it is unit-tested and
  * cheap to re-run on a growing message (callers re-parse only the last block while streaming).
  */
 sealed interface MdBlock {
@@ -20,6 +20,7 @@ sealed interface Span {
     data class Text(val text: String) : Span
     data class Bold(val text: String) : Span
     data class Italic(val text: String) : Span
+    data class Struck(val text: String) : Span
     data class Code(val text: String) : Span
     data class Link(val text: String, val url: String) : Span
 }
@@ -74,7 +75,8 @@ fun parseMarkdown(src: String): List<MdBlock> {
             }
             line.trimStart().startsWith(">") -> {
                 flush()
-                out += MdBlock.Quote(parseInline(line.trimStart().removePrefix(">").trim()))
+                // A quote in a quote is shown as one.
+                out += MdBlock.Quote(parseInline(line.trimStart(' ', '\t', '>').trim()))
             }
             line.trimStart().startsWith("|") && line.trimEnd().endsWith("|") -> {
                 flush()
@@ -146,6 +148,10 @@ private fun depthOf(indent: String): Int = (indent.replace("\t", "    ").length 
 
 private val URL = Regex("https?://[^\\s<>()\\[\\]`]+[^\\s<>()\\[\\]`.,;:!?'\"]")
 
+private val ADDRESS = Regex("<(https?://[^\\s<>]+)>")
+private val ENTITIES = mapOf("amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "#39" to "'", "apos" to "'", "nbsp" to "\u00a0")
+private val ENTITY = Regex("&(${ENTITIES.keys.joinToString("|")});")
+
 /** Inline spans of one block's text. */
 fun parseInline(s: String): List<Span> {
     val out = ArrayList<Span>()
@@ -182,6 +188,36 @@ fun parseInline(s: String): List<Span> {
                 repeat(n) { buf.append('`') }
                 i += n
                 continue
+            }
+            c == '<' -> {
+                // An address in angle brackets is a link without them.
+                val m = ADDRESS.matchAt(s, i)
+                if (m != null) {
+                    text(); out += Span.Link(m.groupValues[1], m.groupValues[1]); i = m.range.last + 1; continue
+                }
+            }
+            c == '&' -> {
+                val m = ENTITY.matchAt(s, i)
+                if (m != null) {
+                    buf.append(ENTITIES.getValue(m.groupValues[1])); i = m.range.last + 1; continue
+                }
+            }
+            c == '~' && s.startsWith("~~", i) -> {
+                val end = s.indexOf("~~", i + 2)
+                if (end > i + 2 && !s[i + 2].isWhitespace() && !s[end - 1].isWhitespace()) {
+                    text()
+                    // Code and links in it keep their own style.
+                    for (sp in parseInline(s.substring(i + 2, end))) {
+                        out += when (sp) {
+                            is Span.Text -> Span.Struck(sp.text)
+                            is Span.Bold -> Span.Struck(sp.text)
+                            is Span.Italic -> Span.Struck(sp.text)
+                            else -> sp
+                        }
+                    }
+                    i = end + 2
+                    continue
+                }
             }
             (c == '*' || c == '_') && s.startsWith("$c$c", i) -> {
                 val end = s.indexOf("$c$c", i + 2)
@@ -236,6 +272,7 @@ fun plainText(spans: List<Span>): String = spans.joinToString("") {
         is Span.Text -> it.text
         is Span.Bold -> it.text
         is Span.Italic -> it.text
+        is Span.Struck -> it.text
         is Span.Code -> it.text
         is Span.Link -> it.text
     }

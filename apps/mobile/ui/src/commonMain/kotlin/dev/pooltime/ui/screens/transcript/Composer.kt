@@ -538,6 +538,9 @@ fun PlanCard(
             // A long plan scrolls inside the card (it was cut off at the cap before).
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
                 MarkdownText(call.str("plan"), onLink, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface))
+                if (call.truncated) {
+                    Text("The plan is longer than fits here. Its end shows in the terminal.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Spacing.s))
+                }
             }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End),
