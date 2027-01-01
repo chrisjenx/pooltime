@@ -1414,8 +1414,9 @@ its agent is away: the top of the list says `this machine's agent is not connect
 doctor`, its rows `agent not connected for 12m`, and refusals name the agent. The phone app lists them the same way and marks the session's own screen.
 
 A machine is back with its first full report, not its first poll for commands: what the server last
-heard from it may be out of date, and a session may have asked a question since. Its agent reports at
-least every 10 seconds, so this takes a few seconds, and nothing new is sent to it before then.
+heard from it may be out of date, and a session may have asked a question since. Nothing new is sent to
+it before then. This usually takes a few seconds; an agent that was retrying after an outage can take
+half a minute. One that can't list its sessions at all sends no report, and stays offline until it can.
 
 When the machine is back, the sessions it lists again are live under their own ids. Those it
 does not list yet show `mini-1 is back: reconnecting…` for up to 2 minutes while its agent
