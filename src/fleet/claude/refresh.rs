@@ -390,6 +390,11 @@ impl ClaudeCli {
             {
                 return Ok(Tried::NotNow);
             }
+            // That one may only read and can't be held to it says nothing about the new version.
+            if let Err(e) = self.before_start(&job).await {
+                tracing::debug!(session = %session_id, error = %format!("{e:#}"), "not respawned");
+                return Ok(Tried::NotNow);
+            }
         }
         let (cli, marked) = (self.clone(), super::lock::restarting(&key));
         let of = job.clone();
