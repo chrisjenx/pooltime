@@ -171,7 +171,7 @@ fn the_browser_hears_what_was_answered_here() {
         said: said.into(),
     };
     let one = here(Key::Asked(1), Some("l1"), "Yes");
-    assert_eq!(p.app.answered_here(), [one.clone()]);
+    assert_eq!(p.app.answered_here(), std::slice::from_ref(&one));
     assert!(one.is(Some("l1"), &Key::Asked(1)) && !one.is(Some("l2"), &Key::Asked(1)));
     // Until the list has it.
     let sent = p.app.answers_due(p.now, false, false).remove(0);
@@ -188,7 +188,7 @@ fn the_browser_hears_what_was_answered_here() {
     p.key(KeyCode::Enter);
     let key = Key::Dialog("s-sale".into(), "d1".into());
     let one = here(key, None, "Green");
-    assert_eq!(p.app.answered_here(), [one.clone()]);
+    assert_eq!(p.app.answered_here(), std::slice::from_ref(&one));
     // Until the fleet has it.
     let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.app.answer_sent(&sent, Ok(0), p.now);
