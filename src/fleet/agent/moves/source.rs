@@ -27,6 +27,7 @@ use super::{
     MoveProfile,
 };
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
+use crate::fleet::claude::last;
 use crate::fleet::claude::lock;
 use crate::fleet::claude::rewind::{busy, checkout_top};
 use crate::fleet::claude::state::{self, InFlight, JobState};
@@ -614,30 +615,38 @@ async fn wind_down(
         rec.wind_down_at.unwrap_or(rec.updated_at),
     );
     let deadline = tokio::time::Instant::now() + ctx.timing.wind_down;
-    loop {
-        tokio::time::sleep(ctx.timing.poll).await;
+    let look = async || {
         let (cfg, s, job) = (prof.dir.clone(), sid.to_owned(), rec.job_id.clone());
         let marked = marked.clone();
-        let answered = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             // Read each time: a compaction meanwhile takes it to another transcript, which may
             // begin with a copy of the old one's rows.
             let ids = Ids::of(&cfg, job.as_deref(), &s).ok()?;
             let t = ids.transcript(&cfg)?;
-            if ids.now == marked {
+            let mut answer = if ids.now == marked {
                 answer_after(&t, mark, None)
             } else {
                 answer_after(&t, 0, Some(sent))
-            }
+            }?;
+            // A message that waits for its turn shows nowhere else.
+            let last = || last::read(&t).ok().flatten();
+            answer.ended = answer.ended && last().is_some_and(|l| !l.over);
+            Some(answer)
         })
         .await
         .ok()
-        .flatten();
-        if let Some(answer) = answered {
+        .flatten()
+    };
+    loop {
+        tokio::time::sleep(ctx.timing.poll).await;
+        if look().await.is_some() {
             if let Ok((row, _)) = prof.cli.session_row(sid).await {
-                // Read after the listing, so that it is never older than the idle process there.
+                // These after the listing, so that neither is older than the idle process there.
                 let job = state::read(&prof.dir, &row.job_id);
-                if turn_over(&row, job.as_ref(), answer.ended) {
-                    return Ok(answer.text);
+                if let Some(answer) = look().await {
+                    if turn_over(&row, job.as_ref(), answer.ended) {
+                        return Ok(answer.text);
+                    }
                 }
             }
         }
@@ -667,8 +676,11 @@ fn turn_over(row: &SessionInfo, job: Option<&JobState>, ended: bool) -> bool {
     }
     match row.state {
         SessionState::Blocked => {
-            let in_flight = job.and_then(|j| j.in_flight.as_ref());
-            !in_flight.is_some_and(InFlight::works)
+            let works = |j: &JobState| {
+                j.tempo.as_deref() == Some("active")
+                    || j.in_flight.as_ref().is_some_and(InFlight::works)
+            };
+            !job.is_some_and(works)
         }
         SessionState::Working => ended && job.is_some_and(JobState::at_rest),
         _ => false,
@@ -706,7 +718,7 @@ fn is_wind_down(v: &serde_json::Value) -> bool {
 struct Answer {
     /// Its last text (cut to [`HANDOVER_MAX`] characters), when it has one.
     text: Option<String>,
-    /// That text ended the turn (`end_turn`), and nothing was said or done since.
+    /// That text ended the turn (`end_turn`), and nothing was said or done since, nor waits to be.
     ended: bool,
 }
 
@@ -2465,6 +2477,7 @@ mod tests {
                 "/inFlight",
                 runs("local_bash"),
             ),
+            ("a turn, blocked", "blocked", "/tempo", json!("active")),
             (
                 "a subagent, blocked",
                 "blocked",

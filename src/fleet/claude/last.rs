@@ -150,7 +150,7 @@ fn waits(text: &str) -> bool {
 }
 
 /// [`end_of`] the live conversation in the transcript at `path`. Fails where that can't be told.
-pub(super) fn read(path: &Path) -> std::io::Result<Option<Last>> {
+pub(in crate::fleet) fn read(path: &Path) -> std::io::Result<Option<Last>> {
     // First: what is written after this counts as live.
     let live = chain::open(path)?;
     let text = read_tail(path).ok_or_else(|| std::io::Error::other("can't be read"))?;

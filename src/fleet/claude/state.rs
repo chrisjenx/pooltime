@@ -40,6 +40,8 @@ pub struct JobState {
     pub former_ids: Vec<String>,
     /// `inFlight`: what the session started that is still pending.
     pub in_flight: Option<InFlight>,
+    /// `inFlight` and `fan` say outright that nothing runs, is queued or is scheduled.
+    pub nothing_pending: bool,
     /// The shells `fan` lists as running.
     pub shells: Vec<Shell>,
     /// `fan` lists something running that is no shell (a subagent, say).
@@ -122,12 +124,30 @@ fn fan(v: Option<&Value>) -> (Vec<Shell>, bool) {
     (shells, others)
 }
 
+/// Whether `inFlight` says of each thing it counts that there is none of it. Not where one is
+/// missing or of another type: then this build doesn't know what runs.
+fn nothing_in_flight(v: Option<&Value>) -> bool {
+    v.is_some_and(|v| {
+        let none = |k: &str| v.get(k).and_then(Value::as_u64) == Some(0);
+        let kinds = v.get("kinds").and_then(Value::as_array);
+        none("tasks")
+            && none("queued")
+            && none("drainableMonitors")
+            && kinds.is_some_and(Vec::is_empty)
+    })
+}
+
+/// Whether `fan`, which is there once something ran, has nothing but to-dos and what is done.
+fn fan_is_done(v: Option<&Value>) -> bool {
+    let done = |e: &Value| e["kind"] == "todo" || e.get("doneAt").is_some_and(|d| !d.is_null());
+    match v {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_array().is_some_and(|all| all.iter().all(done)),
+    }
+}
+
 fn in_flight(v: &Value) -> Option<InFlight> {
     let obj = v.as_object()?;
-    if !obj.contains_key("tasks") && !obj.contains_key("kinds") {
-        // Another shape than this build knows: no word of what runs.
-        return None;
-    }
     let n = |k: &str| {
         obj.get(k)
             .and_then(Value::as_u64)
@@ -169,6 +189,7 @@ pub fn parse(text: &str) -> Option<JobState> {
     };
     let (shells, others_run) = fan(obj.get("fan"));
     Some(JobState {
+        nothing_pending: nothing_in_flight(obj.get("inFlight")) && fan_is_done(obj.get("fan")),
         shells,
         others_run,
         detail: s("detail"),
@@ -236,16 +257,13 @@ impl JobState {
         }
     }
 
-    /// Whether it says outright that nothing goes on between turns: no turn runs, and nothing is
-    /// pending, queued or scheduled. Never by a field that is missing. Claude Code writes the
-    /// whole file at once, and work that a turn started is in it before the turn ends. It says so
-    /// too while a Stop hook runs, which may send the session on: only `claude agents` still has
-    /// that one as busy.
+    /// Whether it says outright that no turn runs and nothing is pending. Claude Code writes the
+    /// whole file at once, and work that a turn started is in it before the turn ends. It also says
+    /// so while a Stop hook runs, which may send the session on, and with a message in the
+    /// session's queue: the one shows in `claude agents` (busy), the other in the transcript
+    /// (docs/spikes.md).
     pub fn at_rest(&self) -> bool {
-        self.tempo.as_deref() == Some("idle")
-            && self.in_flight == Some(InFlight::default())
-            && self.shells.is_empty()
-            && !self.others_run
+        self.tempo.as_deref() == Some("idle") && self.nothing_pending
     }
 
     /// Whether `id` is this job's session: its stable `sessionId`, the transcript it runs now,
@@ -357,12 +375,19 @@ mod tests {
             ("/tempo", Value::Null),
             ("/inFlight", Value::Null),
             ("/inFlight", serde_json::json!({})),
+            (
+                "/inFlight",
+                serde_json::json!({"tasks": 0, "queued": 0, "kinds": []}),
+            ),
             ("/inFlight/tasks", 1.into()),
+            ("/inFlight/tasks", "0".into()),
             ("/inFlight/queued", 1.into()),
             ("/inFlight/drainableMonitors", 1.into()),
             ("/inFlight/kinds", serde_json::json!(["local_bash"])),
             ("/inFlight/kinds", serde_json::json!(["session_cron"])),
             ("/fan", agent(Value::Null)),
+            ("/fan", serde_json::json!([{"kind": "shell"}])),
+            ("/fan", serde_json::json!({})),
         ] {
             let mut job = rest.clone();
             *job.pointer_mut(at).unwrap() = v.clone();

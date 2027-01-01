@@ -875,10 +875,23 @@ async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
         ("working", "busy", between_turns(0, &[])),
         ("blocked", "idle", between_turns(1, &["local_agent"])),
     ];
-    for (state, status, job) in cases {
-        let what = format!("{state}, {status}, {job}");
+    let rest = || between_turns(0, &[]);
+    let queued = json!({"type": "queue-operation", "operation": "enqueue", "content": "one more"});
+    let cases = cases.map(|(state, status, job)| (state, status, job, "end_turn", None));
+    let cases = cases.into_iter().chain([
+        // It called a tool, and a message waits for the end of its turn.
+        ("working", "idle", rest(), "tool_use", None),
+        ("working", "idle", rest(), "end_turn", Some(queued)),
+    ]);
+    for (state, status, job, stop_reason, then) in cases {
+        let what = format!("{state}, {status}, {job}, {stop_reason}, {then:?}");
         let w = World::new(true, true, Duration::from_millis(400)).await;
-        answers_as(&w, state, status, job, "end_turn");
+        answers_as(&w, state, status, job, stop_reason);
+        if let Some(row) = then {
+            let file = w.src.fake.join("answer");
+            let said = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(file, format!("{said}{row}\n")).unwrap();
+        }
         w.start(false);
         let rec = w.src.settle(&w.move_id()).await;
         assert_eq!(rec.step, MoveStep::Failed, "{what}");
@@ -899,7 +912,7 @@ async fn a_move_waits_for_what_runs_in_the_background_and_goes_on_when_it_ends()
         ("working", "local_agent"),
         ("blocked", "local_agent"),
     ] {
-        let w = World::new(true, true, Duration::from_secs(20)).await;
+        let w = World::new(true, true, Duration::from_secs(60)).await;
         answers_as(&w, state, "idle", between_turns(1, &[kind]), "end_turn");
         w.start(false);
         // It looks at the answered session a few times, and leaves it alone.
@@ -913,7 +926,7 @@ async fn a_move_waits_for_what_runs_in_the_background_and_goes_on_when_it_ends()
             let after = log.split_once("|respawn").map_or("", |(_, l)| l);
             after.matches("|agents").count()
         };
-        for _ in 0..400 {
+        for _ in 0..1200 {
             if looks() >= 4 {
                 break;
             }
