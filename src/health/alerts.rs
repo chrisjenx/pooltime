@@ -14,7 +14,9 @@
 //!   makes the key `<account>:<state>:unknown`; once recorded it suppresses every later entry
 //!   into that state with an unknown `since`, in this process and after restarts alike, until
 //!   retention prunes the row. That is intended: without a start time, re-entries cannot be told
-//!   apart, and at most once beats spam.
+//!   apart, and at most once beats spam. An account that is `erroring` only because its token host
+//!   is down ([`is_outage`]) is alerted once that has lasted [`OUTAGE_GRACE`]: it hits every
+//!   account at once, nobody can do anything about it, and it is mostly over sooner.
 //! - **Runway** (pool-wide): the runway forecast ([`crate::analytics::runway`]) is at risk, i.e.
 //!   at the current burn rate the pool runs out of 7-day quota at least `alerts.runway_warn_hours`
 //!   before capacity comes back (`0` disables it). Key `pool:runway:<cycle>`, where the cycle is
@@ -38,6 +40,7 @@ use time::{Duration, OffsetDateTime, UtcOffset};
 use tokio::task::JoinHandle;
 
 use super::notify::{Notification, Notifier};
+use super::states::is_outage;
 use crate::accounts::{AccountId, AccountStatus};
 use crate::analytics::local_offset;
 use crate::analytics::runway::{self, Runway};
@@ -47,6 +50,9 @@ use crate::store::Store;
 
 /// Quiet time after a state-book change before evaluating (changes come in bursts).
 pub const DEBOUNCE: StdDuration = StdDuration::from_secs(2);
+
+/// How long a token host may be down before the accounts it makes `erroring` are alerted.
+const OUTAGE_GRACE: Duration = Duration::minutes(10);
 
 const RELOGIN: &str = "open pooltime → Re-login";
 const OPEN: &str = "open pooltime";
@@ -133,8 +139,11 @@ impl Alerts {
         accounts: &[AlertInput],
         now: OffsetDateTime,
     ) -> Vec<Notification> {
+        // One held back is not seen yet: it is alerted if it lasts. Once alerted it stays seen,
+        // though the start of its streak may move.
         let mut seen: HashMap<AccountId, &'static str> = accounts
             .iter()
+            .filter(|a| !held_back(a, now) || self.prev.get(&a.id) == Some(&a.status.label()))
             .map(|a| (a.id.clone(), a.status.label()))
             .collect();
         let mut due = Vec::new();
@@ -263,6 +272,12 @@ fn runway_event(r: &Runway, now: OffsetDateTime, offset: UtcOffset) -> Option<Ev
     })
 }
 
+/// Whether `a` is `erroring` only since a moment ago and because its token host is down.
+fn held_back(a: &AlertInput, now: OffsetDateTime) -> bool {
+    matches!(&a.status, AccountStatus::Erroring { class, .. } if is_outage(class))
+        && a.since.is_some_and(|s| now - s < OUTAGE_GRACE)
+}
+
 /// The events `accounts` raise at `now`, given the states seen at the previous evaluation.
 fn events(
     accounts: &[AlertInput],
@@ -277,7 +292,7 @@ fn events(
             a.status,
             AccountStatus::NeedsLogin | AccountStatus::Billing | AccountStatus::Erroring { .. }
         ) {
-            if prev.get(&a.id) != Some(&label) {
+            if prev.get(&a.id) != Some(&label) && !held_back(a, now) {
                 let since = a
                     .since
                     .map_or("unknown".to_string(), |s| s.unix_timestamp().to_string());
@@ -552,7 +567,7 @@ mod tests {
             count: 3,
         };
         let t1 = vec![
-            acct("flaky", err(), Some(NOW), None),
+            acct("flaky", err(), Some(NOW - Duration::minutes(10)), None),
             acct("held", AccountStatus::Billing, Some(NOW), None),
         ];
         assert_eq!(a.evaluate(&t1, NOW).await.len(), 2);
@@ -599,16 +614,16 @@ mod tests {
         assert!(a.evaluate(&pool(class, Some(NOW)), at(5)).await.is_empty());
         assert_eq!(a.evaluate(&pool(class, Some(NOW)), at(10)).await.len(), 2);
         assert!(a.evaluate(&pool(class, Some(NOW)), at(11)).await.is_empty());
+        // Its start moves as old failures age out: still the same one.
+        for (since, now) in [(5, 14), (5, 16)] {
+            let fired = a.evaluate(&pool(class, Some(at(since))), at(now)).await;
+            assert!(fired.is_empty(), "again after {now} min");
+        }
         a.evaluate(&ready, at(12)).await;
         assert_eq!(a.evaluate(&pool(class, None), at(12)).await.len(), 2);
         // Anything else is said at once.
         a.evaluate(&ready, at(20)).await;
-        for class in [
-            "status:401",
-            "access_denied",
-            "refresh:other",
-            "refresh:server:403",
-        ] {
+        for class in ["status:401", "access_denied", "refresh:server:403"] {
             a.evaluate(&ready, at(20)).await;
             let since = Some(at(20) + Duration::seconds(class.len() as i64));
             assert_eq!(
