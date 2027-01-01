@@ -55,20 +55,11 @@ shop of the pictures as text and HTML; `assets/2026-12-31-assistant-page-redesig
 
 Both are built, and nothing in them is known to be wrong. Fresh agents read both up to the commits named here, and what they found is fixed.
 
-**#809, the assistant's own page** (at 9e122b61):
+**#809, the assistant's own page**: read up to 9e122b61, which may be merged as it is. Its checks passed on GitHub; they have to pass again if main is taken in once more.
 
-- Not read yet: 9e122b61, the merge of main. `src/fleet/view/mod.rs` was settled by hand there: `Msg::ListNotSet` stays, with main's `route::in_words`.
-- Checks: all passed on GitHub for that commit. They have to pass again if main is taken in once more.
+**#835, the list in four parts**: read up to 456e6d10, which has #807 as of 5a45d280. Two things of that review are fixed after it: a long proposal is read on where they were when the window gets other pieces of it, and a key for a session's row that just went
+opens no other session (`Page.landed`). The rest is #862, for later.
 
-**#835, the list in four parts:**
-
-- Not read yet:
-  - 408b8763, the answer to the last review: the cursor stays with what its line was in, and a drop that is over moves no words.
-  - 0b90f90f: what waits for the user is what the server says waits (`Whole::waits_at`, which `data::asks` uses).
-  - What was settled by hand in two merges: the export lines of `src/fleet/server/lists.rs` (3f56ef94), and in 5bf64748 `lives::of`, which the page calls without a time. With a server of
-    the version before, a question left to the assistant is therefore `waiting` and never `stuck`.
-  - The merges of #807 up to 1207e3f9 (6ed941e9, 5bf64748, 0110b8dd) brought its code as it is; that is reviewed there.
-- Checks: the tests of the fleet, lint and docs passed on a Mac with #807 as of 1207e3f9. GitHub still has to run them on the newest commit, with Linux.
 - Comparing pictures of the real view with the approved ones is done with part 3, for all three.
 
 ## Where the built page differs from the pictures

@@ -1040,7 +1040,7 @@ impl App {
             KeyCode::Right if !typed => {
                 let to = self.lists.page.as_ref().and_then(|p| p.leads_to(self));
                 return match to {
-                    Some((id, _)) => attach(self, &id, now),
+                    Some((id, _)) => self.attach_there(&id, now),
                     None => Action::None,
                 };
             }
@@ -1163,7 +1163,12 @@ impl App {
             return false;
         }
         // Of what is still there, it stays in that.
-        let own = p.at.row().filter(|s| there(s));
+        let read = match &p.at {
+            // Another window has other pieces of it: they read on where they were.
+            Spot::Read(k, n) => (0..*n).rev().map(|m| Spot::Read(k.clone(), m)).find(there),
+            _ => None,
+        };
+        let own = read.or_else(|| p.at.row().filter(|s| there(s)));
         let next = own.or_else(|| p.view.trail.borrow().iter().find(|s| there(s)).cloned());
         let first = || (spots.iter().map(|(s, _)| s)).find(|s| s.is_row()).cloned();
         let to = next.or_else(first).unwrap_or(Spot::Nowhere);
@@ -1174,8 +1179,22 @@ impl App {
         };
         let p = self.page();
         let became = became.filter(|s| p.view.spots.borrow().iter().any(|(x, _)| x == s));
-        p.at = became.unwrap_or(to);
+        let to = became.unwrap_or(to);
+        if !follow && to.row().as_ref().unwrap_or(&to) != p.at.row().as_ref().unwrap_or(&p.at) {
+            p.landed = Some(now);
+        }
+        p.at = to;
         true
+    }
+
+    /// Open the session that the cursor leads to, but not with a key that was for a row that just went.
+    fn attach_there(&mut self, id: &str, now: Instant) -> Action {
+        let p = self.page();
+        if within(p.landed, now, TOO_SOON) {
+            p.note("not opened: what was there is gone, press again", now);
+            return Action::None;
+        }
+        attach(self, id, now)
     }
 
     /// What stands for request `n` where it has no row of its own: its question, or what is finished.
@@ -1443,7 +1462,7 @@ impl App {
                 self.page().follow = true;
             }
             Spot::Tell(_) | Spot::Approve | Spot::Wrong => {}
-            Spot::On(_, id) | Spot::Session(id) => return attach(self, &id, now),
+            Spot::On(_, id) | Spot::Session(id) => return self.attach_there(&id, now),
             Spot::Link(n, i) => {
                 let r = self.page_read().and_then(|r| r.whole.requests.get(&n));
                 let link = r.and_then(|r| r.links.get(i)).cloned();
