@@ -16,15 +16,25 @@ pub enum Kind {
     Question,
     /// The assistant proposes to work in another way.
     Change,
+    /// It does something for good by itself, unless they say no.
+    Announced,
+    /// A request is at a step of theirs, and more comes after it.
+    Step,
+    /// Everything but their own step of a request has passed: a press closes it. Nothing stands still
+    /// for that.
+    Close,
 }
 
 /// One thing that waits for the owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Open {
     /// The same for as long as it is the same thing: `Q7`, `C2`, `prompt:<session>:<id>`,
-    /// `dialog:<session>:<id>`, or `session:<session>` where nothing tells one wait from the next.
+    /// `dialog:<session>:<id>`, or `session:<session>` where nothing tells one wait from the next. `D4`
+    /// for what is announced, `R5` for a request at a step of theirs.
     pub key: String,
     pub kind: Kind,
+    /// The request that it is about, for what is on the list itself.
+    pub request: Option<u64>,
     /// The session that waits, for what isn't on the list itself.
     pub session: Option<String>,
     /// That is a session of the owner's own: it has its row under *Needs input*, and its own push.
@@ -81,13 +91,17 @@ impl Whole {
         let own = |key, kind, text: &str, at| Open {
             key,
             kind,
+            request: None,
             session: None,
             stands_itself: false,
             text: plain(text),
             at: Some(at),
         };
         let asked = self.questions.iter().filter(|(_, q)| q.open());
-        let asked = asked.map(|(n, q)| own(format!("Q{n}"), Kind::Question, &q.text, q.at));
+        let asked = asked.map(|(n, q)| Open {
+            request: q.request,
+            ..own(format!("Q{n}"), Kind::Question, &q.text, q.at)
+        });
         let changes = self.changes.iter().filter(|(_, c)| c.open());
         let changes = changes.map(|(n, c)| own(format!("C{n}"), Kind::Change, &c.in_short(), c.at));
         let mut all: Vec<Open> = asked.chain(changes).collect();
@@ -102,6 +116,43 @@ impl Whole {
                 all.extend(self.waits_of(s, assistant));
             }
         }
+        all.sort_by_key(|o| o.at.unwrap_or(u64::MAX));
+        all
+    }
+
+    /// [`Whole::open`], and what else they can press: a no to what is announced, and each request that is at
+    /// their own step.
+    pub fn all_open(
+        &self,
+        profile: &str,
+        project: &str,
+        sessions: &[FleetSession],
+        now: u64,
+    ) -> Vec<Open> {
+        let more = |key, kind, request, text: &str, at| Open {
+            key,
+            kind,
+            request,
+            session: None,
+            stands_itself: false,
+            text: plain(text),
+            at,
+        };
+        let soon = self.decisions.iter().filter(|(_, d)| d.waits(now));
+        let soon = soon.map(|(n, d)| {
+            let key = format!("D{n}");
+            more(key, Kind::Announced, d.request, &d.what, Some(d.at))
+        });
+        let steps = self.requests.keys().filter_map(|n| {
+            let p = self.press(*n)?;
+            let kind = match p.closes {
+                true => Kind::Close,
+                false => Kind::Step,
+            };
+            Some(more(format!("R{n}"), kind, Some(*n), &p.title, p.since))
+        });
+        let mut all = self.open(profile, project, sessions);
+        all.extend(soon.chain(steps));
         all.sort_by_key(|o| o.at.unwrap_or(u64::MAX));
         all
     }
@@ -121,6 +172,7 @@ impl Whole {
             text: self.wants(s, asks, &key),
             key,
             kind: Kind::Question,
+            request: None,
             session: Some(id.clone()),
             stands_itself: !assistant && s.automated.is_none(),
             at: row_age(s),

@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Map;
 
-use super::levels::{named_areas, Decision};
+use super::levels::{named_areas, seen, Decision};
+use super::press::{Live, GRACE};
 use super::steps::{Due, Why};
 use super::{
-    left, stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
+    stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
     Question, Request, Source, Stage, ToRun, Who, Whole,
 };
 use crate::fleet::claude::pulls::item;
@@ -138,6 +139,8 @@ pub struct Set {
     pub kind: Option<String>,
     pub part_of: Option<String>,
     pub next: Option<Step>,
+    /// Where the owner finds what was done.
+    pub live: Option<String>,
 }
 
 /// What comes next, as the assistant says it.
@@ -145,6 +148,9 @@ pub struct Set {
 #[serde(default, deny_unknown_fields)]
 pub struct Step {
     pub what: String,
+    /// What it waits for, in words.
+    #[serde(rename = "for")]
+    pub waits_for: Option<String>,
     /// `4h`, `3d` or `2w` from now.
     pub look: Option<String>,
     pub after: Vec<String>,
@@ -295,6 +301,9 @@ impl Whole {
             passed: Default::default(),
             waiting: BTreeMap::new(),
             turned_down: Vec::new(),
+            live: None,
+            fine: None,
+            missing: None,
             closed_at: None,
             dropped: false,
             by_owner: false,
@@ -451,6 +460,8 @@ impl Whole {
                 ));
             }
         }
+        let live = set.live.as_deref().and_then(some);
+        let live = live.map(|l| seen("`live`", l, MAX_LINE)).transpose()?;
         many("links", set.links.as_deref().unwrap_or_default())?;
         if let Some(kind) = &kind {
             self.keeps_their_stages(n, kind.as_deref())?;
@@ -462,6 +473,14 @@ impl Whole {
         if let Some(l) = set.line {
             r.line = short("the line", &l, MAX_LINE)?;
             r.line_at = Some(now);
+        }
+        if let Some(text) = live {
+            let more = Map::new();
+            r.live = Some(Live {
+                text,
+                at: now,
+                more,
+            });
         }
         if let Some(links) = set.links.filter(|l| *l != r.links) {
             r.links = links;
@@ -568,6 +587,8 @@ impl Whole {
             return Ok(None);
         }
         let what = short("the next step", &step.what, MAX_LINE)?;
+        let waits_for = step.waits_for.as_deref().and_then(some);
+        let waits_for = waits_for.map(|w| seen("`for`", w, MAX_LINE)).transpose()?;
         many("things to wait for", &step.after)?;
         let mut after = Vec::new();
         for a in &step.after {
@@ -604,14 +625,29 @@ impl Whole {
                 None => return refuse(format!("`look` is 4h, 3d or 2w from now, not {l:?}")),
             },
         };
+        let waits_for = waits_for.or_else(|| self.named(&after));
         Ok(Some(Next {
             what,
+            waits_for,
             look: now + look,
             after,
             said_at: Some(now),
             over: Default::default(),
             more: Map::new(),
         }))
+    }
+
+    /// What a next step waits for, in words, where its assistant gave only the things themselves.
+    fn named(&self, after: &[String]) -> Option<String> {
+        let one = |a: &String| match item(a) {
+            Some((_, n)) => format!("#{n}"),
+            None if a == "release" => "the next release".into(),
+            None => {
+                let r = number('R', a).ok().and_then(|n| self.requests.get(&n));
+                r.map_or(a.clone(), |r| format!("“{}”", r.title))
+            }
+        };
+        (!after.is_empty()).then(|| after.iter().map(one).collect::<Vec<_>>().join(", "))
     }
 
     /// The stage `name` that is for request `n`.
@@ -682,6 +718,9 @@ impl Whole {
             if message.at <= at && message.to != Some(q) {
                 return refuse(format!("M{m} is older than their answer to Q{q}, no yes"));
             }
+        }
+        if self.no_at(n, stage).is_some_and(|at| message.at <= at) {
+            return refuse(format!("M{m} is not newer than what they said is missing"));
         }
         let has = self.requests[&n].passed.get(stage).map(|p| p.by);
         if has.is_some_and(|by| by > By::Words) {
@@ -1175,11 +1214,7 @@ impl Whole {
         if let Some(why) = self.unread(n) {
             return Some(why);
         }
-        let (stages, r, parts) = (&self.about.stages, &self.requests[&n], self.parts(n));
-        let left = match parts.is_empty() {
-            true => left(stages, r, &[]),
-            false => super::its_own(stages, r, &parts),
-        };
+        let left = self.left_of(n);
         let left: Vec<_> = left.iter().map(|s| s.name.as_str()).collect();
         (!left.is_empty()).then(|| format!("it has not passed: {}", left.join(", ")))
     }
@@ -1225,10 +1260,10 @@ impl Whole {
         }
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
-            let built = r.passed.values().map(|p| p.at).max().unwrap_or(0);
-            let again = self.turned_down(n, &s.name).filter(|(_, at)| *at >= built);
-            if again.is_none() {
-                let text = "it waits for the owner, and no question asks them";
+            // Where they can press that it is fine, the list's page asks them by itself.
+            if !self.still_no(n, &s.name) && !self.is_pressable(n, &s.name) {
+                let text = "it waits for the owner, and no question asks them (list_ask), nor do they know \
+                    where to look (list_set, `live`)";
                 return due(Why::Yours, text.into(), moved);
             }
         }
@@ -1249,14 +1284,26 @@ impl Whole {
         due(Why::Nobody, text, moved)
     }
 
-    /// The assistant is told what came since: the owner can't change those answers any more.
+    /// The assistant is told what came since: the owner can't change or take back any of it any more.
     pub fn tell(&mut self, now: u64) {
         self.lower_after_answers(now);
         for q in self.questions.values_mut().filter(|q| q.answer.is_some()) {
             q.taken_at.get_or_insert(now);
         }
-        for r in self.requests.values_mut().filter(|r| r.by_owner) {
-            r.told_at.get_or_insert(now);
+        for r in self.requests.values_mut() {
+            if r.by_owner {
+                r.told_at.get_or_insert(now);
+            }
+            // Until then they can take it back.
+            if let Some(f) = r.fine.as_mut().filter(|f| now >= f.at + GRACE) {
+                f.told_at.get_or_insert(now);
+            }
+        }
+        for m in self.messages.values_mut().filter(|m| m.sorted_at.is_none()) {
+            // The rest of a longer one it has to ask for.
+            if m.text.chars().count() <= SHOWN {
+                m.read_at.get_or_insert(now);
+            }
         }
         for c in self.changes.values_mut().filter(|c| c.verdict.is_some()) {
             c.taken_at.get_or_insert(now);
