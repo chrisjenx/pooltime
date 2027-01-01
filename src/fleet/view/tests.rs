@@ -1001,13 +1001,19 @@ fn opt_p_leaves_an_open_reply_and_a_single_profile_alone() {
         ("o", true, &ProfileFilter::All)
     );
     // Nothing to switch between: it isn't typed either.
-    let mut a = App::new(Some("laptop".into()));
-    a.set_snapshot(fleet());
-    a.handle_key(OPT_P, now);
-    assert_eq!(
-        (a.input.text.as_str(), &a.profile),
-        ("", &ProfileFilter::All)
-    );
+    for known in [0, 1] {
+        let mut a = App::new(Some("laptop".into()));
+        let mut snap = profiled_fleet();
+        snap.machines[0].profiles.truncate(known);
+        a.set_snapshot(snap);
+        assert_eq!(a.profiles().len(), known);
+        a.handle_key(OPT_P, now);
+        assert_eq!(
+            (a.input.text.as_str(), &a.profile),
+            ("", &ProfileFilter::All),
+            "{known}"
+        );
+    }
 }
 
 #[test]

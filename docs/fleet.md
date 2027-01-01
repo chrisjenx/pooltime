@@ -1344,7 +1344,7 @@ acme/shop
 | `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
-`Opt` with a letter or a digit needs a terminal that sends Option as Meta (`Esc`). If `Opt+P` types `π`,
+`Opt` with a letter, a digit or `Enter` needs a terminal that sends Option as Meta (`Esc`). If `Opt+P` types `π`,
 turn that on: in Terminal, Settings → Profiles → Keyboard → "Use Option as Meta Key"; in iTerm2, Settings →
 Profiles → Keys → Left Option key: "Esc+". Option then no longer types other characters there, such as the `@`
 of some keyboards; iTerm2 can leave the right Option key as it is.
