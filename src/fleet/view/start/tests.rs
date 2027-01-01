@@ -390,7 +390,7 @@ fn what_is_missing_stands_there_before_the_start() {
         println!("{}", w.screen());
         w.has("! GitHub isn't signed in on mini-1.");
         w.has("From here: pooltime ssh mini-1, then gh auth login --insecure-storage");
-        w.has("❯ 1. Look again 2. Start without GitHub 3. Another repository…");
+        w.has("❯ 1. Look again 2. Start reading without GitHub 3. Another repository…");
         w.key(KeyCode::Char('2'));
         assert_eq!(w.wants(), None, "a number only goes there");
         w.key(KeyCode::Enter);
@@ -432,7 +432,7 @@ fn a_folder_is_trusted_only_by_a_yes_to_what_was_read() {
     println!("{}", w.screen());
     w.has("! GitHub isn't signed in on mini-1.");
     w.has("doesn't trust the folder ~/git/shop yet");
-    w.has("2. Trust the folder, and start without GitHub");
+    w.has("2. Trust the folder and start reading without GitHub");
     // Where it can't all be read there is no yes.
     let mut w = Way::about(lacks("trust"), (40, 9));
     w.key(KeyCode::Enter);
@@ -549,6 +549,39 @@ fn what_it_had_before_is_gone_on_with_only_when_they_say_so() {
     w.key(KeyCode::Down);
     w.key(KeyCode::Enter);
     assert_eq!(w.begins()["keep"], json!(false));
+}
+
+/// Whatever is missing and however small the window: no start without what it costs, and no two choices
+/// that read the same.
+#[test]
+fn a_start_says_what_it_costs_and_each_choice_what_it_does() {
+    let mut all = lacks("trust");
+    for what in ["github", "plugin"] {
+        let m = lacks(what)["missing"][0].clone();
+        all["missing"].as_array_mut().unwrap().push(m);
+    }
+    all["prepare"]["plugin"] = json!(true);
+    all["before"] = json!({"list": "l0", "open": 4});
+    let w = Way::about(all.clone(), (80, 24));
+    println!("{}", w.screen());
+    w.has("2. Trust the folder and go on with that list without GitHub");
+    w.has("3. Trust the folder and start with an empty list without GitHub");
+    for found in [all, lacks("trust"), lacks("github"), checked()] {
+        for height in 4..30 {
+            let mut w = Way::about(found.clone(), (80, height));
+            let n = if found["missing"].to_string().contains("github") {
+                '2'
+            } else {
+                '1'
+            };
+            w.key(KeyCode::Char(n));
+            let costs = w.screen().contains("It uses your Claude plan");
+            w.key(KeyCode::Enter);
+            let starts = matches!(w.wants(), Some(Do::Begin { .. }));
+            assert!(costs || !starts, "80x{height}\n{}", w.screen());
+            assert!(starts || height < 24, "80x{height}\n{}", w.screen());
+        }
+    }
 }
 
 #[test]
@@ -916,6 +949,9 @@ fn a_repository_that_is_only_here_is_told_from_one_elsewhere() {
     };
     assert_eq!(io::look(&dir, None, &none), unpushed);
     assert_eq!(here(&dir), unpushed);
+    // A bare clone with worktrees never has such a record.
+    git(&dir, &["config", "--unset-all", "remote.origin.fetch"]);
+    assert_eq!(here(&dir), Here::Repo(repo.clone()));
     git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     assert_eq!(io::look(&dir, None, &none), Here::Repo(repo));
 }

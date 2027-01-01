@@ -599,19 +599,22 @@ impl App {
             if c.has("github").is_some() {
                 out.push(again());
             }
-            let says = |what: &str| match (c.has("trust"), c.has("github"), s.failed) {
-                (Some(_), Some(_), _) => "Trust the folder, and start without GitHub".to_owned(),
-                (None, Some(_), _) => "Start without GitHub".to_owned(),
-                (Some(_), None, _) => format!("Trust the folder and {what}"),
-                (None, None, true) => "Try again".to_owned(),
-                (None, None, false) => {
-                    let mut c = what.chars();
-                    let first = c.next().into_iter().flat_map(char::to_uppercase);
-                    first.chain(c).collect()
-                }
+            // Each says all that it does.
+            let says = |what: &str| {
+                let trust = c.has("trust").map_or("", |_| "trust the folder and ");
+                let without = c.has("github").map_or("", |_| " without GitHub");
+                let all = format!("{trust}{what}{without}");
+                let mut c = all.chars();
+                let first = c.next().into_iter().flat_map(char::to_uppercase);
+                first.chain(c).collect::<String>()
+            };
+            let start = if s.failed {
+                "try again"
+            } else {
+                "start reading"
             };
             match c.before {
-                None => out.push(row_of(Choice::Begin(None), says("start reading"), "")),
+                None => out.push(row_of(Choice::Begin(None), says(start), "")),
                 Some(_) => {
                     let keep = Choice::Begin(Some(true));
                     out.push(row_of(keep, says("go on with that list"), ""));

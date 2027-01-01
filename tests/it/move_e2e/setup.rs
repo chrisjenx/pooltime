@@ -195,7 +195,7 @@ async fn from_the_list(rig: &Rig) {
     seen(&mut v, "list");
     v.keys(b"\r");
     // The mini reports its checkout a moment after it is up: this goes on by itself then.
-    v.shows("2. Trust the folder, and start without GitHub")
+    v.shows("2. Trust the folder and start reading without GitHub")
         .await;
     seen(&mut v, "start");
     v.shows("GitHub isn't signed in on mini-1").await;

@@ -34,7 +34,6 @@ enum Weight {
     Blank,
     What,
     Reads,
-    Plan,
     /// A yes covers it.
     Must,
 }
@@ -159,7 +158,7 @@ impl Text {
     /// Leave out what matters least until `height` rows are enough. Whether something that a yes covers
     /// has no room.
     fn fit(&mut self, height: usize, at: usize) -> bool {
-        for weight in [Weight::What, Weight::Reads, Weight::Plan] {
+        for weight in [Weight::What, Weight::Reads] {
             if self.rows.len() <= height {
                 return false;
             }
@@ -189,7 +188,7 @@ impl Text {
 const WHAT: &str = "You say what you want. It starts Claude Code sessions that do the work, sees each one \
                     through until it is merged and released, and asks you only what you must decide. It \
                     writes no code itself.";
-/// The same where there is little room: nobody starts one without having seen what it costs.
+/// The same where there is little room.
 const WHAT_SHORT: &str = "You say what you want, it runs the Claude Code sessions that do it.";
 const PLAN_SHORT: &str = " its sessions count as yours. Pause it or turn it off at any time.";
 const READS: (&str, &str) = (
@@ -464,7 +463,8 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
         t.say(READS.0, READS.1, Style::new(), Weight::Reads);
         t.gap();
         let plan = if t.tight { PLAN_SHORT } else { PLAN.1 };
-        t.say(PLAN.0, plan, Style::new(), Weight::Plan);
+        // Nobody starts one without having seen that.
+        t.say(PLAN.0, plan, Style::new(), Weight::Must);
         if let Some(m) = c.has("plugin") {
             t.say("", &m.says, Style::new(), Weight::Must);
         }
@@ -538,7 +538,8 @@ fn hint(
         return Line::styled(format!("{pad}{}", cut(&st.text, width)), style);
     }
     let text = match choices.is_empty() {
-        true if s.going.is_some() => "esc to go back: it goes on",
+        true if s.project().is_some_and(|p| app.begun(p).is_some()) => "esc to go back: it goes on",
+        true if s.going.is_some() => "esc to go back: it goes on as long as the view is open",
         true => "esc to go back",
         false => "↑/↓ to choose · enter to select · esc to go back",
     };

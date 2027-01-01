@@ -127,7 +127,10 @@ pub fn here(dir: &Path) -> Here {
             Some(repo) => {
                 // What was never pushed nor fetched isn't there, as far as this folder knows.
                 let any = git_out(&root, &["for-each-ref", "--count=1", "refs/remotes"]);
-                match any.is_some_and(|r| r.trim().is_empty()) {
+                // A bare clone with worktrees keeps no record of that.
+                let fetch = format!("remote.{}.fetch", of.unwrap_or(&"origin"));
+                let keeps = git_out(&root, &["config", "--get-all", &fetch]).is_some();
+                match keeps && any.is_some_and(|r| r.trim().is_empty()) {
                     true => Here::Unpushed { dir: root, repo },
                     false => Here::Repo(repo),
                 }
