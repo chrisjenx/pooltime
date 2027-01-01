@@ -564,7 +564,7 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     p.has("8 to answer");
     p.key(KeyCode::Char('3'));
     p.quick(KeyCode::Enter);
-    let t = p.now + HOLD;
+    let t = p.now;
     let sent = p.app.answers_due(t, false, false);
     assert_eq!(sent.len(), 1);
     assert_eq!((&sent[0].key, sent[0].picked), (&Key::Asked(1), Some(3)));
@@ -605,7 +605,7 @@ fn an_answer_that_can_not_be_handed_over_is_kept_and_one_that_is_refused_is_open
         Some("enter to answer cart with this")
     );
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!(sent.words.as_deref(), Some("only on sundays"));
     p.app.answer_sent(&sent, Err(refused(502)), p.now);
     p.has("waits for the server");
@@ -638,7 +638,7 @@ fn after_what_can_not_be_undone_enter_changes_it() {
     p.has("❯✓ Delete the 340 test orders from last spring?");
     p.has("\n   Delete the 340 orders for good\n");
     p.has("goes in 10s · enter to change it");
-    assert!(p.app.answers_due(p.now + HOLD, false, false).is_empty());
+    assert!(p.app.answers_due(p.now, false, false).is_empty());
     p.quick(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
     assert_eq!(p.page().open_question(), Some(&Key::Asked(4)));
@@ -721,6 +721,7 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
         text,
         send_id,
         about,
+        missing: false,
     }) = p.key(KeyCode::Enter)
     else {
         panic!("it was not sent");
@@ -1340,7 +1341,7 @@ fn a_draft_that_was_given_up_stays_out_of_the_way() {
         p
     };
     let mut p = given_up();
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!((sent.picked, sent.words.as_deref()), (Some(3), None));
     p.app.page_sync();
     assert!(p.page().words.field.is_empty());

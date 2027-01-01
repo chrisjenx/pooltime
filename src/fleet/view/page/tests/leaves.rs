@@ -39,7 +39,7 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
     let mut p = Page_::open(&day(), (104, 60));
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.app.answer_sent(&sent, Ok(6), p.now);
     p.come(&with(6, json!({"answer": yes(NOW)})));
     p.has(&format!("✓ {ASKS}  Yes"));
@@ -259,7 +259,7 @@ fn a_sessions_question_leaves_once_that_has_the_answer() {
     let (mut p, _, key) = dialog();
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.wait(LEAVES * 2);
     assert!(p.has_row(&key), "it is on its way");
     p.app.answer_sent(&sent, Ok(0), p.now);

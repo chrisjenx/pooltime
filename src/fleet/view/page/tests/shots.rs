@@ -321,7 +321,6 @@ fn scripts_shots(s: &mut Shots) {
             let mut p = asked(&mut l, proposal("announced", NEWS), size);
             p.key(KeyCode::Char('1'));
             p.key(KeyCode::Enter);
-            p.now += HOLD_FOR_GOOD;
             let sent = p.app.answers_due(p.now, false, false).remove(0);
             replaced(&mut l, &blog());
             l["rev"] = json!(6);
@@ -535,7 +534,7 @@ fn shots() {
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('2'));
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.app
         .answer_sent(&sent, Err(anyhow::anyhow!("no route")), p.now);
     l["rev"] = json!(6);
@@ -600,7 +599,7 @@ fn shots() {
         s.take(tag, "A session's question, just answered", &mut p);
         of(&mut f, "sale").offline_since = Some(NOW);
         p.app.set_snapshot(f);
-        let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+        let sent = p.app.answers_due(p.now, false, false).remove(0);
         p.app
             .answer_sent(&sent, Err(anyhow::anyhow!("no route")), p.now);
         p.app.lists.held[0].tried = None;

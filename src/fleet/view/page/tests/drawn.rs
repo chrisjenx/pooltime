@@ -198,11 +198,14 @@ pub(super) fn listed() -> (Value, Snapshot) {
     }
     let passed = ["planned", "building", "in review", "merged", "live"];
     let yesterday = NOW - 17 * HOUR;
-    for (title, at) in [
+    for (i, (title, at)) in [
         ("Postcode check", yesterday),
         ("Faster search", yesterday),
         ("Wish list", NOW - 4 * DAY),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut r = request(title, &passed, "", 9 * DAY);
         let proof = if at == yesterday {
             "release 2.4"
@@ -210,7 +213,8 @@ pub(super) fn listed() -> (Value, Snapshot) {
             "release 2.3"
         };
         r["stands"] = json!({"state": "close", "live": {"since": at, "proof": proof},
-            "press": {"title": title, "closes": true}});
+            "press": {"title": title, "closes": true, "since": at, "proof": proof,
+                "items": [{"request": format!("R{}", i + 20), "title": title}]}});
         all.push(r);
     }
     let mut r = request("Search by colour", &["planned"], "", 9 * DAY);

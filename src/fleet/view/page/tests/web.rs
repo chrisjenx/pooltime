@@ -63,7 +63,7 @@ fn a_question_answered_in_the_browser_shows_its_answer_from_the_press_on() {
     p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(1));
     p.key(KeyCode::Enter);
     assert_eq!(p.page().open_question(), None);
-    assert!(p.app.answers_due(p.now + 2 * HOLD, true, true).is_empty());
+    assert!(p.app.answers_due(p.now, true, true).is_empty());
     assert!(p.app.answers_unsent().is_empty() && p.app.answered_here().is_empty());
 
     p.app
@@ -106,10 +106,7 @@ fn an_answer_from_the_browser_that_is_not_taken_leaves_the_question_waiting() {
     p.key(KeyCode::Enter);
     p.app.web_goes(to_list(Some(1), None));
     p.app.web_back(&to_list(Some(1), None));
-    assert_eq!(
-        p.app.answers_due(p.now + HOLD, false, false)[0].picked,
-        Some(2)
-    );
+    assert_eq!(p.app.answers_due(p.now, false, false)[0].picked, Some(2));
 }
 
 #[test]
@@ -177,7 +174,7 @@ fn the_browser_hears_what_was_answered_here() {
     assert_eq!(p.app.answered_here(), [one.clone()]);
     assert!(one.is(Some("l1"), &Key::Asked(1)) && !one.is(Some("l2"), &Key::Asked(1)));
     // Until the list has it.
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.app.answer_sent(&sent, Ok(6), p.now);
     assert_eq!(p.app.answered_here(), [one]);
     p.come(&answered(6));
@@ -193,7 +190,7 @@ fn the_browser_hears_what_was_answered_here() {
     let one = here(key, None, "Green");
     assert_eq!(p.app.answered_here(), [one.clone()]);
     // Until the fleet has it.
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.app.answer_sent(&sent, Ok(0), p.now);
     p.app.set_snapshot(f.clone());
     assert_eq!(p.app.answered_here(), [one]);

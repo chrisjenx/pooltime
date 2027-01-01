@@ -178,7 +178,7 @@ impl Page_ {
     }
 
     fn held(&mut self) -> Vec<Send> {
-        let t = self.now + HOLD;
+        let t = self.now;
         self.app.answers_due(t, false, false)
     }
 }

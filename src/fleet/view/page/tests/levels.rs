@@ -211,7 +211,6 @@ fn a_yes_that_may_have_arrived_is_not_taken_back_unseen() {
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    p.now += HOLD_FOR_GOOD;
     let mut s = sent(&mut p).remove(0);
     s.tried = Some(p.now);
     let now = p.now;
@@ -230,7 +229,6 @@ fn no_and_own_words_go_as_they_are() {
         p.key(KeyCode::Char(n));
         p.key(KeyCode::Enter);
         p.has("enter to change it");
-        p.now += HOLD;
         assert_eq!(sent(&mut p).remove(0).said().unwrap(), said);
     }
     let (mut p, _) = proposed((104, 40));
@@ -238,7 +236,6 @@ fn no_and_own_words_go_as_they_are() {
     p.key(KeyCode::Char('4'));
     p.write("only on workdays");
     p.key(KeyCode::Enter);
-    p.now += HOLD;
     let s = sent(&mut p).remove(0);
     assert_eq!(
         (s.said().unwrap(), s.words.as_deref()),
