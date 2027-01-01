@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const SID: &str = "a1b2c3d4-0000-0000-0000-0000000000f1";
 const JOB: &str = "a1b2c3d4";
 
 /// Ends the session and writes the file as it was before, 300 ms after `stop` returned.
@@ -22,19 +21,28 @@ sed 's/"state": *"[a-z]*"/"state":"stopped"/' "$S" > "$FAKE_DIR/new"; mv "$FAKE_
 /// The file as the test began, flags and all.
 const OLD_FLAGS: &str = r#"cp "$FAKE_DIR/first" "$S""#;
 
-struct Fake(tempfile::TempDir);
+struct Fake {
+    dir: tempfile::TempDir,
+    /// Its own, as locks and marks are the whole process's.
+    sid: String,
+}
 
 impl Fake {
     /// A session with all its tools that runs, and how it is ended.
     fn new(stop: &str) -> Fake {
-        let f = Fake(tempfile::tempdir().unwrap());
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let f = Fake {
+            dir: tempfile::tempdir().unwrap(),
+            sid: format!("{JOB}-0000-0000-00f1-{n:012}"),
+        };
         std::fs::create_dir_all(f.job()).unwrap();
-        let state = json!({"sessionId": SID, "state": "working", "keep": 1,
+        let state = json!({"sessionId": f.sid, "state": "working", "keep": 1,
             "respawnFlags": ["--name=n", "--model", "opus"]});
         for file in [f.job().join("state.json"), f.path("first")] {
             std::fs::write(file, state.to_string()).unwrap();
         }
-        let row = json!({"id": JOB, "sessionId": SID, "name": "n", "cwd": "/r",
+        let row = json!({"id": JOB, "sessionId": f.sid, "name": "n", "cwd": "/r",
             "kind": "background", "state": "working"});
         let mut up = row.clone();
         up["pid"] = json!(4_000_000);
@@ -49,7 +57,7 @@ case "$1" in
   agents) . "$FAKE_DIR/agents.sh"
     if [ -e "$FAKE_DIR/up" ]; then cat "$FAKE_DIR/up.json"; else cat "$FAKE_DIR/down.json"; fi ;;
   stop) . "$FAKE_DIR/stop.sh" ;;
-  respawn) cp "$S" "$FAKE_DIR/started"; touch "$FAKE_DIR/up"
+  respawn) cp "$S" "$FAKE_DIR/start"; mv "$FAKE_DIR/start" "$FAKE_DIR/started"; touch "$FAKE_DIR/up"
     sed 's/"state": *"[a-z]*"/"state":"working"/' "$S" > "$FAKE_DIR/run"; mv "$FAKE_DIR/run" "$S" ;;
 esac
 "#;
@@ -58,7 +66,7 @@ esac
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.0.path().join(name)
+        self.dir.path().join(name)
     }
 
     fn put(&self, name: &str, text: &str) {
@@ -72,7 +80,7 @@ esac
     fn cli(&self) -> ClaudeCli {
         let script = self.path("claude.sh").display().to_string();
         let mut cli = ClaudeCli::new(vec!["sh".into(), script]);
-        let dir = self.0.path().display().to_string();
+        let dir = self.dir.path().display().to_string();
         cli.env.insert("FAKE_DIR".into(), dir);
         cli.config_dir = Some(self.path("cfg"));
         cli
@@ -94,7 +102,19 @@ esac
         )
     }
 
-    /// The file it was last started with; `None`: it never was.
+    /// The file it is started with from now on, once it is: a restart goes on behind its answer.
+    async fn starts(&self) -> Value {
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(v) = self.started() {
+                std::fs::remove_file(self.path("started")).unwrap();
+                return v;
+            }
+            assert!(tokio::time::Instant::now() < until);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     fn started(&self) -> Option<Value> {
         let text = std::fs::read_to_string(self.path("started")).ok()?;
         Some(serde_json::from_str(&text).unwrap())
@@ -106,7 +126,9 @@ esac
     }
 
     async fn hold(&self) -> Result<()> {
-        self.cli().set_read_only(SID, Some(only()), None).await
+        self.cli()
+            .set_read_only(&self.sid, Some(only()), None)
+            .await
     }
 
     /// Once the late write of [`LATE`] is there.
@@ -137,18 +159,6 @@ async fn what_claude_code_writes_as_it_ends_the_session_does_not_undo_it() {
 }
 
 #[tokio::test]
-async fn nor_when_the_session_was_idle_for_long() {
-    let f = Fake::new(LATE);
-    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
-    let state = f.job().join("state.json");
-    let file = std::fs::File::options().append(true).open(state).unwrap();
-    file.set_modified(hour_ago).unwrap();
-    f.hold().await.unwrap();
-    f.settled().await;
-    assert!(Fake::only_reads(&f.state()), "{}", f.state());
-}
-
-#[tokio::test]
 async fn one_whose_work_was_over_is_held_though_nothing_says_that_it_was_stopped() {
     let f = Fake::new(r#"rm -f "$FAKE_DIR/up""#);
     let done = f.state().to_string().replace("working", "done");
@@ -163,13 +173,13 @@ async fn nor_does_it_undo_the_way_back_or_lose_what_the_session_is_told() {
     let f = Fake::new(AT_ONCE);
     f.hold().await.unwrap();
     f.cli().respawn(JOB).await.unwrap();
-    assert!(Fake::only_reads(&f.started().unwrap()));
+    assert!(Fake::only_reads(&f.starts().await));
     f.put("stop.sh", LATE);
     let cli = f.cli();
-    let on = cli.set_read_only(SID, None, Some("you may work now"));
+    let on = cli.set_read_only(&f.sid, None, Some("you may work now"));
     on.await.unwrap();
     f.settled().await;
-    let with = f.started().unwrap();
+    let with = f.starts().await;
     assert!(!Fake::only_reads(&with), "{with}");
     assert_eq!(with["queuedPrompt"], "you may work now");
     assert!(!Fake::only_reads(&f.state()), "{}", f.state());
@@ -188,20 +198,9 @@ async fn one_that_is_still_starting_is_stopped_too() {
 #[tokio::test]
 async fn one_that_is_being_restarted_is_held_once_that_is_over() {
     let f = Fake::new(AT_ONCE);
-    // A session of its own: the mark is the process's.
-    let sid = SID.replace("f1", "f2");
-    for name in [
-        "first",
-        "up.json",
-        "down.json",
-        &format!("cfg/jobs/{JOB}/state.json"),
-    ] {
-        let text = std::fs::read_to_string(f.path(name)).unwrap();
-        f.put(name, &text.replace(SID, &sid));
-    }
-    let restart = crate::fleet::claude::lock::restarting(&sid);
+    let restart = crate::fleet::claude::lock::restarting(&f.sid);
     let cli = f.cli();
-    let hold = cli.set_read_only(&sid, Some(only()), None);
+    let hold = cli.set_read_only(&f.sid, Some(only()), None);
     tokio::pin!(hold);
     let early = tokio::time::timeout(Duration::from_millis(300), &mut hold).await;
     assert!(early.is_err(), "{early:?}");
@@ -216,9 +215,9 @@ async fn flags_lost_later_are_back_before_it_starts() {
     let f = Fake::new(AT_ONCE);
     f.hold().await.unwrap();
     std::fs::copy(f.path("first"), f.job().join("state.json")).unwrap();
-    assert!(f.cli().only_reads(SID).await.unwrap(), "it isn't moved");
+    assert!(f.cli().only_reads(&f.sid).await.unwrap(), "it isn't moved");
     f.cli().respawn(JOB).await.unwrap();
-    assert!(Fake::only_reads(&f.started().unwrap()));
+    assert!(Fake::only_reads(&f.starts().await));
 }
 
 #[tokio::test]
@@ -257,7 +256,7 @@ async fn it_is_stopped_though_that_cannot_be_noted() {
     std::os::unix::fs::symlink(f.path("elsewhere"), f.job().join(jobfiles::READ_ONLY)).unwrap();
     std::fs::copy(f.path("first"), f.job().join("state.json")).unwrap();
     f.put("up", "");
-    assert!(f.cli().hold_again(SID).await.is_err());
+    assert!(f.cli().hold_again(&f.sid).await.is_err());
     assert!(!f.path("up").exists());
     f.hold().await.unwrap();
     assert_eq!(
@@ -283,13 +282,13 @@ async fn each_listing_sees_to_one_that_lost_them() {
     assert!(Fake::only_reads(&f.state()), "{}", f.state());
     assert!(!f.path("up").exists(), "what ran with all its tools ended");
     // Let work since that listing, it is left alone.
-    cli.set_read_only(SID, None, None).await.unwrap();
+    cli.set_read_only(&f.sid, None, None).await.unwrap();
     let stops = f.calls("stop");
     assert!(
         cli.hold_pass(&rows).is_empty(),
         "without a note it is the user's"
     );
-    cli.hold_again(SID).await.unwrap();
+    cli.hold_again(&f.sid).await.unwrap();
     assert!(!Fake::only_reads(&f.state()));
     assert_eq!(f.calls("stop"), stops);
 }

@@ -677,12 +677,17 @@ fn what_came_of_a_reply_is_told_apart() {
         };
         assert!(why.starts_with(want), "{why}");
     }
-    // Its machine has it, and gives it to the session later.
-    let queued = reply_end(
-        "Cards",
-        said(&format!("{REPLY_QUEUED} but it did not start")),
-    );
-    assert!(matches!(queued, Ended::Arrived(_, true)));
+    // Its machine has it, and gives it to the session later: never "sent", whether it calls that ok or not.
+    for ok in [false, true] {
+        let r = CommandResult {
+            ok,
+            error: Some(format!("{REPLY_QUEUED}: it did not start")),
+            ..Default::default()
+        };
+        let queued = reply_end("Cards", Ok(("mini-2".into(), r)));
+        let want = format!("Cards: {REPLY_QUEUED}: it did not start");
+        assert_eq!(queued, Ended::Arrived(want, true));
+    }
     let ok = CommandResult {
         ok: true,
         ..Default::default()

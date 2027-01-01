@@ -117,8 +117,12 @@ On the new machine (with or without pooltime running):
 ```sh
 pooltime accounts import ~/pool.age        # asks for the passphrase
 rm ~/pool.age
-pooltime connect --all                     # point this machine's Claude Code profiles at it
+pooltime service install                   # when no pool runs here yet: connect needs one
+pooltime connect default                   # each Claude Code profile to point at it, or --all
 ```
+
+If `connect` says "pooltime is not running", the service is still starting: run it again after a few
+seconds.
 
 **Never two live pools with the same accounts.** Refresh tokens rotate: when one machine refreshes
 an account's sign-in, the copy on the other machine stops working (and the other way round), so
@@ -163,7 +167,7 @@ What moves and what does not:
 |---|---|
 | every account's `account.toml` and `credentials.json` | `config.toml`'s `[[profiles]]` (Claude Code profile paths on the old machine): run `pooltime connect` on the new one |
 | routing priority, weight, temporary weights, expected identity | `run/` (pid, management key: generated anew) |
-| `config.toml` (port, tuning, proxy key, timeouts, retention, alerts) | `logs/` |
+| `config.toml` (tuning, timeouts, retention, alerts, and also `[fleet]` and `[plugins]`: turn those off on the machine that should not run them; for the port and the proxy key see below) | `logs/` |
 | `models.toml` (model mappings) | `pooltime.db` (journal, usage history, rate-limit and error state) unless `--with-history` |
 | with `--with-history`: `pooltime.db`, as a consistent copy taken while the pool runs | |
 

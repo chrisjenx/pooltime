@@ -17,8 +17,17 @@ Rules that hold throughout:
 
 Use pooltime v1.0.0 or later (`pooltime --version`).
 
-1. **Sign in two accounts that bro does not use**. Each opens a browser; in paste mode, run it in
-   your own terminal.
+1. **Start pooltime in the foreground** on its default port (3460), next to bro:
+
+   ```sh
+   pooltime serve
+   ```
+
+   (If it refuses because bro is answering and imported accounts are enabled, you have imported
+   bro accounts into this home already: use a fresh `POOLTIME_HOME` for the shadow run.)
+
+2. **Sign in two accounts that bro does not use**, in another terminal. Each opens a browser; in
+   paste mode, run it in your own terminal.
 
    ```sh
    pooltime accounts add <spare-1> --email <spare-1-email>
@@ -28,19 +37,10 @@ Use pooltime v1.0.0 or later (`pooltime --version`).
    pooltime accounts list
    ```
 
-2. **Start pooltime in the foreground** on its default port (3460), next to bro:
-
-   ```sh
-   pooltime serve
-   ```
-
-   (If it refuses because bro is answering and imported accounts are enabled, you have imported
-   bro accounts into this home already: use a fresh `POOLTIME_HOME` for the shadow run.)
-
 3. **Connect one scratch profile** (a settings dir you don't use for real work), in another terminal:
 
    ```sh
-   mkdir -p ~/.claude-pooltime-shadow
+   mkdir -p ~/.claude-pooltime-shadow && echo '{}' > ~/.claude-pooltime-shadow/settings.json
    pooltime connect ~/.claude-pooltime-shadow --statusline
    pooltime doctor
    ```
@@ -96,6 +96,9 @@ left alone.
    pooltime connect default claude-personal --statusline --mcp
    pooltime doctor
    ```
+
+   If `connect` says "pooltime is not running", the service is still starting: run it again after a
+   few seconds.
 
    The cutover is complete when `pooltime doctor` shows every line ✓ (or `i`) and exits 0. Restart
    any Claude Code session that was open before `connect`.

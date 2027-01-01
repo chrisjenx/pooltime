@@ -2515,6 +2515,10 @@ mod tests {
                 "commit.gpgsign=false",
                 "-c",
                 "init.defaultBranch=main",
+                // It goes on behind a commit, and its lock file comes and goes while a test compares
+                // what is there.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

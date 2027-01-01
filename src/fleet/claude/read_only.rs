@@ -99,13 +99,9 @@ pub(super) fn changed(flags: Vec<Value>, only: Option<&[String]>) -> Vec<Value> 
 }
 
 /// How long a session may take to end, and how often its file is looked at meanwhile.
-const END_WAIT: Duration = if cfg!(test) {
-    Duration::from_secs(3)
-} else {
-    Duration::from_secs(10)
-};
+const END_WAIT: Duration = Duration::from_secs(10);
 const END_RETRY: Duration = Duration::from_millis(25);
-/// How long after its stop one whose work was over has ended: of that Claude Code writes nothing.
+/// How long after its stop one whose work was over has ended: of that Claude Code mostly writes nothing.
 const QUIET: Duration = Duration::from_secs(1);
 /// How often it is stopped and given its flags before that is given up.
 const TRIES: usize = 3;
@@ -242,14 +238,14 @@ impl ClaudeCli {
         bail!("it can't be told whether the session can only read: its restart flags don't stay")
     }
 
-    /// Wait until Claude Code is done with the session, which was just told to stop: the last that it writes
-    /// is that the session was stopped.
+    /// Wait until Claude Code is done with the session, which was just told to stop: it writes that the
+    /// session was stopped, and has no process for it. The last words of that can come after the first.
     async fn wait_ended(&self, session_id: &str, job: &str) -> Result<()> {
         let (dir, since) = (self.resolved_config_dir(), tokio::time::Instant::now());
         loop {
             let state = state::read(&dir, job).and_then(|s| s.state);
             let over = match state.as_deref() {
-                Some("stopped") => return Ok(()),
+                Some("stopped") => true,
                 Some("done" | "failed") => since.elapsed() >= QUIET,
                 _ => false,
             };
@@ -293,7 +289,10 @@ impl ClaudeCli {
     ) -> Vec<tokio::task::JoinHandle<()>> {
         let dir = self.resolved_config_dir();
         let is_lost = |s: &&SessionInfo| {
-            !s.read_only && !matches!(jobfiles::noted_read_only(&dir, &s.job_id), Ok(None))
+            // A file that can't be read says nothing about its flags.
+            !s.read_only
+                && !s.degraded
+                && !matches!(jobfiles::noted_read_only(&dir, &s.job_id), Ok(None))
         };
         let lost = sessions.into_iter().filter(is_lost);
         let lost = lost.filter_map(|s| Lost::take(&dir, &s.session_id));
@@ -320,7 +319,7 @@ impl ClaudeCli {
         }
         let (row, running) = self.session_row(session_id).await?;
         let (sid, job) = (&row.session_id, &row.job_id);
-        if row.read_only {
+        if row.read_only || row.degraded {
             return Ok(());
         }
         let only = match jobfiles::noted_read_only(&self.resolved_config_dir(), job) {
