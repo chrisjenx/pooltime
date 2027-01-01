@@ -566,6 +566,7 @@ fn ui_loop(
     }
     let uploads = said.slow();
     if !uploads.is_empty() {
+        ending::allow(UPLOADS_END);
         let _ = writeln!(io::stderr(), "Sending your picture to your assistant…");
         let _ = rt.block_on(async {
             tokio::time::timeout(UPLOADS_END, futures_util::future::join_all(uploads)).await
@@ -991,7 +992,8 @@ fn ui_turns(
             }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 let has = pictures.is_some();
-                answers.extend(said.push(rt, has, async move {
+                let its = list.clone();
+                answers.extend(said.push(rt, &its, has, async move {
                     let text = match &pictures {
                         Some(with) => page::compose(&c, &text, with).await,
                         None => Ok(text),

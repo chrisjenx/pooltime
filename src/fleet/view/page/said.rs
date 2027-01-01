@@ -2,6 +2,7 @@
 //! into the folder of the assistant's session ([`Client::upload`], which also reaches one that sleeps), and
 //! the words name it where its tag stands: `[Image #1: .pooltime-uploads/picture-1.png]`.
 
+use std::collections::HashMap;
 use std::future::Future;
 
 use anyhow::Context;
@@ -36,26 +37,29 @@ impl std::fmt::Display for NotSent {
 
 impl std::error::Error for NotSent {}
 
-/// Words on their way to an assistant, which go one after the other: none overtakes one whose pictures are
-/// still being put there.
+/// Words on their way to assistants. Those of one list go one after the other: none overtakes one whose
+/// pictures are still being put there.
 #[derive(Default)]
 pub struct Queue {
-    last: Option<oneshot::Receiver<()>>,
-    /// Those with pictures, and any that wait behind one: they take longer than other answers.
-    slow: Vec<JoinHandle<()>>,
+    /// By list, what ends once the last words for it have gone.
+    last: HashMap<String, oneshot::Receiver<()>>,
+    /// Those with pictures, and any that wait behind one, with their lists: they take longer than other
+    /// answers.
+    slow: Vec<(String, JoinHandle<()>)>,
 }
 
 impl Queue {
     pub fn push(
         &mut self,
         rt: &Tasks,
+        list: &str,
         pictures: bool,
         send: impl Future<Output = ()> + Send + 'static,
     ) -> Option<JoinHandle<()>> {
         let (done, after) = oneshot::channel::<()>();
-        let before = self.last.replace(after);
-        self.slow.retain(|h| !h.is_finished());
-        let slow = pictures || !self.slow.is_empty();
+        let before = self.last.insert(list.to_owned(), after);
+        self.slow.retain(|(_, h)| !h.is_finished());
+        let slow = pictures || self.slow.iter().any(|(l, _)| l == list);
         let task = rt.spawn(async move {
             if let Some(before) = before {
                 // It ends with its sender dropped.
@@ -66,7 +70,7 @@ impl Queue {
         });
         match slow {
             true => {
-                self.slow.push(task);
+                self.slow.push((list.to_owned(), task));
                 None
             }
             false => Some(task),
@@ -75,8 +79,8 @@ impl Queue {
 
     /// Those that the end of the view has to wait longer for.
     pub fn slow(&mut self) -> Vec<JoinHandle<()>> {
-        self.slow.retain(|h| !h.is_finished());
-        std::mem::take(&mut self.slow)
+        self.slow.retain(|(_, h)| !h.is_finished());
+        self.slow.drain(..).map(|(_, h)| h).collect()
     }
 }
 
@@ -233,20 +237,30 @@ mod tests {
         let (mut queue, sent) = (Queue::default(), Arc::new(Mutex::new(Vec::new())));
         let (upload, uploaded) = oneshot::channel::<()>();
         let to = sent.clone();
-        let quick = queue.push(&rt, true, async move {
+        let quick = queue.push(&rt, "l1", true, async move {
             uploaded.await.unwrap();
             to.lock().unwrap().push("with a picture");
         });
         assert!(quick.is_none());
         let to = sent.clone();
-        let quick = queue.push(&rt, false, async move { to.lock().unwrap().push("words") });
+        let quick = queue.push(
+            &rt,
+            "l1",
+            false,
+            async move { to.lock().unwrap().push("words") },
+        );
         assert!(quick.is_none(), "it waits as long as what it is behind");
+        let other = queue.push(&rt, "l2", false, async {});
+        other
+            .expect("another list waits for nothing")
+            .await
+            .unwrap();
         upload.send(()).unwrap();
         for task in queue.slow() {
             task.await.unwrap();
         }
         assert_eq!(*sent.lock().unwrap(), ["with a picture", "words"]);
-        assert!(queue.push(&rt, false, async {}).is_some());
+        assert!(queue.push(&rt, "l1", false, async {}).is_some());
     }
 
     #[tokio::test]
