@@ -61,6 +61,8 @@ jobs:
   compat:
     name: ${{ matrix.tests }} (${{ matrix.os }})
     needs: build
+    # A build that failed for one system leaves the other's tests alone; its own fail without it.
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
