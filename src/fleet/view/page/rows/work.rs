@@ -424,7 +424,12 @@ impl Builder<'_> {
             let done = stages.filter(|x| !matches!(x.group, Group::Yours | Group::Waiting));
             let step = done.rev().find(|x| r.passed.contains_key(&x.name));
             let step = step.map_or("done".into(), |x| plain(&x.name));
-            let when = data::when(at, self.at, None).replace(", ", " ");
+            // The time of day tells something only of yesterday and today.
+            let when = match data::day(at, self.at, None).as_str() {
+                "today" => data::clock(at, None),
+                "yesterday" => format!("yesterday {}", data::clock(at, None)),
+                day => day.to_owned(),
+            };
             format!("{step} since {when}")
         });
         let note = || r.note.as_deref().map(plain);

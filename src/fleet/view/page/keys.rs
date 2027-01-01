@@ -166,7 +166,7 @@ impl Page {
         }
         let opens = self
             .leads_to(app)
-            .map(|(_, name)| format!("→ opens {name}"));
+            .map(|(_, name)| format!("→ opens the session {name}"));
         let with = |first: Vec<String>| {
             let opens = opens.clone().filter(|_| !short);
             first
@@ -179,13 +179,15 @@ impl Page {
             let n = self.options(k).unwrap_or(0) + 1;
             match n {
                 n if self.several(k) && n > 1 => format!("1–{} to tick", n - 1),
-                1 => "1 to choose".to_owned(),
-                n => format!("1–{n} to choose"),
+                1 if short => "1, enter: answer".to_owned(),
+                1 => "1, then enter, to answer".to_owned(),
+                n if short => format!("1–{n}, enter: answer"),
+                n => format!("1–{n}, then enter, to answer"),
             }
         };
         // Without the yes while there is none.
         let answers = |n: &u64| match self.scripts.no_yes.get() {
-            Some(_) => "2–4 to choose".to_owned(),
+            Some(_) => say("2–4, then enter, to answer", "2–4, enter: answer"),
             None => choose(&Key::Change(*n)),
         };
         match &self.at {
@@ -234,16 +236,10 @@ impl Page {
                 Some(n) => with(vec![match n {
                     0 => "1 or ↓ to answer in your own words".to_owned(),
                     _ if self.several(k) => format!("{}, then enter", choose(k)),
-                    // Without the yes while there is none.
-                    n => {
-                        let yes =
-                            matches!(k, Key::Change(_)) && self.scripts.no_yes.get().is_some();
-                        format!(
-                            "{}–{} or ↓ to choose, then enter",
-                            1 + usize::from(yes),
-                            n + 1
-                        )
-                    }
+                    _ => match k {
+                        Key::Change(n) => answers(n),
+                        k => choose(k),
+                    },
                 }]),
                 None => match opens {
                     Some(o) => vec![o, chat],
@@ -385,8 +381,16 @@ impl Page {
                 };
                 vec![label.into(), chat]
             }
-            Spot::Request(n) if self.open == Some(Open::Request(*n)) => {
-                with(vec!["↓ for what you can do".into()])
+            Spot::Request(n) if self.open == Some(Open::Request(*n)) => vec![
+                "↓ for what you can do".into(),
+                say("opt+↑↓ next part", "opt+↑↓ part"),
+                chat,
+            ],
+            Spot::Request(_) => {
+                let part = say("opt+↑↓ next part", "opt+↑↓ part");
+                let opens = opens.clone().filter(|_| !short);
+                let all = [Some("enter opens it".into()), opens, Some(part), Some(chat)];
+                all.into_iter().flatten().collect()
             }
             Spot::On(..) => vec!["enter to open the session".into(), chat],
             Spot::Link(..) => vec!["enter to open it in your browser".into(), chat],
@@ -404,13 +408,15 @@ impl Page {
                 };
                 vec![says.into(), chat]
             }
-            Spot::Question(_)
-            | Spot::Request(_)
-            | Spot::Fold(_)
-            | Spot::Tell(_)
-            | Spot::Decision(_)
-            | Spot::Rule(_)
-            | Spot::HowTo(_) => {
+            Spot::Question(_) => with(vec!["enter opens it".into()]),
+            Spot::Fold(f) => {
+                let says = match self.unfolded.contains(f) {
+                    true => "enter closes it",
+                    false => "enter shows them",
+                };
+                vec![says.into(), say("opt+↑↓ next part", "opt+↑↓ part"), chat]
+            }
+            Spot::Tell(_) | Spot::Decision(_) | Spot::Rule(_) | Spot::HowTo(_) => {
                 vec!["↑↓ to choose, enter to open".into(), chat]
             }
         }
@@ -430,9 +436,11 @@ impl Page {
         match &self.open {
             _ if self.dropping.is_some() => say("esc keeps it", "esc keeps it"),
             _ if self.undoing.is_some() => say("esc keeps it", "esc keeps it"),
-            Some(Open::Question(Key::Change(_))) => say("esc closes it", "esc closes"),
-            Some(Open::Question(_)) => say("esc closes the question", "esc closes"),
-            Some(Open::Request(_)) => say("esc closes the request", "esc closes"),
+            Some(Open::Question(Key::Change(_))) => {
+                say("← or esc: fold it, then leave", "esc folds it")
+            }
+            Some(Open::Question(_)) => say("← or esc: fold it, then leave", "esc folds it"),
+            Some(Open::Request(_)) => say("← or esc closes it", "esc closes it"),
             Some(Open::Levels(a)) if matches!(self.at, Spot::Level(..)) => (
                 format!("esc changes nothing: {}", self.stays(*a)),
                 "esc changes nothing".into(),

@@ -159,11 +159,183 @@ fn itself(size: (u16, u16)) -> Page_ {
     p
 }
 
+/// What the server says of each request of [`drawn`], and the rest of what the pictures of the list have.
+pub(super) fn listed() -> (Value, Snapshot) {
+    let (mut l, mut f) = drawn();
+    for s in &mut f.sessions {
+        if s.info.session_id == "s-sizes" {
+            s.info.activity.as_mut().unwrap().since = Some(NOW - 3 * HOUR);
+        }
+    }
+    let mut all = Vec::new();
+    let parts = [("R1", 3, 5), ("R2", 2, 4)];
+    let done = [
+        "the form is done, the mail is still to do",
+        "the index is built, the search box is still to do",
+    ];
+    for n in 1..=13u64 {
+        let key = format!("R{n}");
+        let r = &mut l["requests"][&key];
+        let who = r["who"][0].clone();
+        let (id, name) = (who["id"].clone(), who["name"].clone());
+        let by = json!({"id": id, "name": name, "says": r["line"]});
+        let mut stands = match n {
+            10 => json!({"state": "answer", "asks": ["Q1"]}),
+            11 => json!({"state": "answer", "asks": ["Q2"]}),
+            12 => json!({"state": "answer", "asks": ["session:s-images"]}),
+            13 => json!({"state": "stuck", "who": by, "stuck":
+                {"why": "idle", "at": NOW - 3 * HOUR, "told_at": NOW - 2 * HOUR}}),
+            _ => json!({"state": "working", "who": by}),
+        };
+        if let Some((_, done, of)) = parts.iter().find(|(k, ..)| *k == key) {
+            stands["parts"] = json!({"done": done, "of": of});
+        }
+        if done.iter().any(|d| r["line"] == *d) {
+            r["line_at"] = json!(NOW - 40_000);
+        }
+        r["stands"] = stands;
+        r["asked_at"] = json!(NOW - 40 * DAY + n * HOUR);
+    }
+    let passed = ["planned", "building", "in review", "merged", "live"];
+    let yesterday = NOW - 17 * HOUR;
+    for (title, at) in [
+        ("Postcode check", yesterday),
+        ("Faster search", yesterday),
+        ("Wish list", NOW - 4 * DAY),
+    ] {
+        let mut r = request(title, &passed, "", 9 * DAY);
+        let proof = if at == yesterday {
+            "release 2.4"
+        } else {
+            "release 2.3"
+        };
+        r["stands"] = json!({"state": "close", "live": {"since": at, "proof": proof},
+            "press": {"title": title, "closes": true}});
+        all.push(r);
+    }
+    let mut r = request("Search by colour", &["planned"], "", 9 * DAY);
+    r["stands"] = json!({"state": "stuck", "stuck":
+        {"why": "ended", "at": NOW - 6 * HOUR, "told_at": NOW - 40 * MINUTE}});
+    all.push(r);
+    let morning = NOW + 20 * HOUR;
+    for (title, what, look) in [
+        (
+            "Cart remembers you",
+            "the checks of #241",
+            NOW + 50 * MINUTE,
+        ),
+        (
+            "Fewer steps to pay",
+            "the checks of #238",
+            NOW + 51 * MINUTE,
+        ),
+        ("Dark footer", "a review of #246", NOW + 2 * HOUR),
+        (
+            "Order mails go out twice",
+            "the next release: #236 is merged",
+            morning,
+        ),
+        (
+            "Footer links to the returns page",
+            "the next release: #243 is merged",
+            morning,
+        ),
+        (
+            "Receipt as a PDF",
+            "the next release: #239 is merged",
+            morning,
+        ),
+        (
+            "Phone number is asked for again",
+            "the delivery service's answer",
+            morning + HOUR,
+        ),
+    ] {
+        let mut r = next(
+            request(title, &["planned"], "", 9 * DAY),
+            "then it goes on",
+            look,
+        );
+        r["stands"] = json!({"state": "waiting", "for": what, "look": look});
+        all.push(r);
+    }
+    let queued = ["Gift cards", "Shop in French"].map(str::to_owned);
+    let more = (3..=18).map(|n| format!("An idea, number {n}"));
+    for (i, title) in queued.into_iter().chain(more).enumerate() {
+        let mut r = request(&title, &[], "", (30 - i as u64) * DAY);
+        r["stands"] = json!({"state": "queued"});
+        all.push(r);
+    }
+    let its = l["requests"].as_object_mut().unwrap();
+    for (i, r) in all.into_iter().enumerate() {
+        its.insert(format!("R{}", i + 20), r);
+    }
+    // The parts of the one that is opened.
+    for (i, (title, state)) in [
+        ("two fields", "closed"),
+        ("the sum", "closed"),
+        ("never below zero", "closed"),
+        ("mail", "working"),
+        ("refund", "queued"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = request(title, &[], "", 2 * DAY);
+        r["parent"] = json!(1);
+        r["stands"] = json!({"state": state, "part": true});
+        if state == "closed" {
+            r["closed_at"] = json!(NOW - DAY);
+        }
+        its.insert(format!("R{}", i + 90), r);
+    }
+    let first = &mut its["R1"];
+    first["words"] =
+        json!("people should be able to use two coupons at once, but never below zero");
+    first["asked_at"] = json!(NOW - 20 * HOUR - 50 * DAY);
+    first["links"] = json!(["https://github.com/example/shop/pull/229"]);
+    l["questions"]["Q3"]["at"] = json!(NOW - 20 * MINUTE);
+    let mut c = super::levels::rule_change();
+    c["at"] = json!(NOW - 5 * MINUTE);
+    l["changes"] = json!({"C1": c});
+    l["about"]["left_at"] = json!(NOW - 24 * HOUR);
+    l["messages"] = json!({
+        "M1": {"text": "all of it", "at": NOW - 50 * DAY, "source": "imported",
+            "sorted_at": NOW - 49 * DAY},
+        "M2": {"text": "can people pick a saturday?", "at": NOW - 5 * HOUR, "source": "pressed",
+            "sorted_at": NOW - 4 * HOUR, "left_out": [{"quote": "can people pick a saturday?",
+                "why": "Not today: the delivery service has it for 2 € more per parcel, but it is \
+                    off in your contract."}]},
+        "M3": {"text": "is the mail part in this release?", "at": NOW - 5 * MINUTE,
+            "source": "pressed", "about": 1},
+    });
+    (l, f)
+}
+
+/// The page with the list of the pictures.
+fn list(size: (u16, u16)) -> Page_ {
+    let (l, f) = listed();
+    let mut p = shown(&l, f, size);
+    p.app.page_begin(p.now);
+    p.screen();
+    p
+}
+
 /// Each picture with its name.
 fn all() -> Vec<(String, Page_)> {
     let mut out = Vec::new();
     for size in SIZES {
         let mut take = |name: &str, p: Page_| out.push((format!("{}_{name}", size.0), p));
+        take("main", list(size));
+        let mut p = list(size);
+        p.key(KeyCode::Esc);
+        at(&mut p, Spot::Request(1));
+        p.key(KeyCode::Enter);
+        take("request", p);
+        let mut p = list(size);
+        p.key(KeyCode::Esc);
+        at(&mut p, Spot::Assistant);
+        take("lower", p);
         take("itself", itself(size));
         let release = || {
             let mut p = itself(size);

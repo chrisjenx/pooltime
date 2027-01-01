@@ -197,17 +197,20 @@ impl Read {
             decisions: numbered(&v["decisions"], 'D').ok_or_else(newer)?,
             ..Whole::default()
         };
-        // All of them or none: two ways to tell would put a request at two places.
-        let stood = |(k, v): (&String, &Value)| {
+        // Of all that are open or of none: two ways to tell would put a request at two places.
+        let one = |(k, v): (&String, &Value)| {
             let s = Stood::deserialize(&v["stands"]).ok()?;
             s.state?;
             Some((number('R', k).ok()?, s))
         };
-        let stood: Option<_> = v["requests"]
-            .as_object()
-            .and_then(|all| all.iter().map(stood).collect());
+        let all = v["requests"].as_object().into_iter().flatten();
+        let mut stood: BTreeMap<u64, Stood> = all.filter_map(one).collect();
+        let open = whole.requests.iter().filter(|(_, r)| r.closed_at.is_none());
+        if !open.clone().all(|(n, _)| stood.contains_key(n)) {
+            stood.clear();
+        }
         Ok(Read {
-            stood: stood.unwrap_or_default(),
+            stood,
             profile: its.profile,
             project: its.project,
             rev: its.rev,
@@ -443,13 +446,14 @@ pub fn states(app: &App, read: &Read, now: u64) -> BTreeMap<u64, Stood> {
     };
     let sessions = &app.snap.sessions;
     let open = (read.whole).all_open(&read.profile, &read.project, sessions, now);
-    read.whole.states(&Look {
+    let all = Look {
         now,
         night: false,
         open: &open,
         told: &HashMap::new(),
         session: &look,
-    })
+    };
+    read.whole.states(&all, true)
 }
 
 /// Whether the server works out how requests stand, and takes what is pressed about them.

@@ -1277,7 +1277,7 @@ fn rows_that_nothing_opens_are_shown_too() {
     }
     let mut p = Page_::open(&l, (104, 24));
     p.quick(KeyCode::Esc);
-    p.app.lists.page.as_mut().unwrap().at = Spot::Fold(Fold::WentOut);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Fold(Fold::Finished);
     p.key(KeyCode::Enter);
     p.has("▾ went out");
     p.has("   Postcode check");

@@ -341,6 +341,14 @@ impl<'a> Builder<'a> {
         vec![Span::styled(format!("{who}{ago:>6}"), grey())]
     }
 
+    /// Who asks `r`, and since when.
+    fn asker(&self, r: &super::Row) -> Vec<Span<'static>> {
+        match r.who.is_empty() {
+            true => self.who("the assistant", r.at),
+            false => self.who(&r.who, r.at),
+        }
+    }
+
     fn text(&mut self, text: &str, indent: usize, style: Style, spot: Option<Spot>) {
         for l in wrap(text, self.width.saturating_sub(indent + 1)) {
             let line = vec![Span::raw(" ".repeat(indent)), Span::styled(l, style)];
@@ -382,7 +390,7 @@ impl<'a> Builder<'a> {
                 r.title.clone(),
                 self.style(&spot, Style::new()),
             ));
-            let line = ends(left, self.who(&r.who, r.at), self.width);
+            let line = ends(left, self.asker(r), self.width);
             return self.push(line, Some(spot));
         }
         let held = self.app.held(&r.key);
@@ -561,7 +569,7 @@ impl<'a> Builder<'a> {
     /// The open question: all it takes to answer it.
     fn question(&mut self, r: &super::Row) {
         let head = Spot::Question(r.key.clone());
-        let right = self.who(&r.who, r.at);
+        let right = self.asker(r);
         let asks = self.page.asks(&r.key).filter(|a| a.whole());
         let q = match &r.key {
             Key::Asked(n) => self.read.whole.questions.get(n).cloned(),

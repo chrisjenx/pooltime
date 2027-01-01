@@ -41,15 +41,12 @@ fn cursor_row(p: &mut Page_) -> usize {
 /// The groups of the day's page: the questions, each stage, each line that unfolds or leads on.
 fn groups() -> Vec<Spot> {
     vec![
-        Spot::Fold(Fold::WentOut),
+        Spot::Fold(Fold::Finished),
         Spot::Request(6),
         Spot::Request(8),
         Spot::Request(13),
         Spot::Request(17),
-        Spot::Fold(Fold::Waits),
-        Spot::Fold(Fold::NotStarted),
-        Spot::Fold(Fold::Done),
-        Spot::Fold(Fold::Found),
+        Spot::Fold(Fold::Queued),
         Spot::Assistant,
     ]
 }
@@ -77,12 +74,12 @@ fn up_goes_to_the_start_of_its_own_group_first() {
     assert_eq!(jump(&mut p, KeyCode::Up), Spot::Request(8));
     assert_eq!(jump(&mut p, KeyCode::Up), Spot::Request(6));
     // An unfolded group is passed over as a whole, and its own line is where it starts.
-    on(&mut p, Spot::Fold(Fold::NotStarted));
+    on(&mut p, Spot::Fold(Fold::Queued));
     p.key(KeyCode::Enter);
     p.quick(KeyCode::Down);
     p.quick(KeyCode::Down);
-    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Fold(Fold::Done));
-    assert_eq!(jump(&mut p, KeyCode::Up), Spot::Fold(Fold::NotStarted));
+    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Assistant);
+    assert_eq!(jump(&mut p, KeyCode::Up), Spot::Fold(Fold::Queued));
 }
 
 #[test]
@@ -90,7 +87,7 @@ fn what_it_lands_on_is_in_sight_with_its_heading_and_rows_of_its_group() {
     for size in [(104, 30), (80, 24), (56, 24)] {
         let mut p = Page_::open(&day(), size);
         p.quick(KeyCode::Esc);
-        on(&mut p, Spot::Fold(Fold::WentOut));
+        on(&mut p, Spot::Fold(Fold::Finished));
         jump(&mut p, KeyCode::Down);
         jump(&mut p, KeyCode::Down);
         let row = cursor_row(&mut p);
@@ -115,14 +112,14 @@ fn a_question_that_is_open_and_words_that_are_typed_stay() {
     let own = Spot::Choice(open.clone(), 4);
     on(&mut p, own.clone());
     p.write("only on phones");
-    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Fold(Fold::WentOut));
+    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Fold(Fold::Finished));
     assert_eq!(p.page().open_question(), Some(&open));
     assert_eq!(p.page().words.own[&open].text, "only on phones");
     let first = Spot::Question(p.page().rows[0].key.clone());
     assert_eq!(jump(&mut p, KeyCode::Up), first);
     // And with words in the field, which stay there.
     p.write("a wish");
-    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Fold(Fold::WentOut));
+    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Fold(Fold::Finished));
     assert_eq!(jump(&mut p, KeyCode::Down), Spot::Request(6));
     assert_eq!(p.page().words.field.text, "a wish");
 }

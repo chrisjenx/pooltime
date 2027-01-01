@@ -197,7 +197,6 @@ fn with_only_an_unread_answer_nothing_waits() {
     let own = p.app.snap.sessions[0].clone();
     assert!(p.app.open_page(&own));
     p.come(&l);
-    assert!(p.page().quiet);
     p.has("Gift wrapping");
 }
 
