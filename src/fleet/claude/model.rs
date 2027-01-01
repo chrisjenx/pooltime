@@ -205,12 +205,13 @@ fn pending() -> std::sync::MutexGuard<'static, HashMap<String, Pending>> {
 }
 
 /// The session's [`ModelInfo`] from its job file and transcript, with its pending change and what
-/// `fleet_tune` set ([`super::tune::current`]).
+/// `fleet_tune` set ([`super::tune::current`]) or the owner picked ([`super::tune::pick`]).
 pub fn info(
     session_id: &str,
     job: Option<&JobState>,
     transcript: Option<&Path>,
     tuned: Option<Tuned>,
+    picked: Option<u64>,
 ) -> ModelInfo {
     let answer = transcript.map(last_answer).unwrap_or_default();
     let flags = job.map(|j| j.respawn_flags.as_slice()).unwrap_or_default();
@@ -225,6 +226,7 @@ pub fn info(
         pending: pending_of(session_id),
         context_tokens: answer.context,
         tuned,
+        picked,
     }
 }
 

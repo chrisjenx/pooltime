@@ -147,19 +147,20 @@ impl View {
     }
 
     /// Wait until the view writes `query`, which the screen doesn't show.
-    async fn asks(&mut self, query: &str) {
+    pub(crate) async fn asks(&mut self, query: &str) {
         let mut got = Vec::new();
         for _ in 0..750 {
             let mut buf = [0u8; 8192];
             if let Ok(n) = self.terminal.as_mut().unwrap().read(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
+                self.screen.process(&buf[..n]);
             }
             if got.windows(query.len()).any(|w| w == query.as_bytes()) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("no {query:?} in {got:?}");
+        panic!("no {query:?} in {:?}", String::from_utf8_lossy(&got));
     }
 
     pub(crate) fn keys(&mut self, bytes: &[u8]) {

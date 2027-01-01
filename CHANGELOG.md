@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.96.0](https://github.com/chrisjenx/pooltime/compare/v1.95.0...v1.96.0) (2027-01-01)
+
+
+### Features
+
+* **app:** pause an assistant or turn it off from the phone ([#929](https://github.com/chrisjenx/pooltime/issues/929)) ([a876a6c](https://github.com/chrisjenx/pooltime/commit/a876a6cbcd4c38afcff6399ef34f2d1969f6ef67))
+* **view:** the answer page goes on to the next question that waits ([#932](https://github.com/chrisjenx/pooltime/issues/932)) ([c381e18](https://github.com/chrisjenx/pooltime/commit/c381e185e3505391bd6b0a1d1b2cb6a267f7a10c)), refs [#856](https://github.com/chrisjenx/pooltime/issues/856)
+
+
+### Bug Fixes
+
+* **fleet:** a session that does nothing no longer counts as waiting at a question ([#925](https://github.com/chrisjenx/pooltime/issues/925)) ([7fd6f15](https://github.com/chrisjenx/pooltime/commit/7fd6f159aa2b2991983d91e8a6b4c35bed255326))
+* **fleet:** looking up pull requests stays free in a busy repository ([#931](https://github.com/chrisjenx/pooltime/issues/931)) ([20ac906](https://github.com/chrisjenx/pooltime/commit/20ac9064458ed02453d936ed40ec74f177d186e4))
+* **fleet:** the cleanup no longer loses work that git overlooks, or that comes up right before a removal ([#909](https://github.com/chrisjenx/pooltime/issues/909)) ([d35d3d7](https://github.com/chrisjenx/pooltime/commit/d35d3d7282d5e6baf428fa44ae469cb9cd8762a5)), refs [#907](https://github.com/chrisjenx/pooltime/issues/907)
+* **fleet:** the list and conversations follow the new server after the pool restarts ([#921](https://github.com/chrisjenx/pooltime/issues/921)) ([87071ff](https://github.com/chrisjenx/pooltime/commit/87071ff86eaca9ae30344fe5d5802bf954e041d2)), refs [#916](https://github.com/chrisjenx/pooltime/issues/916)
+* usage of a short journal, repeated billing alerts and Codex's cached tokens on an account's card ([#903](https://github.com/chrisjenx/pooltime/issues/903)) ([24cdc4c](https://github.com/chrisjenx/pooltime/commit/24cdc4c69ef4f1af2bfe8c6c50046f096e702ab8)), refs [#808](https://github.com/chrisjenx/pooltime/issues/808) [#815](https://github.com/chrisjenx/pooltime/issues/815) [#816](https://github.com/chrisjenx/pooltime/issues/816)
+
 ## [1.95.0](https://github.com/chrisjenx/pooltime/compare/v1.94.0...v1.95.0) (2027-01-01)
 
 

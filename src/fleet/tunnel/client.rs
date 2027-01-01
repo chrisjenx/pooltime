@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::retry::{retry_after, Refused};
 use crate::fleet::route::Route;
 use crate::fleet::tls::{self, Trust};
 
@@ -118,15 +119,25 @@ impl Dialer {
                     .as_deref()
                     .map(String::from_utf8_lossy)
                     .unwrap_or_default();
-                let msg = serde_json::from_str::<serde_json::Value>(&body)
+                let status = resp.status();
+                // Anything but the server's own words is a page of what stands before it.
+                let message = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|v| v["error"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| body.into_owned());
-                let status = resp.status();
-                Err(Refusal(
-                    Some(status.as_u16()),
-                    anyhow!("server answered {status}: {msg}"),
-                ))
+                    .unwrap_or_else(|| status.to_string());
+                let refused = Refused {
+                    status,
+                    retry_after: retry_after(resp.headers()),
+                    message,
+                    code: None,
+                };
+                // Said once where it has no words beside its status.
+                let said = refused.message != status.to_string();
+                let mut e = anyhow::Error::from(refused);
+                if said {
+                    e = e.context(format!("server answered {status}"));
+                }
+                Err(Refusal(Some(status.as_u16()), e))
             }
             Ok(Err(e)) => Err(anyhow::Error::from(e).context("websocket handshake").into()),
         }
