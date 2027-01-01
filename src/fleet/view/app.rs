@@ -2651,7 +2651,8 @@ impl App {
         let plain = !ctrl && !alt && self.input.is_empty() && !self.finding;
         let switches = match key.code {
             KeyCode::Char('p') => alt && !ctrl,
-            // What a Mac terminal types for opt+p unless it is told otherwise. No task starts with it.
+            // What a Mac terminal types for opt+p unless it is told otherwise. The cost: a task can't
+            // start with this Greek letter where there are profiles to switch between.
             KeyCode::Char('π') => plain && self.profiles().len() > 1,
             _ => false,
         };
