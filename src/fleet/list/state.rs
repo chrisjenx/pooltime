@@ -427,7 +427,7 @@ impl Whole {
             return Stood::waits(Some(READS.into()), None);
         }
         let s = match with(&|l| matches!(l, Life::Still(..))) {
-            _ if due.as_ref().is_some_and(|d| d.why == Due::Yours) => {
+            _ if (due.as_ref()).is_some_and(|d| matches!(d.why, Due::Yours | Due::Step)) => {
                 self.stuck(n, Why::Ask, due.map(|d| d.since), look)
             }
             Some((w, s)) => {
