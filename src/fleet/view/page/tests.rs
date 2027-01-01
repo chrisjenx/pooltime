@@ -1498,3 +1498,35 @@ fn it_fits_every_window() {
         }
     }
 }
+
+/// The pictures of a question open from the server's copy where it keeps one, also once the session that
+/// drew them is gone.
+#[test]
+fn pictures_open_from_the_copy_once_their_session_is_gone() {
+    let mut day = day();
+    let q = &mut day["questions"]["Q1"];
+    for p in q["pictures"].as_array_mut().unwrap() {
+        p["session"] = json!("gone");
+    }
+    let open = |capabilities: &[&str]| {
+        let mut p = Page_::open(&day, (104, 60));
+        p.app.snap.server_capabilities = capabilities.iter().map(|c| c.to_string()).collect();
+        // One that waits opens as the whole question; this one's answer is on its way.
+        p.write("1");
+        p.key(KeyCode::Enter);
+        // Set without drawing the page, which would move the cursor off a row that shows no pictures.
+        p.app.lists.page.as_mut().unwrap().at = Spot::Pictures(Key::Asked(1));
+        let a = p.key(KeyCode::Enter);
+        (a, p)
+    };
+    let (a, _) = open(&["question_pictures"]);
+    let Action::Page(Do::Pictures(show)) = a else {
+        panic!("{a:?}");
+    };
+    let copies: Vec<_> = show.pictures.iter().map(|p| p.copy.clone()).collect();
+    let list = copies[0].as_ref().unwrap().0.clone();
+    assert_eq!(copies, [Some((list.clone(), 1, 1)), Some((list, 1, 2))]);
+    let (a, mut p) = open(&[]);
+    assert_eq!(a, Action::None);
+    p.has("the session that has the pictures is gone");
+}

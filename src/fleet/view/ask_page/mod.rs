@@ -988,16 +988,22 @@ async fn told(
                     "the session that has it is gone".to_owned(),
                 )
             };
-            let from = page
-                .now()
-                .it
-                .as_ref()
-                .and_then(|i| i.from.get(w.n)?.clone());
-            let (machine, session, path) = from.ok_or_else(gone)?;
+            let found = page.now().it.as_ref().and_then(|i| {
+                let from = i.from.get(w.n)?.clone()?;
+                Some((from, i.copies.clone()))
+            });
+            let ((machine, session, path), copy) = found.ok_or_else(gone)?;
             let kind = page::picture_kind(&path);
             let kind = kind.ok_or((StatusCode::NOT_FOUND, "it is no picture".to_owned()))?;
-            let got = pages.0.client.file(&machine, &path, Some(&session)).await;
-            let (bytes, _) = got.map_err(|e| (StatusCode::NOT_FOUND, format!("{e:#}")))?;
+            let client = &pages.0.client;
+            let got = match copy {
+                Some((list, n)) => client.question_picture(&list, n, w.n + 1).await,
+                None => {
+                    let got = client.file(&machine, &path, Some(&session)).await;
+                    got.map(|(bytes, _)| bytes)
+                }
+            };
+            let bytes = got.map_err(|e| (StatusCode::NOT_FOUND, format!("{e:#}")))?;
             Ok(([(header::CONTENT_TYPE, kind)], bytes).into_response())
         }
         "/picture" => {
