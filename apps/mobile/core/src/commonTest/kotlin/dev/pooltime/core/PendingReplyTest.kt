@@ -1,6 +1,8 @@
 package dev.pooltime.core
 
 import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.drafts.PlanDraft
+import dev.pooltime.core.drafts.QuestionDraft
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.DialogAnswer
@@ -16,6 +18,7 @@ import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Credentials
 import dev.pooltime.core.store.MemoryStore
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.core.vm.SessionDetailViewModel
 import androidx.lifecycle.viewModelScope
@@ -30,12 +33,17 @@ import io.ktor.http.headersOf
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -46,6 +54,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -105,13 +114,30 @@ class PendingReplyTest {
         val repo = SessionsRepository(conn, scope.backgroundScope, clock = { scope.testScheduler.currentTime })
         private val drafts = DraftStore(testDriver(), scope.backgroundScope)
         val outbox = Outbox(testDriver(), repo, scope.backgroundScope) { scope.testScheduler.currentTime }
-        val vm = SessionDetailViewModel(
-            "s1", repo, conn, drafts, compute = StandardTestDispatcher(scope.testScheduler), clock = { scope.testScheduler.currentTime }, outbox = outbox,
+        val vm = screen()
+
+        /** The session's screen, opened (once more); its rows are built on [compute]. */
+        fun screen(compute: CoroutineDispatcher = StandardTestDispatcher(scope.testScheduler)) = SessionDetailViewModel(
+            "s1", repo, conn, drafts, compute = compute, clock = { scope.testScheduler.currentTime }, outbox = outbox,
         )
 
         init {
             scope.backgroundScope.launch { vm.messages.collect { messages += it } }
             scope.backgroundScope.launch { vm.undo.collect { undos += it } }
+        }
+
+        /** Where building the rows takes its time: the first to start there does that. */
+        fun slowRows() = object : CoroutineDispatcher() {
+            private var rows: Job? = null
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (rows == null) rows = context[Job]
+                val slow = context[Job] === rows
+                scope.backgroundScope.launch {
+                    if (slow) delay(50)
+                    block.run()
+                }
+            }
         }
 
         suspend fun open() {
@@ -182,11 +208,30 @@ class PendingReplyTest {
         assertEquals("Also rename the tab", (vm.transcript.value.items.last() as Item.UserText).text)
     }
 
+    /** Its screen was left and opened again before the conversation had it: the app crashed, each time. */
+    @Test
+    fun aSessionOpensAgainWhileAMessageToItIsNotInTheConversationYet() = rig {
+        send("Also rename the tab")
+        settle()
+        assertEquals(1, sent.size)
+        // On a device what a screen starts runs at once, and its rows can be there before the rest of it is.
+        val atOnce = UnconfinedTestDispatcher(scope.testScheduler)
+        Dispatchers.setMain(atOnce)
+        val again = screen(atOnce)
+        try {
+            again.startTranscript()
+            settle()
+            assertEquals(listOf("Also rename the tab"), again.transcript.value.items.filterIsInstance<Item.UserText>().map { it.text })
+        } finally {
+            again.viewModelScope.cancel()
+        }
+    }
+
     /** What went wrong in #451: with a question open the message was shown nowhere, and lost to its owner. */
     @Test
     fun aMessageToASessionThatWaitsForItsOwnerStaysInView() = rig(listOf(asks), """"state":"blocked","status":"waiting","waiting_for":"permission prompt","needs":"approve Bash"""") {
         assertNotNull(vm.transcript.value.question)
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer(cardOf("t1"), "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(5_000)
         // For its question, answer by answer.
         assertEquals("t1", sent.single()["dialog"]!!.jsonPrimitive.content)
@@ -216,7 +261,7 @@ class PendingReplyTest {
         assertEquals("Which color?" to listOf("Red", "Blue"), asked.question to asked.options.map { it.label })
         assertEquals("warm", asked.options.first().description)
         assertFalse(vm.transcript.value.onlyInSession)
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer(cardOf("unwritten:1"), "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(1)
         assertEquals("unwritten:1", sent.single()["dialog"]!!.jsonPrimitive.content)
         assertNull(vm.transcript.value.question)
@@ -245,7 +290,7 @@ class PendingReplyTest {
         assertFalse(vm.transcript.value.onlyInSession)
         settle(60_000)
         assertEquals(0, sent.size)
-        vm.answer("Which color?: Red\nWhich size?: Blue", listOf(DialogAnswer("Which color?", listOf("Red")), DialogAnswer("Which size?", listOf("Blue"))))
+        vm.answer(cardOf("unwritten:1"), "Which color?: Red\nWhich size?: Blue", listOf(DialogAnswer("Which color?", listOf("Red")), DialogAnswer("Which size?", listOf("Blue"))))
         settle(1)
         assertEquals("unwritten:1", sent.single()["dialog"]!!.jsonPrimitive.content)
     }
@@ -255,7 +300,7 @@ class PendingReplyTest {
     fun anAnswerKeptForAQuestionThatIsInTheConversationByNowStillGoes() = rig(session = unwritten(1, hook = true)) {
         val ok = answer
         answer = { respond("""{"error":"away","code":"try_again"}""", HttpStatusCode.Conflict, json) }
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer(cardOf("unwritten:1"), "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(1)
         val before = sent.size
         answer = ok
@@ -276,7 +321,7 @@ class PendingReplyTest {
     /** With nothing in front of it, an answer never says it waits for the question it answers. */
     @Test
     fun anAnswerItsQuestionNeverTookSaysSo() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer(cardOf("t1"), "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(5_000)
         report()
         assertEquals(Delivery.Held(HeldBy.Start), kept.single().kept!!.delivery)
@@ -306,7 +351,7 @@ class PendingReplyTest {
     @Test
     fun aRefusedAnswerBringsItsCardBackAndStays() = rig(listOf(asks), """"state":"blocked"""") {
         answer = { respond("""{"error":"moved on","code":"moved_on"}""", HttpStatusCode.Conflict, json) }
-        vm.answer("Red")
+        vm.answer(cardOf("t1"), "Red")
         settle()
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
         assertNotNull(vm.transcript.value.question)
@@ -390,7 +435,7 @@ class PendingReplyTest {
         vm.stopTranscript()
         repo.stop()
         settle()
-        vm.answer("Yes, go ahead with the plan.")
+        vm.answer(cardOf("planA"), "Yes, go ahead with the plan.")
         settle()
         assertEquals(0, sent.size)
         rows = rows + """{"offset":20,"uuid":"r1","role":"user","blocks":[{"type":"tool_result","tool_use_id":"planA","text":"The user refused the plan."}]}""" + plan("planB", 30)
@@ -404,11 +449,154 @@ class PendingReplyTest {
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
     }
 
+    /** The next card may be open before the last one is off the screen. */
+    @Test
+    fun anAnswerIsForTheCardItWasGivenOn() {
+        fun over(id: String, n: Int) = """{"offset":$n,"uuid":"r$n","role":"user","blocks":[{"type":"tool_result","tool_use_id":"$id","text":"Answered in a terminal."}]}"""
+        val asksNext = asks.replace("\"t1\"", "\"t2\"").replace("a1", "a3").replace("Which color?", "Which wall?")
+        for (once in listOf(true, false)) {
+            rig(listOf(plan("planA", 10), over("planA", 20), plan("planB", 30)), """"state":"blocked","status":"waiting"""", once = once) {
+                assertEquals("planB", vm.transcript.value.plan?.id)
+                vm.answer(cardOf("planA"), "Yes, go ahead with the plan.")
+                settle(60_000)
+                assertEquals(emptyList(), sent.mapNotNull { it["dialog"]?.jsonPrimitive?.content }.filter { it != "planA" })
+                if (!once) assertEquals(0, sent.size, "this machine would take it for planB")
+                assertEquals("planB", vm.transcript.value.plan?.id, "still to be answered")
+            }
+            rig(listOf(asks, over("t1", 20), asksNext), """"state":"blocked","status":"waiting"""", once = once) {
+                vm.answer(cardOf("t1"), "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+                settle(60_000)
+                assertEquals(emptyList(), sent.mapNotNull { it["dialog"]?.jsonPrimitive?.content }.filter { it != "t1" })
+                if (!once) assertEquals(0, sent.size)
+                assertEquals("t2", vm.transcript.value.question?.id)
+            }
+        }
+    }
+
+    /** The connection goes in the moment of the tap, and what the device has of the conversation is older than the card: the answer waits, and goes to its card. */
+    @Test
+    fun anAnswerGivenAsTheConnectionGoesStillGoesToItsCard() {
+        for (once in listOf(true, false)) for (plan in listOf(true, false)) rig(session = """"state":"blocked","status":"waiting"""", once = once) {
+            val id = if (plan) "planA" else "t1"
+            repo.stop()
+            vm.stopTranscript()
+            settle()
+            vm.answer(cardOf(id), if (plan) "Yes, go ahead with the plan." else "Red", if (plan) emptyList() else listOf(DialogAnswer("Which color?", listOf("Red"))))
+            settle()
+            assertEquals(0, sent.size)
+            rows = listOf(said("Paint it", "u0").replace("20", "5"), if (plan) plan("planA", 10) else asks.replace("a1", "a2"))
+            vm.startTranscript()
+            repo.start()
+            settle(60_000)
+            // An older machine knows only questions by their id, and would refuse a plan's.
+            assertEquals(id.takeIf { once || !plan }, sent.single()["dialog"]?.jsonPrimitive?.content, "once $once, plan $plan")
+            assertTrue(kept.none { it.kept!!.delivery is Delivery.Refused })
+        }
+    }
+
+    /** What is written about a plan goes with its plan, and no sooner. */
+    @Test
+    fun whatIsWrittenAboutAPlanStaysUntilThePlanIsOver() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+        val words = PlanDraft("planA", "Not the lamp", open = true)
+        vm.savePlan(words)
+        settle()
+        assertEquals(words, vm.planDraft("planA"))
+        assertNull(vm.planDraft("planB"))
+        // Its answer is on its way, and can be taken back.
+        vm.answer(cardOf("planA"), "No, keep planning: Not the lamp")
+        settle()
+        assertNull(vm.transcript.value.plan)
+        assertEquals(words, vm.planDraft("planA"))
+        rows = rows + """{"offset":20,"uuid":"r1","role":"user","blocks":[{"type":"tool_result","tool_use_id":"planA","text":"The user doesn't want to proceed: Not the lamp"}]}"""
+        vm.stopTranscript()
+        vm.startTranscript()
+        settle()
+        assertNull(vm.planDraft("planA"))
+    }
+
+    /** The server's word is there before the rows are built from it: a plan or question not among them yet isn't over. */
+    @Test
+    fun whatIsWrittenIsThereAfterTheAppWasKilled() {
+        rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+            val words = PlanDraft("planA", "Not the lamp", open = true)
+            vm.savePlan(words)
+            settle()
+            val again = screen(slowRows())
+            settle()
+            again.startTranscript()
+            settle()
+            assertEquals("planA", again.transcript.value.plan?.id)
+            assertEquals(words, again.planDraft("planA"))
+            again.viewModelScope.cancel()
+        }
+        rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
+            val picks = QuestionDraft("t1", Picks(chosen = mapOf(0 to setOf("Blue"))))
+            vm.saveQuestion("t1", picks.picks, picks.page)
+            settle()
+            val again = screen(slowRows())
+            settle()
+            again.startTranscript()
+            settle()
+            assertEquals("t1", again.transcript.value.question?.id)
+            assertEquals(picks, again.questionDraft("t1"))
+            again.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun whatIsPickedGoesWithItsQuestion() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
+        vm.saveQuestion("t1", Picks(chosen = mapOf(0 to setOf("Blue"))), 0)
+        settle()
+        assertNotNull(vm.questionDraft("t1"))
+        rows = rows + """{"offset":30,"uuid":"u2","role":"user","blocks":[{"type":"tool_result","tool_use_id":"t1","text":"User has answered your questions: \"Which color?\"=\"Red\"."}]}"""
+        vm.stopTranscript()
+        vm.startTranscript()
+        settle()
+        assertNull(vm.questionDraft("t1"))
+    }
+
+    /** As the picks of a question do: they are still on its card. */
+    @Test
+    fun editingWhatWasSaidToAPlanGivesItBackToItsCardOnly() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+        answer = offline
+        // As typed, with what stands around it.
+        vm.savePlan(PlanDraft("planA", " Not the lamp ", open = false))
+        vm.answer(cardOf("planA"), "No, keep planning:  Not the lamp ")
+        settle(1)
+        vm.editKept(kept.single().kept!!.id)
+        settle(1)
+        assertEquals("", vm.ui.value.reply)
+        assertEquals(emptyList(), kept)
+        assertEquals("planA", vm.transcript.value.plan?.id)
+        assertEquals(PlanDraft("planA", " Not the lamp ", open = true), vm.planDraft("planA"))
+        // Words its card doesn't have go in the composer.
+        send("Do the logo first")
+        settle(1)
+        vm.editKept(kept.single().kept!!.id)
+        settle(1)
+        assertEquals("Do the logo first", vm.ui.value.reply)
+    }
+
+    /** It came into the conversation in the moment its card was tapped. */
+    @Test
+    fun anAnswerToAQuestionThatJustCameIntoTheConversationIsFoundThere() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
+        val card = assertNotNull(vm.transcript.value.question).copy(id = "unwritten:1")
+        vm.answer(card, "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        settle()
+        assertEquals("t1", sent.single()["dialog"]!!.jsonPrimitive.content)
+        assertNull(vm.transcript.value.question)
+        rows = rows + """{"offset":30,"uuid":"u2","role":"user","blocks":[{"type":"tool_result","tool_use_id":"t1","text":"User has answered your questions: \"Which color?\"=\"Red\". You can now continue."}]}"""
+        vm.stopTranscript()
+        vm.startTranscript()
+        settle()
+        assertEquals(emptyList(), kept)
+    }
+
     /** Where the machine takes an approval only for its own plan, it needs no open screen, and says which plan. */
     @Test
     fun anApprovalNamesItsPlan() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
         answer = { respond("""{"error":"another plan is open","code":"moved_on"}""", HttpStatusCode.Conflict, json) }
-        vm.answer("Yes, go ahead with the plan.")
+        vm.answer(cardOf("planA"), "Yes, go ahead with the plan.")
         settle()
         assertEquals("planA", sent.single()["dialog"]!!.jsonPrimitive.content)
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
@@ -416,7 +604,7 @@ class PendingReplyTest {
 
     @Test
     fun anOlderMachineGetsAnApprovalWithoutItsPlansId() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""", once = false) {
-        vm.answer("Yes, go ahead with the plan.")
+        vm.answer(cardOf("planA"), "Yes, go ahead with the plan.")
         settle()
         assertEquals("Yes, go ahead with the plan.", sent.single()["text"]!!.jsonPrimitive.content)
         assertNull(sent.single()["dialog"])

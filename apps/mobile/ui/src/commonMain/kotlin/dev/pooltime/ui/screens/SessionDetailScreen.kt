@@ -92,6 +92,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.prompt.PromptStep
 import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.prompt.SessionPrompts
+import dev.pooltime.core.sessions.nameOrId
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
@@ -400,8 +401,8 @@ fun SessionDetailScreen(
         }
     }
     // A message sent while a question is open would answer it (Claude Code takes the session's next
-    // message as the answer): ask first.
-    var confirmSend by remember { mutableStateOf(false) }
+    // message as the answer): ask first, and for this question (its id) alone.
+    var confirmSend by remember { mutableStateOf<String?>(null) }
     val typing = imeVisible()
     val composerBox: @Composable (Modifier) -> Unit = { mod ->
         if (s != null) {
@@ -415,12 +416,14 @@ fun SessionDetailScreen(
                 plan = transcript.plan,
                 busy = ui.busy,
                 onLink = links,
-                onAnswer = { text, answers -> haptics.confirm(); vm.answer(text, answers) },
+                onAnswer = { card, text, answers -> haptics.confirm(); vm.answer(card, text, answers) },
                 startFolded = focus.focused,
                 onReplyInChat = { if (canReply && !ui.gone) focus.request() },
                 // Kept by the session, not the screen: opening another session and back keeps them.
                 savedPicks = vm::questionDraft,
                 onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
+                savedWords = vm::planDraft,
+                onWords = vm::savePlan,
                 unfold = unfold,
                 promptOpen = promptOpen,
                 prompt = {
@@ -463,13 +466,13 @@ fun SessionDetailScreen(
                         kept.any { ((it.delivery as? Delivery.Held)?.by as? HeldBy.Approval)?.here == true } -> "Message · read once you allow or deny"
                         kept.any { (it.delivery as? Delivery.Held)?.by is HeldBy.Approval } -> "Message · read after the approval in a terminal"
                         kept.any { it.answer && !it.delivery.stuck } -> "Message, / for commands, @ for files"
-                        s.state == SessionState.Blocked -> "Answer ${s.name}…"
+                        s.state == SessionState.Blocked -> "Answer ${nameOrId(s)}…"
                         else -> "Message, / for commands, @ for files"
                     },
                     onSend = {
                         // One that takes no message as its answer holds it back.
                         if (transcript.question != null && !transcript.takesNoText) {
-                            confirmSend = true
+                            confirmSend = transcript.question?.id
                         } else {
                             haptics.confirm()
                             // An Undo of an edit is over with it.
@@ -480,7 +483,7 @@ fun SessionDetailScreen(
                         }
                     },
                     focus = focus,
-                    title = "Reply to ${s.name}",
+                    title = "Reply to ${nameOrId(s)}",
                     modifier = mod,
                     top = top,
                     showField = showField,
@@ -601,7 +604,7 @@ fun SessionDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
                             Column {
-                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: assistant?.ui?.shown?.list?.title ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
+                                Text(s?.let(::nameOrId) ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: assistant?.ui?.shown?.list?.title ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
@@ -642,7 +645,7 @@ fun SessionDetailScreen(
                                         ?: "A rewind is running.".takeIf { rewind.running != null }
                                     DropdownMenuItem(
                                         text = {
-                                            Column {
+                                            Column(Modifier.padding(vertical = if (why != null) Spacing.s else 0.dp)) {
                                                 Text("Rewind…")
                                                 if (why != null) Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
@@ -859,9 +862,11 @@ fun SessionDetailScreen(
             dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
         )
     }
-    if (confirmSend) {
+    // Another question, or none: what they say yes to here would answer that, or nothing.
+    if (confirmSend != transcript.question?.id) confirmSend = null
+    if (confirmSend != null) {
         AlertDialog(
-            onDismissRequest = { confirmSend = false },
+            onDismissRequest = { confirmSend = null },
             title = { Text("Claude is waiting on its question") },
             text = {
                 Text(
@@ -871,18 +876,20 @@ fun SessionDetailScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    confirmSend = false
+                    val of = confirmSend
+                    confirmSend = null
+                    if (of != vm.transcript.value.question?.id) return@TextButton
                     haptics.confirm()
                     vm.sendReply()
                 }) { Text("Send as the answer") }
             },
-            dismissButton = { TextButton(onClick = { confirmSend = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { confirmSend = null }) { Text("Cancel") } },
         )
     }
     if (confirmRemove && s != null) {
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
-            title = { Text("Remove ${s.name}?") },
+            title = { Text("Remove ${nameOrId(s)}?") },
             text = { Text("This stops the session if it runs and removes it from ${s.machine}'s list.") },
             confirmButton = {
                 TextButton(onClick = {

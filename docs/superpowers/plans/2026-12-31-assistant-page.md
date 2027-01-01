@@ -64,10 +64,10 @@ reviewer asked; that was read too. What is left is small: #862 and #859.
 To do, in this order:
 
 1. The checks on GitHub and the gates of `AGENTS.md` have to pass on the newest commit of each of the three. See that the run named *CI* has finished for that commit: as long as it waits, the list of checks shows only the small ones, all green.
-2. Wait for the release of 1 January, for the owner's answer to the pictures, and for "Pooltime Assistant" to say so.
-3. Merge #807, #809, #835, then this. #807 takes `main` in first, the others once after it, and their checks run again. Each merge gets a title and text written for it, never the default text of GitHub.
+2. Done: 1.93.0 is released, and the owner said yes to the three pictures below ("Yes, like this"). All four pull requests have `main` as of that release, #807 first and the others through it; nothing had to be solved by hand.
+3. Wait for "Pooltime Assistant" to say so. Then merge #807, #809, #835, then this. Each merge gets a title and text written for it, never the default text of GitHub.
 
-### For the owner to see before the merge
+### What the owner saw before the merge, and said yes to
 
 Three pictures from the built page, sent to the assistant "Pooltime Assistant", which shows them: the owner's step in the middle of a request (`state` `pass`, `step_of_theirs` in `rows/needs.rs`; no approved picture has that row), at rest and after `1`; the words that differ; an opened request.
 

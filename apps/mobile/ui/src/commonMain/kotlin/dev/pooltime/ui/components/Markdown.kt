@@ -270,8 +270,10 @@ private fun emboldened(text: AnnotatedString, range: IntRange?): AnnotatedString
 /** Inline spans as styled text; links and absolute file paths are tappable. */
 fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Color): AnnotatedString = buildAnnotatedString {
     val linkStyle = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+    val struckLink = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough))))
+    var struck = false
     fun link(text: String, target: String) {
-        withLink(LinkAnnotation.Clickable(target, linkStyle) { onLink.open(target) }) { append(text) }
+        withLink(LinkAnnotation.Clickable(target, if (struck) struckLink else linkStyle) { onLink.open(target) }) { append(text) }
     }
     fun plain(t: String) {
         var last = 0
@@ -282,10 +284,15 @@ fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Col
         }
         append(t.substring(last))
     }
-    for (s in spans) when (s) {
+    fun put(spans: List<Span>): Unit = spans.forEach { s -> when (s) {
         is Span.Text -> plain(s.text)
         is Span.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { plain(s.text) }
         is Span.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { plain(s.text) }
+        is Span.Struck -> {
+            struck = true
+            withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { put(s.of) }
+            struck = false
+        }
         is Span.Code -> {
             val path = codeSpanPath(s.text)
             withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
@@ -293,7 +300,8 @@ fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Col
             }
         }
         is Span.Link -> link(s.text, linkTargetPath(s.url)?.let { FILE_LINK + it } ?: s.url)
-    }
+    } }
+    put(spans)
 }
 
 private val URL_RE = Regex("""https?://[^\s<>"'`)\]]+[^\s<>"'`)\].,;:!?]""")
