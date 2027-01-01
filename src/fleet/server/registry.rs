@@ -933,8 +933,9 @@ impl Registry {
         let for_owner = (covers::asks(info) && info.with.is_none()) || info.needs_you.is_some();
         let is_theirs = for_owner && self.paused.contains(&info.session_id);
         let tag = self.automated(&info.session_id);
+        info.handed_over = is_theirs && tag.is_some();
         info.automated = tag.filter(|_| !is_theirs).cloned();
-        info.handed_over = is_theirs || (for_owner && self.let_go.contains(&info.session_id));
+        info.own_again = is_theirs || (for_owner && self.let_go.contains(&info.session_id));
         info.alerts_with = self.alerts.get(&info.session_id).cloned();
         // What the assistant itself only wrote is its owner's to answer.
         let itself = |a: &AlertsWith| a.session == info.session_id;
@@ -3033,14 +3034,16 @@ mod tests {
         r.report("a", at_dialog(None), t0);
         let a = s1(&r).alerts_with.unwrap();
         assert!(a.waits && a.since.is_some_and(|at| at >= now));
-        assert!(r.looked_after("s1").is_some() && !s1(&r).handed_over);
+        assert!(r.looked_after("s1").is_some() && !s1(&r).own_again);
         // Nobody else tells of it: that holds as long as it asks, and no longer once it is looked after.
         set(&mut r, false, true);
         set(&mut r, false, false);
-        assert!(s1(&r).handed_over && s1(&r).alerts_with.is_none());
+        assert!(s1(&r).own_again && s1(&r).alerts_with.is_none());
+        // It has no tag to take off: the view would offer that.
+        assert!(!s1(&r).handed_over);
         set(&mut r, true, false);
         set(&mut r, false, false);
-        assert!(!s1(&r).handed_over);
+        assert!(!s1(&r).own_again);
     }
 
     /// `lead` on `b`, with a live board that looks after `s1` and has these waits.

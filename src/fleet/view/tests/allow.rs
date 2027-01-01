@@ -805,6 +805,18 @@ It says: Look";
 }
 
 #[test]
+fn ctrl_c_clears_the_words_of_a_deny_and_decides_nothing() {
+    let mut r = Rig::asks(&bash("git push"), (49, 40));
+    r.key(KeyCode::Up);
+    r.types("not on main", None);
+    assert!(r.has("❯ Deny  not on main"));
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(r.app.handle_key(ctrl_c, r.now), Action::None);
+    r.screen();
+    assert!(r.has("❯ Deny  a few words for it, or none"));
+}
+
+#[test]
 fn a_deny_takes_words_and_no_allow_goes_with_them() {
     let mut r = Rig::asks(&bash("git push"), (49, 40));
     r.key(KeyCode::Up);

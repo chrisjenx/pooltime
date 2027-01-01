@@ -139,6 +139,8 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
         val late = at.reaches && at.now - (m.takenAt ?: m.createdAt) >= SHOWS_WITHIN_MS
         when {
             at.gone -> Delivery.Ended
+            // Kept for a session that did not start: until it runs ([Outbox] drops the note then), it has nothing of it.
+            m.note != null -> Delivery.Held(HeldBy.Machine(m.note))
             s == null || at.offline != null -> Delivery.Held(HeldBy.Start)
             // An approval is in front of everything, a question too.
             asks(s) && approval(s) -> Delivery.Held(HeldBy.Approval(s.needs, here = s.promptHooks.isNotEmpty()))
@@ -146,7 +148,6 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             m.card != null && (m.card == at.open || asks(s)) -> if (late) Delivery.NotSeen else Delivery.Held(HeldBy.Start)
             at.question || asks(s) -> Delivery.Held(HeldBy.Question)
             runningTurn(s) -> Delivery.Held(HeldBy.Work)
-            m.note != null -> Delivery.Held(HeldBy.Machine(m.note))
             late -> Delivery.NotSeen
             else -> Delivery.Held(HeldBy.Start)
         }

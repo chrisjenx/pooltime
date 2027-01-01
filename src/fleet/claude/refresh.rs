@@ -168,7 +168,7 @@ impl Due {
             |t: u64| u128::from(crate::util::now_ms().saturating_sub(t)) >= self.idle.as_millis();
         row.claude.as_ref().is_some_and(old)
             && row.needs.is_none()
-            // Its folder gone, `claude respawn` refuses it.
+            // Its folder gone, it would be taken to another one, and nobody asked for that.
             && Path::new(&row.cwd).is_dir()
             && last_active(dir, &row.job_id).is_some_and(quiet)
     }

@@ -283,7 +283,7 @@ impl Detector {
             let own_now =
                 before.as_ref().is_some_and(|b| b.assisted) && s.info.alerts_with.is_none();
             if let Some(b) = before.as_mut().filter(|b| {
-                let theirs = (b.automated || own_now) && s.info.handed_over;
+                let theirs = (b.automated || own_now) && s.info.own_again;
                 theirs || (own_now && !covers::read_in_text(&s.info))
             }) {
                 (b.waiting, b.own, b.blocks) = (false, false, None);
@@ -1473,7 +1473,7 @@ mod tests {
             let mut tagged = waits.clone();
             tagged.info.automated = Some(Default::default());
             let mut theirs = waits;
-            theirs.info.handed_over = true;
+            theirs.info.own_again = true;
             let mut d = Detector::default();
             d.next(&snap(vec![sess("a", SessionState::Working)]), now);
             for _ in 0..2 {
@@ -1490,7 +1490,7 @@ mod tests {
             f(&mut s.info);
             snap(vec![s])
         };
-        let theirs = asks(|i| i.handed_over = true);
+        let theirs = asks(|i| i.own_again = true);
         let covered = asks(|i| {
             i.automated = Some(Default::default());
             i.with = Some(With::default());
