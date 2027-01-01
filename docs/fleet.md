@@ -2498,8 +2498,8 @@ job's folder
   conversation has.
 - A new effort keeps the prompt cache. Another model loses it and reads the whole conversation anew,
   so in a long session it only pays with much work left, or after the session slept over an hour (the
-  cache is gone then anyway). A small rest is cheapest handed to a new small session with a short
-  hand-over, and sessions are told so.
+  cache is gone then anyway). A small rest is cheapest handed, its work pushed, to a new small session with a
+  short hand-over, and sessions are told so.
 
 It is refused, with the reason:
 
@@ -6341,8 +6341,9 @@ a call to one answers with that pointer.
   smallest that does the job: `haiku` at low effort for merging, watching checks, docs and cleaning
   up; `sonnet` at medium as the normal case (a fix with a known cause, a small feature with a plan, a
   release); `opus` at medium for an unknown cause, several parts of the system, lost data or security;
-  `opus` at high only for design and audits; `xhigh` and `max` only when you ask. On other models
-  (Codex) the same goes for their small, middle and large one. The tool's descriptions of `model` and
+  `opus` at high only for design and audits; `xhigh` and `max` only when you ask, and what you name is
+  used. On Codex models,
+  Luna stands for `haiku` and Sol for `sonnet` and `opus`. The tool's descriptions of `model` and
   `effort` say this, and the fleet rule and an assistant's instructions say it in short. The tool's
   `prompt` says how to write the job: one per session, for somebody who has read nothing, with what
   the user wants in their words, what is known and what is guessed, when it is done and how that is
