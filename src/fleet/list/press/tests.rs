@@ -557,6 +557,7 @@ fn what_they_just_pressed_is_not_asked() {
     // Taken back, it is theirs to answer again, in one place.
     let mut back = l.clone();
     back.unsay_fine(1).unwrap();
+    back.requests.remove(&2);
     back.ask(ask.clone(), 30).unwrap();
     assert_eq!(back.press(1), None);
 
@@ -640,7 +641,13 @@ fn a_question_about_one_part_leaves_the_other_to_be_asked() {
     for q in ["Q1", "Q2"] {
         l.settle(q, "as one", 13).unwrap();
     }
-    l.ask(of("R1", "All of it?"), 14).unwrap();
+    // A yes to the whole would leave them to be asked about each part again.
+    let whole = l.ask(of("R1", "All of it?"), 14).unwrap_err();
+    assert!(whole.contains("ask about R2, R3"), "{whole}");
+    // One that an older version took stands for its parts.
+    let mut old = l.questions[&1].clone();
+    (old.request, old.settled_at) = (Some(1), None);
+    l.questions.insert(9, old);
     assert!(l.ask(of("R2", "The first?"), 15).is_err());
     assert_eq!((l.step_to_ask(2, 15), why(&l, 2)), (None, None));
 }
@@ -659,4 +666,64 @@ fn what_is_announced_about_their_step_is_not_asked_as_well() {
     l.call_off("D1", "no", 11).unwrap();
     assert_eq!(l.step_to_ask(1, 12), Some("you look"));
     l.ask(ask, 12).unwrap();
+}
+
+/// They had one part before them as they wrote, whatever they were asked meanwhile.
+#[test]
+fn what_is_missing_of_one_part_says_nothing_of_another() {
+    let (mut l, ask) = at_their_look();
+    request(&mut l, 1, json!({"begun_at": null}));
+    for n in [2, 3] {
+        request(
+            &mut l,
+            n,
+            json!({"parent": 1, "passed": {"building": built(5)}}),
+        );
+        set(&mut l, n, json!({"live": "pictures"}), 7).unwrap();
+    }
+    assert_eq!(l.press(1).unwrap().items[0].request, 2);
+    for (r, text) in [("R2", "The first?"), ("R3", "The second?")] {
+        let mut a = ask.clone();
+        (a.request, a.text) = (Some(r.into()), text.into());
+        l.ask(a, 10).unwrap();
+    }
+    says_missing(&mut l, 1, 20);
+    assert!(l.still_no(2, "you look") && !l.still_no_around(3, "you look"));
+    assert!(!l.questions[&1].open() && l.questions[&2].open());
+}
+
+#[test]
+fn what_is_announced_about_their_step_goes_with_their_answer() {
+    let (mut l, _) = at_their_look();
+    let shown = l.press(1).unwrap().shown();
+    let d = json!({"what": "Take it", "why": "x", "areas": {}, "request": 1, "stage": "you look",
+        "at": 8, "not_before": 100});
+    l.decisions.insert(1, serde_json::from_value(d).unwrap());
+    assert!(
+        !l.say_fine(1, &shown, 10),
+        "the page shows something else now"
+    );
+    says_missing(&mut l, 1, 20);
+    assert!(!l.decisions[&1].waits(21));
+}
+
+/// After a no the page asks again by itself, once something came of it.
+#[test]
+fn a_finished_one_is_never_to_be_asked_about() {
+    let mut l = with_parts();
+    assert!(l.closes_with(3, "you look"));
+    l.requests.get_mut(&2).unwrap().turned_down = vec!["you look".into()];
+    let m = says_missing(&mut l, 1, 20);
+    l.messages.get_mut(&m).unwrap().sorted_at = Some(21);
+    for n in [2, 3] {
+        assert!(l.closes_with(n, "you look") && l.step_in_the_middle(n).is_none());
+    }
+    // Nor does the no hide that nobody works on it.
+    assert!(l.due(2, 30, |_| false).is_some());
+
+    let mut l = with_parts();
+    let (_, mut ask) = at_their_look();
+    ask.request = Some("R1".into());
+    let whole = l.ask(ask, 20).unwrap_err();
+    assert!(whole.contains("their page asks them"), "{whole}");
 }

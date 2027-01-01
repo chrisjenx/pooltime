@@ -252,6 +252,16 @@ fn a_question_that_its_assistant_leaves_is_stuck_in_the_end() {
     state.registry().report("mini", report(), Instant::now());
     assert_eq!(at(&state, None, now + 19 * MIN), Some(State::Waiting));
     assert_eq!(at(&state, None, now + 21 * MIN), Some(State::Stuck));
+    // Another question than the one it was told of before.
+    let idle = || {
+        let mut r = report();
+        r.sessions[0].state = SessionState::Working;
+        r
+    };
+    state.registry().report("mini", idle(), Instant::now());
+    state.registry().report("mini", report(), Instant::now());
+    let before = Some(now - 90 * MIN);
+    assert_eq!(at(&state, before, now), Some(State::Waiting));
     // A server that just started knows when the assistant was told.
     drop(state);
     let state = server();

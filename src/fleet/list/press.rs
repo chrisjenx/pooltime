@@ -324,12 +324,14 @@ impl Whole {
         (!self.closes_with(n, &s.name)).then_some(&s.name)
     }
 
-    /// Whether only the press that closes it passes `stage` of request `n`.
+    /// Whether only the press that closes it passes `stage` of request `n`, now or after what came of a no.
     pub(super) fn closes_with(&self, n: u64, stage: &str) -> bool {
-        let top = self.requests.get(&n).map(|r| r.parent.unwrap_or(n));
-        let steps = top.and_then(|t| self.at_theirs(t));
+        let Some(r) = self.requests.get(&n).filter(|r| r.closed_at.is_none()) else {
+            return false;
+        };
+        let (closes, steps) = self.their_steps(r.parent.unwrap_or(n));
         let passes = |(m, s): &(u64, Vec<String>)| *m == n && s.iter().any(|s| s == stage);
-        steps.is_some_and(|(closes, steps)| closes && steps.iter().any(passes))
+        closes && steps.iter().any(passes)
     }
 
     /// What has the owner's answer on `stage` of request `n` already, or is to get it, in words for the
@@ -346,7 +348,9 @@ impl Whole {
                 true => format!(
                     "Q{q} asks them about that stage already: take it back first (list_settle)"
                 ),
-                false => format!("they answered Q{q} about that stage: read it with list_show"),
+                false => format!(
+                    "they answered Q{q} about that stage: read it with list_show, without `request`"
+                ),
             });
         }
         let mut decisions = self.decisions.iter();
@@ -355,6 +359,14 @@ impl Whole {
         Some(format!(
             "D{d} is announced to them for that stage: call it off first (list_settle)"
         ))
+    }
+
+    /// The open parts of request `n` that have `stage` before them: a yes to the whole doesn't pass it for
+    /// them, and they would be asked about each again.
+    pub(super) fn parts_at(&self, n: u64, stage: &str) -> Vec<String> {
+        let has = |m: &u64| *m != n && self.left_of(*m).iter().any(|s| s.name == stage);
+        let parts = self.open_family(n).into_iter().filter(has);
+        parts.map(|m| format!("R{m}")).collect()
     }
 
     /// Why nothing is asked about request `n` now: the owner answered about it, its whole or a part of that
@@ -414,6 +426,11 @@ impl Whole {
         let Some(press) = self.press(n).filter(|p| p.shown() == *shown) else {
             return false;
         };
+        // What is announced about it stands in its place, as a question does.
+        let mut steps = (press.items.iter()).flat_map(|i| i.stages.iter().map(|s| (i.request, s)));
+        if steps.any(|(m, s)| self.asked_already(m, s, now).is_some()) {
+            return false;
+        }
         for i in &press.items {
             for stage in &i.stages {
                 self.mark(i.request, stage, By::Owner, PRESSED.to_owned(), None, now);
@@ -540,7 +557,11 @@ impl Whole {
                 vec![(n, all)]
             }
             (false, Some(p)) => p.items.into_iter().map(|i| (i.request, i.stages)).collect(),
-            (false, None) => steps.into_iter().filter(|(_, s)| !s.is_empty()).collect(),
+            // What they are asked meanwhile changes nothing of what they had before them.
+            (false, None) => match self.at_theirs(n) {
+                Some((_, steps)) => steps.into_iter().take(1).collect(),
+                None => steps.into_iter().filter(|(_, s)| !s.is_empty()).collect(),
+            },
         };
         for (m, stages) in on {
             // That answers what they were asked about it meanwhile.
@@ -554,6 +575,16 @@ impl Whole {
                 if q.stage.as_ref().is_some_and(|s| stages.contains(s)) {
                     q.settled_at = Some(now);
                     q.settled = Some(format!("you said what is missing (M{message})"));
+                }
+            }
+            for d in self
+                .decisions
+                .values_mut()
+                .filter(|d| d.waits(now) && its(d.request))
+            {
+                if d.stage.as_ref().is_some_and(|s| stages.contains(s)) {
+                    d.off_at = Some(now);
+                    d.off = Some(format!("the owner said what is missing (M{message})"));
                 }
             }
             let r = self.requests.get_mut(&m).expect("it is open");

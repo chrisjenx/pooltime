@@ -965,9 +965,10 @@ impl Registry {
         }
     }
 
-    /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms).
-    pub fn asks_since(&self, id: &str) -> Option<u64> {
-        self.asking.get(id).map(|a| a.seen)
+    /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms), and
+    /// whether it saw that begin.
+    pub fn asks_since(&self, id: &str) -> Option<(u64, bool)> {
+        self.asking.get(id).map(|a| (a.seen, a.at.is_some()))
     }
 
     /// The flag `s` shows with these shell waits: its agent's, or else its shells'. One of its
