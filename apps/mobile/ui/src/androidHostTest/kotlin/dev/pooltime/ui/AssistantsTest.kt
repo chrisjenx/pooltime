@@ -559,4 +559,28 @@ class AssistantsTest {
         tap("Yes, build it")
         shown("Question 1 of 2")
     }
+
+    /** Half open and lying flat, with a dialog of the assistant's own session under the fold: the answer can still be taken back. */
+    @Test
+    fun onAFoldTheLastAnswerIsTakenBackBesideItsDialog() {
+        server.lists["shop"] = list("shop", mapOf("Q1" to tickets), shopWants)
+        server.lists["blog"] = list("blog", emptyMap(), blogWants)
+        val asks = """{"questions":[{"question":"Which branch?","header":"Branch","options":[{"label":"main"},{"label":"next"}],"multiSelect":false}]}"""
+        chats["shop-1"] = chat + TranscriptEntry(2, "a2", role = "assistant", blocks = listOf(Block("tool_use", id = "q1", name = "AskUserQuestion", input = Json.parseToJsonElement(asks))))
+        lyingFlat {
+            show()
+            open("shop")
+            shown("Which branch?")
+            rule.onNodeWithTag(ASSISTANT_PAGE).performScrollToNode(hasText("Fix these three tickets now?"))
+            rule.onNodeWithText("Fix these three tickets now?").performClick()
+            until("it is answered") {
+                Thread.sleep(550)
+                rule.onAllNodesWithText("Later").fetchSemanticsNodes().isEmpty().also { if (!it) rule.onNodeWithText("Later").performScrollTo().performClick() }
+            }
+            shown("Which branch?")
+            tagged(HOLD_BAR)
+            rule.onNodeWithText("Undo").performClick()
+            shown("Later")
+        }
+    }
 }

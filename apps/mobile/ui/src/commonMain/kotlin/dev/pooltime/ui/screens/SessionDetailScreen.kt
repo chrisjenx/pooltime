@@ -758,7 +758,10 @@ fun SessionDetailScreen(
             TabletopSplit(
                 normal = { screen(true, SessionPart.Page) },
                 top = { screen(false, SessionPart.Page) },
-                bottom = { if (asking && !assistant.asking) composerBox(Modifier.fillMaxSize()) else assistant.Bottom(Modifier.fillMaxSize(), typing, fill = true) },
+                bottom = { if (asking && !assistant.asking) Column(Modifier.fillMaxSize()) {
+                    assistant.Held()
+                    composerBox(Modifier.weight(1f))
+                } else assistant.Bottom(Modifier.fillMaxSize(), typing, fill = true) },
             )
         }
         !hasBoard -> TabletopSplit(normal = { screen(true, SessionPart.Whole) }, top = { screen(false, SessionPart.Whole) }, bottom = { composerBox(Modifier.fillMaxSize()) })
