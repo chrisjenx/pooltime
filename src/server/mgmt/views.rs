@@ -71,7 +71,7 @@ pub struct StatusInputs {
 }
 
 pub(super) fn round4(x: f64) -> f64 {
-    // `+ 0.0`: the sum of nothing is -0.0, which would be shown with its sign.
+    // `+ 0.0`: an empty sum is -0.0, shown as such.
     (x * 10_000.0).round() / 10_000.0 + 0.0
 }
 

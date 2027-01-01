@@ -399,6 +399,17 @@ pub(super) fn bad(msg: impl AsRef<str>) -> Response {
     anthropic_error(400, "invalid_request_error", msg.as_ref())
 }
 
+/// Why an account can't be made where another one's folder stands ([`Registry::taken`]).
+///
+/// [`Registry::taken`]: crate::accounts::Registry::taken
+pub(crate) fn taken_message(id: &AccountId) -> String {
+    format!(
+        "the folder of account '{id}' is already there, but its account.toml can't be used or \
+         names another account (one whose name differs only in capitals, say): fix that file, or \
+         choose another name"
+    )
+}
+
 fn unknown_account(id: &AccountId) -> Response {
     anthropic_error(404, "not_found_error", &format!("Unknown account: {id}"))
 }
@@ -577,6 +588,13 @@ async fn create_account(
                 &format!("account '{new_id}' already exists"),
             ));
         }
+        if a.registry.taken(&new_id) {
+            return Err(anthropic_error(
+                409,
+                "invalid_request_error",
+                &taken_message(&new_id),
+            ));
+        }
         let mut meta = AccountMeta::new(new_id, provider);
         meta.identity.email = mail;
         a.registry.upsert(meta).map_err(|e| {
@@ -713,10 +731,21 @@ pub(crate) async fn routing(
     let now = OffsetDateTime::now_utc();
     let (a, rid) = (app.clone(), id.clone());
     let result = blocking(move || {
+        if a.registry.get(&rid).is_none() {
+            return Err(unknown_account(&rid));
+        }
+        let edit = parse_routing(&body, now).map_err(bad)?;
+        // Read under the lock: waiting for it (a token refresh holds it) must not write back
+        // values that another edit or a sign-in has changed meanwhile.
+        let locked = a.registry.lock_existing(&rid);
         let Some(mut meta) = a.registry.get(&rid) else {
             return Err(unknown_account(&rid));
         };
-        let edit = parse_routing(&body, now).map_err(bad)?;
+        let failed = |e: anyhow::Error| {
+            tracing::error!(account = %rid, error = %format!("{e:#}"), "could not save routing");
+            internal("could not save the account")
+        };
+        let _locked = locked.map_err(failed)?;
         if let Some(p) = edit.priority {
             meta.priority = p;
         }
@@ -728,10 +757,7 @@ pub(crate) async fn routing(
             (None, Some(None)) => meta.weight_override = None,
             (None, _) => {}
         }
-        a.registry.upsert(meta.clone()).map_err(|e| {
-            tracing::error!(account = %rid, error = %format!("{e:#}"), "could not save routing");
-            internal("could not save the account")
-        })?;
+        a.registry.upsert_unlocked(meta.clone()).map_err(failed)?;
         Ok(meta)
     })
     .await;

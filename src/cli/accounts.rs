@@ -390,8 +390,9 @@ fn parse_until(raw: &str, now: OffsetDateTime) -> anyhow::Result<String> {
     let d = humantime_serde::re::humantime::parse_duration(raw).map_err(|_| {
         anyhow!("--until must be an RFC 3339 time (2026-11-14T09:00:00Z) or a duration (2h, 3d)")
     })?;
-    let t = now
-        .checked_add(time::Duration::try_from(d).context("--until is too far away")?)
+    let t = time::Duration::try_from(d)
+        .ok()
+        .and_then(|d| now.checked_add(d))
         .and_then(|t| t.replace_nanosecond(0).ok())
         .context("--until is too far away")?;
     Ok(t.format(&Rfc3339)?)
@@ -724,6 +725,9 @@ impl Local {
     fn ensure_account(&self, id: &AccountId) -> anyhow::Result<ProviderId> {
         match self.registry.get(id) {
             Some(m) => Ok(m.provider),
+            None if self.registry.taken(id) => {
+                bail!("{}", crate::server::mgmt::taken_message(id))
+            }
             None => {
                 self.registry
                     .upsert(AccountMeta::new(id.clone(), ProviderId::Anthropic))?;
@@ -942,6 +946,8 @@ mod tests {
         assert_eq!(parse_until("2h", now).unwrap(), "2026-11-07T14:00:00Z");
         assert_eq!(parse_until("3d", now).unwrap(), "2026-11-10T12:00:00Z");
         assert!(parse_until("soon", now).is_err());
+        // Past the last year there is: refused, not a panic.
+        assert!(parse_until("9000y", now).is_err());
     }
 
     #[test]
