@@ -351,6 +351,8 @@ if __name__ == "__main__":
     given, store = start()
     try:
         no = verdict(given["tool_name"], given.get("tool_input") or {}, store, given.get("cwd") or os.getcwd(), given)
+        if not no and given["tool_name"].endswith("__fleet_answer"):
+            store.sent(given["tool_input"].get("dialog"))
     except Exception as why:  # noqa: BLE001 - whatever goes wrong here refuses
         no = f"The guard failed: {why}"
     if no:

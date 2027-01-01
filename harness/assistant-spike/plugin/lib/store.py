@@ -627,8 +627,8 @@ class Store:
                     return over["id"], False  # the assistant settled it, and the session still shows its dialog: the same question, not a new one
             lost = next((q for q in reversed(asked) if key and q.get("key") == key and q.get("given") and in_dialog({"who": who, "key": key})), None)
             if lost:  # answered here before, and still open there: that answer goes once more, the owner isn't asked twice
-                more = {**(more or {}), "held": lost["answer"], "again": True}
-                if more.get("stuck") is not False or lost.get("again"):  # the first time the assistant may never have sent it. Else the long way
+                more = {**(more or {}), "held": lost["answer"], "again": lost.get("again", 0) + 1}
+                if more.get("stuck") is not False or more["again"] > (1 if lost.get("sent") else 3):  # a dialog that takes none, or sent and not taken: the long way
                     more.update(stuck=True, failed=True)
             seen = (more or {}).get("about_it")
             if key and seen and not seen["items"]:
@@ -863,13 +863,37 @@ class Store:
                 self.write("questions.json", asked)
                 return self.ask_again(sid, all_of_it)
             for q in all_of_it:
-                q.update(open=False, answer=q.pop("held"), answered_at=now(), given=True)
+                q.update(open=False, answer=q.pop("held"), answered_at=now(), given=True, sent=None)
             self.write("questions.json", asked)
+        return self.to_send(all_of_it)
+
+    def to_send(self, all_of_it):
+        """The one call that puts the answers of a dialog into it."""
+        sid, dialog = all_of_it[0]["key"].split(":")[:2]
         me = (self.read("collect.json", {}).get("me") or {}).get("id")
         call = {"session": sid, "dialog": dialog_id(dialog), **({"from": me} if me else {}),
                 "answers": [{"question": q["text"], **({"picked": [q["answer"]]} if q["answer"] in q["options"] else {"words": q["answer"]})} for q in all_of_it]}
         return (f"The owner answered {', '.join(q['id'] for q in all_of_it)}, which {all_of_it[0]['who']} asked in a dialog that waits. Pass it on now, before anything else: `fleet_answer` with exactly "
                 f"{json.dumps(call, ensure_ascii=False)}. If it says that it wasn't taken, say so in one line. It is no new request.")
+
+    def sent(self, dialog):
+        """The assistant makes that call now. Until then an answer was only told to it, and a turn that is lost takes that along."""
+        with self.lock():
+            asked = self.read("questions.json", [])
+            for q in asked:
+                if q.get("given") and in_dialog(q) and dialog_id((q.get("key") or ":").split(":")[1]) == dialog:
+                    q["sent"] = now()
+            self.write("questions.json", asked)
+
+    def unsent(self):
+        """The answers of one dialog that still waits, which the assistant was told to send and didn't."""
+        there = {(s["id"], d) for s in self.read("sessions.json", {"sessions": []})["sessions"] for d in s.get("dialogs") or []}
+        its = {}
+        for q in self.read("questions.json", []):
+            of = tuple((q.get("key") or ":").split(":")[:2])
+            if q.get("given") and not q["open"] and not q.get("sent") and in_dialog(q) and of in there:
+                its.setdefault(of, []).append(q)
+        return next(iter(its.values()), [])
 
     def not_taken(self, sid, dialog):
         """pooltime refused a handed answer, though its dialog may still be open: kept again, to go in at its turn. Three times at most: then the

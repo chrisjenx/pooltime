@@ -456,6 +456,23 @@ class Hooks(unittest.TestCase):
         self.assertIsNone(refused.refused(failed, self.s))  # not for ever
         self.assertEqual(self.s.held(), [])
 
+    def test_an_answer_a_lost_turn_did_not_send_is_told_again(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["unwritten-1"]}]})
+        self.s.ask("Which?", ["A", "B"], who="check", key="c3:unwritten-1:0")
+        call = json.loads(re.search(r"exactly (\{.*\})\. If", hear.hear("Q1: 2", self.s))[1])
+        for _ in range(2):  # at the end of every turn, but not twice in one
+            told, why = stop.reason(self.s, False, None)
+            self.assertEqual(told, ["Q1"])
+            self.assertIn(json.dumps(call), why)
+            self.assertNotEqual(stop.reason(self.s, True, told)[0], ["Q1"])
+        run = lambda given: subprocess.run([sys.executable, "-I", os.path.join(HOOKS, "guard.py")], input=json.dumps({"tool_name": "mcp__x__fleet_answer", "tool_input": given}),  # noqa: E731
+                                           capture_output=True, text=True, env={**os.environ, "ASKS_DIR": self.s.dir}).stdout
+        self.assertIn("deny", run({**call, "answers": [{"question": "Which?", "picked": ["A"]}]}))
+        self.assertEqual(stop.reason(self.s, False, None)[0], ["Q1"])  # a refused call sent nothing
+        self.assertEqual(run(call), "")
+        self.assertNotEqual(stop.reason(self.s, False, None)[0], ["Q1"])
+
     def test_an_answer_whose_dialog_is_closed_is_done_or_goes_as_a_message(self):
         import refused
         self.s.write("settings.json", {**self.s.settings(), "answers": True})

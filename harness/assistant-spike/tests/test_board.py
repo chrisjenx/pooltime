@@ -81,10 +81,12 @@ class Board(unittest.TestCase):
         q, _ = self.s.ask("Colour?", ["Red"], who="Shop: cards", key=key, more={"stuck": False})
         self.s.hold(q, "Red")
         self.assertIn("fleet_answer", self.s.hand_over(q))
+        self.s.sent("toolu_1")
         late()
         again, new = self.s.ask("Colour?", ["Red"], who="Shop: cards", key=key, more={"stuck": False})
         told = self.s.hand_over(again)
         self.assertEqual((new, "fleet_answer" in told, "fleet_stop" in told, '"picked": ["Red"]' in told), (False, True, False, True))
+        self.s.sent("toolu_1")
         late()
         last, _ = self.s.ask("Colour?", ["Red"], who="Shop: cards", key=key, more={"stuck": False})
         self.assertIn("fleet_stop", self.s.hand_over(last))  # twice is enough: now the long way

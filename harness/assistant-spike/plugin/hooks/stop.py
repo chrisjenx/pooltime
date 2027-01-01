@@ -1,4 +1,4 @@
-"""Holds a turn open while something the owner wrote is unsorted, or nothing would wake the assistant."""
+"""Holds a turn open while an answer of the owner's isn't sent or something they wrote is unsorted, or nothing would wake the assistant."""
 import json, os, sys, time
 
 sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")]
@@ -6,6 +6,9 @@ from store import of_session  # noqa: E402
 
 
 def reason(store, again, told):
+    unsent = store.unsent()
+    if unsent and told != [q["id"] for q in unsent]:
+        return [q["id"] for q in unsent], f"Not sent yet. {store.to_send(unsent)}"
     unsorted = [m["id"] for m in store.unsorted()]
     if unsorted and told != unsorted:
         return unsorted, f"{', '.join(unsorted)} is not sorted yet. `asks show --unsorted`, then `asks sort`. Write nothing else."
