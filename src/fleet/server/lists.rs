@@ -8,6 +8,7 @@ mod closings;
 mod heard;
 pub mod lives;
 pub(super) mod news;
+mod pictures;
 mod pulls;
 mod reads;
 mod takeover;
@@ -135,6 +136,7 @@ impl ListStore {
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
         news::add_columns(&conn)?;
+        conn.execute_batch(pictures::TABLES)?;
         conn.execute_batch(pulls::TABLES)?;
         conn.execute_batch(takeover::TABLES)?;
         Ok(ListStore {
@@ -376,6 +378,7 @@ impl ListStore {
                 0 => u64::MAX,
                 days => u64::from(days) * DAY,
             };
+            pictures::sweep(&tx, &id, &list, now)?;
             let gone = list.forget(now, keep, KEEP_MESSAGES);
             let gone = [
                 (REQUEST, gone.requests),
@@ -495,7 +498,10 @@ fn drop_item(tx: &Transaction<'_>, id: &str, kind: &str, n: u64) -> Result<(), L
         "DELETE FROM list_items WHERE list = ?1 AND kind = ?2 AND n = ?3",
         params![id, kind, n as i64],
     )?;
-    Ok(())
+    match kind {
+        QUESTION => pictures::drop_of(tx, id, n),
+        _ => Ok(()),
+    }
 }
 
 /// Whether there was one.
@@ -510,6 +516,7 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
         "list_news",
         "list_news_times",
         "list_desk",
+        "list_pictures",
         "list_pulls",
         "list_taken",
     ] {

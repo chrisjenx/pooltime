@@ -16,6 +16,7 @@ use super::peek::{cut, first_text, redact, written_at, MAX_TEXT};
 use super::shown::{links, owners, INSIDE, MAX_ROW};
 use crate::fleet::ask::{is_ask, without_pooltimes};
 use crate::fleet::dialog::TOOL;
+use crate::fleet::looks::is_picture;
 use crate::fleet::transcript::Block;
 
 /// Characters: what is shorter, in one piece and without a list, a table or a file, is a note.
@@ -194,12 +195,6 @@ fn whole<'a>(said: &'a [Message], q: &Question) -> Option<&'a Message> {
         false => a,
     });
     best.map(|n| n.message)
-}
-
-fn is_picture(target: &str) -> bool {
-    let end = target.rsplit('.').next().unwrap_or_default();
-    let end = end.to_ascii_lowercase();
-    ["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(&end.as_str())
 }
 
 /// Whether `text` has the file name `name` as a word.

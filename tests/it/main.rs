@@ -29,6 +29,7 @@ mod docs;
 mod fleet_agent;
 mod fleet_app;
 mod fleet_launcher;
+mod fleet_list_lost_picture;
 mod fleet_list_page;
 mod fleet_list_press;
 mod fleet_list_row;
