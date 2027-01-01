@@ -1507,12 +1507,19 @@ impl App {
         }
     }
 
+    /// Something that they set was not taken; `area`: whose level it was.
+    pub(super) fn not_set(&mut self, area: Option<Area>, why: String, now: Instant) {
+        if let (Some(a), Some(p)) = (area, &mut self.lists.page) {
+            p.setting.remove(&a);
+        }
+        self.page_told(Some(why), now);
+    }
+
     /// What came of something else that was asked for: nothing is said of what went well.
     pub(super) fn page_told(&mut self, why: Option<String>, now: Instant) {
         self.lists_changed();
         match (why, &mut self.lists.page) {
             (Some(why), Some(p)) => {
-                p.setting.clear();
                 p.words.failed = Some(why);
             }
             (Some(why), None) => self.set_status(why, true, now),

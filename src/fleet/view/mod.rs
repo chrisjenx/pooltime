@@ -55,6 +55,7 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use serde::Deserialize;
 
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
@@ -62,6 +63,7 @@ use self::model::RowId;
 use self::upgrade::{Newer, Tasks};
 use crate::config::Paths;
 use crate::fleet::agent::AgentConfig;
+use crate::fleet::list::levels::Area;
 use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo};
 use crate::fleet::route;
 use crate::util::now_ms;
@@ -147,6 +149,8 @@ enum Msg {
     },
     /// What came of something else done on a list's page; none: it went well.
     ListTold(Option<String>),
+    /// What they set was not taken; `area`: whose level it was.
+    ListNotSet { area: Option<Area>, why: String },
     /// What came of the owner's word to the page of a set-up.
     SetupTold {
         list: String,
@@ -951,9 +955,16 @@ fn ui_turns(
             }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
+                    let area = Area::deserialize(&body["area"]).ok();
+                    let area = area.filter(|_| what == "levels");
                     let got = c.list_change(&list, &what, body).await;
-                    let why = got.err().map(|e| format!("{not}: {}.", refusal(&e)));
-                    let _ = tx.send(Msg::ListTold(why));
+                    let _ = tx.send(match got {
+                        Ok(_) => Msg::ListTold(None),
+                        Err(e) => {
+                            let why = format!("{not}: {}.", refusal(&e));
+                            Msg::ListNotSet { area, why }
+                        }
+                    });
                 }));
             }
             Action::Page(page::Do::Setup { list, ask }) => {
@@ -1537,6 +1548,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             } => app.dialog_read(&session, &dialog, got.map(|p| *p), now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
+            Msg::ListNotSet { area, why } => app.not_set(area, why, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Start(came) => app.start_came(came, now),
             Msg::Web(ask_page::Tell::Trouble(text)) => app.set_status(text, true, now),
