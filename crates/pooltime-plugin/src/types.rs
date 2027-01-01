@@ -365,6 +365,24 @@ pub struct Peek {
     /// where `shown` was asked for; none from an older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<WholePlan>,
+    /// What its last message asks, as its machine reads it, for a view that has no reader of its own. Only
+    /// where `shown` was asked for and no dialog is open; none from an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<PeekWrote>,
+}
+
+/// A message, read for what it asks (redacted, as all of a peek).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeekWrote {
+    /// What it asks last, in its own words. `None`: nothing in it asks.
+    pub asks: Option<String>,
+    /// The whole line that asks, where just one does and an answer can quote it.
+    pub line: Option<String>,
+    /// The choices it lists for that, each as it stands there, without its mark.
+    pub choices: Vec<String>,
+    /// All the rest of it.
+    pub rest: String,
 }
 
 /// A plan as its session proposed it (redacted).
@@ -933,6 +951,12 @@ mod tests {
                 id: "t2".into(),
                 text: "1. Draw it".into(),
                 cut: true,
+            }),
+            wrote: Some(PeekWrote {
+                asks: Some("ok?".into()),
+                line: Some("ok?".into()),
+                choices: vec!["A".into()],
+                rest: "hi".into(),
             }),
         };
         let v = serde_json::to_value(&p).unwrap();

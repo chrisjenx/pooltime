@@ -465,28 +465,9 @@ pub fn asks(snap: &Snapshot, s: &FleetSession, need: &Need, peek: Option<&Peek>)
 /// What `s` asks in its text, as its machine showed it, or why it can't be answered.
 fn read(snap: &Snapshot, s: &FleetSession, need: &Need, peek: &Peek) -> Asks {
     let last = peek.last.as_ref();
-    let whole = last.map(|l| Wrote::of(&l.text)).unwrap_or_default();
-    // What it said after it asked is shown with that, and an answer isn't to the last message then.
-    let before = peek.asks.as_ref().map(|a| a.text.as_str());
-    let before = before.filter(|t| whole.asks.is_none() && last.is_none_or(|l| l.text != *t));
-    let wrote = match before {
-        Some(text) => {
-            let its = Wrote::of(text);
-            let after = last.map(|l| l.text.trim()).unwrap_or_default();
-            Wrote {
-                rest: format!("{}\n\n{after}", its.rest).trim().to_owned(),
-                line: None,
-                ..its
-            }
-        }
-        None => whole,
-    };
-    let rest = match last.is_none() && wrote.rest.is_empty() {
-        true => peek.last_text.clone().unwrap_or_default(),
-        false => wrote.rest,
-    };
+    let wrote = Wrote::of_peek(peek);
     let belongs = Belongs {
-        said: rest,
+        said: wrote.rest,
         at: peek.said_at,
         shown: last.map(|l| l.shown.clone()).unwrap_or_default(),
     };

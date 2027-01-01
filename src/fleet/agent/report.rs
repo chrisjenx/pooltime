@@ -101,6 +101,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::FILES,
         capability::IMAGES,
         capability::PEEK,
+        capability::PEEK_WROTE,
         capability::MODEL,
         capability::TRANSCRIPT,
         capability::TRANSCRIPT_AT,

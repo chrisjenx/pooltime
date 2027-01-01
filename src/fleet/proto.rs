@@ -135,6 +135,9 @@ pub mod capability {
     pub const SHOWN_ANSWERS: &str = "shown_answers";
     /// Takes an answer to what a session asked in its last message ([`super::Command::ReplyAfter`]).
     pub const REPLY_AFTER: &str = "reply_after";
+    /// Says in a peek with `shown` what the session's last message asks
+    /// ([`pooltime_plugin::Peek::wrote`]).
+    pub const PEEK_WROTE: &str = "peek_wrote";
     /// Closes a question dialog as no longer needed ([`super::Command::CloseDialog`]); listed with
     /// [`DIALOG_ANSWERS`].
     pub const CLOSE_DIALOGS: &str = "close_dialogs";
@@ -2047,6 +2050,9 @@ pub mod server_capability {
     /// Takes `after` with a reply's `answers`: they go to the session while the message they answer is
     /// its last one, or nowhere, on machines with [`super::capability::REPLY_AFTER`].
     pub const REPLY_AFTER: &str = "reply_after";
+    /// Passes [`pooltime_plugin::Peek::wrote`] on from machines with
+    /// [`super::capability::PEEK_WROTE`] (an older server drops it).
+    pub const PEEK_WROTE: &str = "peek_wrote";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Pushes one alert for what waits at an assistant, and has the phone app say that it is open on its
