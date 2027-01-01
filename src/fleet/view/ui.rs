@@ -1219,7 +1219,7 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         _ => "opt+a to mark automated",
     };
     let extra = [
-        (app.profiles().len() > 1, "p to switch profiles"),
+        (app.profiles().len() > 1, "opt+p to switch profiles"),
         (app.can_move(), "ctrl+g to move"),
         (app.can_respawn(), "ctrl+l to respawn"),
         (app.can_automate(), automated),

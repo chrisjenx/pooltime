@@ -64,7 +64,8 @@ the `start_relogin` tool returns the sign-in link to open.
 The daemon raises a desktop notification, once per event (remembered across restarts):
 
 - a login expires within each `alerts.warn_days` threshold (default 3 days, then 1 day);
-- an account enters `needs_login`, `billing` or `erroring`;
+- an account enters `needs_login`, `billing` or `erroring` (when only its sign-in server can't be reached or
+  answers with a 5xx: once that has lasted 10 minutes);
 - the [runway forecast](#runway-forecast) has the pool out of 7-day quota at least
   `alerts.runway_warn_hours` (6) before the next reset, once per reset cycle: "At the current
   rate the pool runs out ~14h before the next reset (Thu 09:00)".

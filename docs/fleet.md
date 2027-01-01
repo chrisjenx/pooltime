@@ -744,8 +744,10 @@ the background and keeps the last value when a read fails. `pool_status = false`
 ### Profiles in the view
 
 When agents serve several Claude Code profiles ([Profiles](#profiles)), the header names the one
-shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `p` on an empty prompt switches:
-all profiles, then each profile the fleet knows, then all again.
+shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `Opt+P` switches: all profiles, then
+each profile the fleet knows, then all again. It works with a task typed too, which then starts in
+the profile shown, and not while a box is open (`Space`, a new name, a place to choose). `--profile ID` and
+`--all-profiles` say it at the start.
 
 - Sessions from agents that report no profile (older ones) show under every profile. In "All
   profiles", with more than one profile in the fleet, each row names its profile beside its
@@ -982,6 +984,20 @@ wait for you.
 - `what`: what you have to do, on one line that starts with a verb. Up to 120 characters are kept.
 - `blocked: true`: it can do nothing else until then.
 - `settled: true`: it is done, or no longer needed. Takes the agent's flag down.
+
+**When it forgets to settle.** You did it and told the session, but the flag is still up: a minute after you wrote,
+and not before its turn has ended, pooltime tells the session so, with the flag's own words. Once for each flag, also after a
+restart of the server. The notice is marked as pooltime's, never as yours, and the session decides: what you
+wrote never takes a flag down by itself.
+
+- **What counts:** any message of yours in the session, and an answer in a question dialog. Not a slash command, nor what a
+  command (`pooltime view reply`), another session or pooltime itself sent there. Nor may what you write shortly before that
+  or within 2 minutes after it. After a restart of the server, one such text from before it can count as yours, once.
+- **Left out:** a session that asks you something else, sleeps, moves, was stopped or is automated; a script's flag; one
+  that another session has on its [board](#a-sessions-board) or its list; an assistant you paused; and a machine that takes no messages for the
+  session (an older pooltime, Linux, or a profile whose `crossSessionInbound` isn't `accept`).
+- **Clocks:** the machine says when you wrote, the server when the flag came up. Where the two clocks differ, the notice can come
+  for what you wrote just before the flag, or not for what you wrote just after it.
 
 A new `what` replaces the one before. A session tagged [automated](#automated-sessions-fleet_tag) can't
 raise a flag, and its shells aren't checked. Nor can one the fleet doesn't list: `claude` in a terminal, or a
@@ -1328,7 +1344,7 @@ acme/shop
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
 | `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); remembered for the next run ([Where new sessions start](#where-new-sessions-start)) |
-| `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
+| `Opt+P` | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group. An [assistant](#setting-up-an-assistant) that you haven't approved: asks whether to stop it |
 | `Ctrl+P` | answer the session's question on a page in your browser, with its pictures and yours ([Answering in the browser](#answering-in-the-browser)) |
@@ -1341,6 +1357,12 @@ acme/shop
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
 | `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
+
+`Opt` with a letter, a digit or `Enter` needs a terminal that sends Option as Meta (`Esc`): in Terminal, Settings →
+Profiles → Keyboard → "Use Option as Meta Key"; in iTerm2, Settings → Profiles → Keys → Left Option key: "Esc+".
+Option then no longer types other characters there, such as the `@` of some keyboards; iTerm2 can leave the right
+Option key as it is. Without that, a Mac terminal types `π` for `Opt+P`. On the empty prompt the view takes that for
+the key where there are profiles to switch between, so there no task can start with a `π`.
 
 While a task is typed the list shows no cursor, so the keys for one session (`Ctrl+X`, `Ctrl+T`, `Ctrl+R`, `Ctrl+L`,
 `Ctrl+G`, `Ctrl+P`, `Opt+A`, `Opt+D`) do nothing and say so.
@@ -1694,20 +1716,24 @@ Your browser opens the file:
 images, HTML mocks, PDFs and text show in place.
 
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
-file on each of them, in answers, lists, quotes, tables, tool calls and their output, and the
-prompt. The view takes the end of one line and the start of the next for one path only when the
+file on each of them, in answers, lists, quotes, tables, tool calls and their output, the prompt,
+and a question Claude asks you (its text and its options; a click there opens the file and chooses
+nothing). The view takes the end of one line and the start of the next for one path only when the
 first ends exactly where a full line of that kind of text does (Claude Code leaves 1 column free in
-your messages and in tables, 2 in the prompt, 5 in a tool's output, none elsewhere), the next
-starts where that text wraps to, and the two together would not have fit on a line (Claude Code
-breaks no word that does). Where it can't tell (a whole file name that ends right at the edge over
-a line that starts with another, or text whose first line is scrolled away), it links neither
-rather than the wrong file. The same goes for the rest of a path whose first line is scrolled off
-the top: it keeps its link if you scrolled there from the whole path a few lines at a time, else it
-stays text. One case can't be told apart and links wrongly: a folder's path that happens to fill
-its line exactly, with nothing after it, over a line that starts with a file name of its own
-(`/Users/you/docs/onboarding` over `README.md is new` then links to `…/onboardingREADME.md`). A web
-address broken over lines is linked only when Claude Code links it itself, which it does in
-terminals it knows to show links.
+your messages and in tables, 2 in the prompt and in a question, 5 in a tool's output, none
+elsewhere), the next starts where that text wraps to, and the two together would not have fit on a
+line (Claude Code breaks no word that does). Where it can't tell (a whole file name that ends right
+at the edge over a line that starts with another, or text whose first line is scrolled away), it
+links neither rather than the wrong file. The same goes for the rest of a path whose first line is
+scrolled off the top: it keeps its link if you scrolled there from the whole path a few lines at a
+time, else it stays text. A question shows Markdown as it was written: in
+`[mail.png](/Users/you/app/mail.png)` the address is the link, not the name, unless both are the
+same file. In a question taller than the screen a broken path may have no link while you are
+scrolled to where its title and its keys don't show. One case can't be told apart and links wrongly:
+a folder's path that happens to fill its line exactly, with nothing after it, over a line that
+starts with a file name of its own (`/Users/you/docs/onboarding` over `README.md is new` then links
+to `…/onboardingREADME.md`). A web address broken over lines is linked only when Claude Code links
+it itself, which it does in terminals it knows to show links.
 
 To add a link the view draws those characters again in place, so it does that only where it is
 sure what your terminal shows. After a resize links are back once Claude Code has redrawn the
@@ -3647,7 +3673,7 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
 | `Esc` | clears typed text (twice), then closes what is open, then goes back to the sessions |
-| `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
+| `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. Held down it goes back one step only, also out of the chat or a session: then the page stays as it was. Each tap is a step; one that could also be the key held down acts a tenth of a second later. A key let go after its first or second repeat counts as taps, and so does a keyboard that repeats slower than about 9 times a second. Three or more very fast taps can count as the key held down. In text it moves the cursor |
 
 An answer goes out at once. The next question opens, and the cursor stays on your answer: until the assistant has read it, `Enter` there opens it again to change it. An answer that can't be undone stays as it is.
 Its row says *not read yet* and since when, then that it was read, and leaves by itself 5 seconds later. Was it read before your change got there, the page says so and puts your words into the field. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without

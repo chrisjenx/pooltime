@@ -183,6 +183,34 @@ fn message(line: &str, row: &Value, before: bool) -> Option<Typed> {
     })
 }
 
+/// When the owner wrote the row `line` in the session itself (Unix milliseconds), if they did: a message with
+/// words of theirs or a picture, or an answer in a question dialog. Not a slash command: most are for Claude
+/// Code (`/model`, `/compact`), not for the session.
+pub(super) fn wrote_at(line: &[u8]) -> Option<u64> {
+    let has = |what: &str| memchr::memmem::find(line, what.as_bytes()).is_some();
+    let answers = has("\"toolUseResult\"") && has("\"answers\"");
+    if !answers && !has("\"human\"") {
+        return None;
+    }
+    let line = String::from_utf8_lossy(line);
+    let row: Value = serde_json::from_str(&line).ok()?;
+    if let Some(m) = message(&line, &row, true) {
+        if as_command(&m.text).is_some() {
+            return None;
+        }
+        return shape(&m.text, m.pictures).map(|_| m.at);
+    }
+    let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
+    if row.get("type").and_then(Value::as_str) != Some("user") || flag("isSidechain") {
+        return None;
+    }
+    let result = row.get("toolUseResult")?;
+    let given = result.get("answers")?.as_object()?;
+    let asked = result.get("questions")?.as_array()?;
+    let at = parse_iso_ms(row.get("timestamp")?.as_str()?)?;
+    (!given.is_empty() && !asked.is_empty()).then_some(at)
+}
+
 /// What the owner said with a message.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Said {

@@ -78,7 +78,7 @@ fn every_shortcut_shows_whole_in_a_narrow_window_too() {
         ] {
             assert!(text.contains(cell), "{w}: {cell}\n{text}");
         }
-        assert!(!text.contains("p to switch profiles"), "{text}");
+        assert!(!text.contains("to switch profiles"), "{text}");
     }
     let profile = |id: &str| ProfileInfo {
         id: id.into(),
@@ -86,7 +86,7 @@ fn every_shortcut_shows_whole_in_a_narrow_window_too() {
         ..Default::default()
     };
     a.snap.machines[0].profiles = vec![profile("one"), profile("two")];
-    assert!(screen(&a, 80, 40).contains("p to switch profiles"));
+    assert!(screen(&a, 80, 40).contains("opt+p to switch profiles"));
 }
 
 #[test]

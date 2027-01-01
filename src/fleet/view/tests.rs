@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 
 use super::app::App;
-use super::model::RowId;
+use super::model::{RowId, ViewMode};
 use super::ui::render;
 use crate::fleet::proto::{
     FleetSession, MachineInfo, PrInfo, Repo, SessionInfo, SessionState, SessionStatus, Snapshot,
@@ -933,27 +933,20 @@ fn unset_env_shows_all() {
     assert!(screen(&a, 120, 20).contains("All profiles"));
 }
 
+const OPT_P: KeyEvent = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT);
+
 #[test]
-fn p_cycles_all_then_each_profile() {
+fn opt_p_cycles_all_then_each_profile() {
     let mut a = profiled_app(ProfileFilter::All);
     let now = Instant::now();
-    let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
-    a.handle_key(p, now);
+    a.handle_key(OPT_P, now);
     assert_eq!(a.profile, only("claude-personal"));
     assert!(screen(&a, 120, 20).contains("Personal ▾"));
-    a.handle_key(p, now);
+    a.handle_key(OPT_P, now);
     assert_eq!(a.profile, only("claude-work"));
     assert!(screen(&a, 120, 20).contains("Work ▾"));
-    a.handle_key(p, now);
+    a.handle_key(OPT_P, now);
     assert_eq!(a.profile, ProfileFilter::All);
-    assert!(a.input.is_empty(), "p switched, it didn't type");
-    // While typing a prompt, p is a letter.
-    a.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), now);
-    a.handle_key(p, now);
-    assert_eq!(
-        (a.input.text.as_str(), &a.profile),
-        ("ap", &ProfileFilter::All)
-    );
     // A filter naming a profile the fleet doesn't list yet (from `CLAUDE_CONFIG_DIR`) is shown
     // and cycles on from its place; once left, only the profiles the fleet knows remain.
     let mut a = profiled_app(only("claude-new"));
@@ -964,9 +957,154 @@ fn p_cycles_all_then_each_profile() {
         ProfileFilter::All,
         only("claude-personal"),
     ] {
-        a.handle_key(p, now);
+        a.handle_key(OPT_P, now);
         assert_eq!(a.profile, want);
     }
+}
+
+#[test]
+fn a_task_that_starts_with_p_keeps_its_first_letter() {
+    let mut a = profiled_app(ProfileFilter::All);
+    let now = Instant::now();
+    for mode in [ViewMode::State, ViewMode::Folder, ViewMode::Machines] {
+        a.mode = mode;
+        for c in "please".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        assert_eq!(
+            (a.input.text.as_str(), &a.profile),
+            ("please", &ProfileFilter::All),
+            "{mode:?}"
+        );
+        // The task goes to the profile shown, so it can still be changed with the task typed.
+        a.handle_key(OPT_P, now);
+        assert_eq!(
+            (a.input.text.as_str(), &a.profile),
+            ("please", &only("claude-personal")),
+            "{mode:?}"
+        );
+        a.input.clear();
+        a.profile = ProfileFilter::All;
+    }
+}
+
+/// [`profiled_fleet`] with one profile, its sessions' too.
+fn one_profile() -> Snapshot {
+    let mut one = profiled_fleet();
+    one.machines[0].profiles.truncate(1);
+    one.sessions
+        .retain(|s| s.info.profile.as_deref() != Some("claude-work"));
+    one
+}
+
+#[test]
+fn opt_p_leaves_an_open_reply_and_a_single_profile_alone() {
+    let now = Instant::now();
+    let mut a = profiled_app(ProfileFilter::All);
+    a.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), now);
+    assert!(a.peek, "the box is open");
+    a.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), now);
+    a.handle_key(OPT_P, now);
+    assert_eq!(
+        (a.reply.text.as_str(), a.peek, &a.profile),
+        ("o", true, &ProfileFilter::All)
+    );
+    // Nothing to switch between: it isn't typed either.
+    for (known, snap) in [(0, fleet()), (1, one_profile())] {
+        let mut a = App::new(Some("laptop".into()));
+        a.set_snapshot(snap);
+        assert_eq!(a.profiles().len(), known);
+        a.handle_key(OPT_P, now);
+        assert_eq!(
+            (a.input.text.as_str(), &a.profile),
+            ("", &ProfileFilter::All),
+            "{known}"
+        );
+    }
+}
+
+/// What a Mac terminal types for opt+p unless it is told otherwise.
+#[test]
+fn a_pi_on_the_empty_prompt_is_opt_p_and_a_letter_elsewhere() {
+    let now = Instant::now();
+    let key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    for mode in [ViewMode::State, ViewMode::Folder, ViewMode::Machines] {
+        let mut a = profiled_app(ProfileFilter::All);
+        a.mode = mode;
+        for want in [
+            only("claude-personal"),
+            only("claude-work"),
+            ProfileFilter::All,
+        ] {
+            a.handle_key(key('π'), now);
+            assert_eq!((a.input.text.as_str(), &a.profile), ("", &want), "{mode:?}");
+        }
+        // In a text that has begun it is a letter.
+        a.handle_key(key('2'), now);
+        a.handle_key(key('π'), now);
+        assert_eq!(
+            (a.input.text.as_str(), &a.profile),
+            ("2π", &ProfileFilter::All),
+            "{mode:?}"
+        );
+    }
+    // Words to find, and a reply.
+    let mut a = profiled_app(ProfileFilter::All);
+    a.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        now,
+    );
+    a.handle_key(key('π'), now);
+    assert_eq!(
+        (a.filter_text.text.as_str(), &a.profile),
+        ("π", &ProfileFilter::All)
+    );
+    let mut a = profiled_app(ProfileFilter::All);
+    a.handle_key(key(' '), now);
+    assert!(a.peek, "the box is open");
+    a.handle_key(key('π'), now);
+    assert_eq!(
+        (a.reply.text.as_str(), &a.profile),
+        ("π", &ProfileFilter::All)
+    );
+    // Nothing to switch between.
+    for (known, snap) in [(0, fleet()), (1, one_profile())] {
+        let mut a = App::new(Some("laptop".into()));
+        a.set_snapshot(snap);
+        assert_eq!(a.profiles().len(), known);
+        a.handle_key(key('π'), now);
+        assert_eq!(a.input.text, "π", "{known}");
+    }
+}
+
+#[test]
+fn a_link_to_a_session_of_another_profile_names_the_key_that_shows_it() {
+    let now = Instant::now();
+    let mut a = profiled_app(only("claude-work"));
+    let (to, from) = (
+        a.snap.sessions[0].info.session_id.clone(),
+        a.snap.sessions[1].clone(),
+    );
+    a.follow(&from, &super::relay::End::Open(to), Vec::new());
+    assert_eq!(a.open_linked(now), Action::None);
+    let text = screen(&a, 120, 20);
+    assert!(
+        text.contains("a profile not shown here (opt+p changes it)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_help_names_opt_p_where_there_is_more_than_one_profile() {
+    let mut a = profiled_app(ProfileFilter::All);
+    a.help = true;
+    let help = screen(&a, 120, 30);
+    assert!(help.contains("opt+p to switch profiles"), "{help}");
+    let mut a = App::new(Some("laptop".into()));
+    a.set_snapshot(fleet());
+    a.help = true;
+    let help = screen(&a, 120, 30);
+    assert!(!help.contains("switch profiles"), "{help}");
 }
 
 #[test]
@@ -994,10 +1132,7 @@ fn profileless_sessions_show_in_every_filter() {
     let mut a = App::new(Some("laptop".into()));
     a.set_snapshot(fleet());
     assert!(a.profiles().is_empty());
-    a.handle_key(
-        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
-        Instant::now(),
-    );
+    a.handle_key(OPT_P, Instant::now());
     assert_eq!(a.profile, ProfileFilter::All);
     let old = screen(&a, 120, 30);
     assert!(

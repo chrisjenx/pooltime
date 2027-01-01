@@ -103,7 +103,8 @@ const RESUMED: &str =
 const WRONG: &str = "pooltime: your user says that something on the page is wrong. Call list_show, which has \
     their words, look again where you need to, and call list_setup with the whole page as it should be.";
 /// What an assistant needs its owner for while its page waits. The push says it after its name and "Needs you".
-const NEEDS_YES: &str = "one page to approve. Nothing starts before you do.";
+pub(in crate::fleet::server) const NEEDS_YES: &str =
+    "one page to approve. Nothing starts before you do.";
 
 // ---------------------------------------------------------------------------------------------
 // What the session may call

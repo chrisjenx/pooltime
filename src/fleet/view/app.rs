@@ -854,7 +854,7 @@ impl App {
             .unwrap_or_else(|| id.to_owned())
     }
 
-    /// `p`: all profiles → each profile → all profiles.
+    /// `opt+p`: all profiles → each profile → all profiles.
     pub(super) fn cycle_profile(&mut self) {
         let all = self.profiles();
         let next = match self.profile.id() {
@@ -1632,6 +1632,9 @@ impl App {
             }),
             End::Exited(_) | End::Ended(_) => None,
         };
+        if *end == End::Returned {
+            self.left_led_here(Instant::now());
+        }
     }
 
     /// Whether [`App::open_linked`] has a session to open: until then what is typed is dropped,
@@ -1653,7 +1656,7 @@ impl App {
         };
         let why = match self.linkable(&id) {
             Some(s) if !self.profile.matches(&s.info) => {
-                "that session is in a profile not shown here (p changes it)"
+                "that session is in a profile not shown here (opt+p changes it)"
             }
             Some(s) => {
                 let s = s.clone();
@@ -1887,6 +1890,7 @@ impl App {
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
         // Most terminals paste a line's end as Enter sends it.
         let text = &text.replace("\r\n", "\n").replace('\r', "\n");
+        self.left_waiting_goes(now);
         if self.on_start() {
             self.start_paste(text);
             return Action::None;
@@ -2184,6 +2188,9 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if self.swallow.is_none() && self.left_before(&key, now) {
+            return Action::None;
+        }
         if self.on_page() || self.on_start() {
             let quit =
                 key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL);
@@ -2652,6 +2659,22 @@ impl App {
         if self.arrow_in_text(key) {
             return Action::None;
         }
+        // Also over the machines, whose header names the profile too. Not out of an open box: what it
+        // is about could leave the list.
+        let plain = !ctrl && !alt && self.input.is_empty() && !self.finding;
+        let switches = match key.code {
+            KeyCode::Char('p') => alt && !ctrl,
+            // What a Mac terminal types for opt+p unless it is told otherwise. The cost: a task can't
+            // start with this Greek letter where there are profiles to switch between.
+            KeyCode::Char('π') => plain && self.profiles().len() > 1,
+            _ => false,
+        };
+        if switches && !self.peek {
+            if self.profiles().len() > 1 {
+                self.cycle_profile();
+            }
+            return Action::None;
+        }
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, second_esc);
         }
@@ -2765,17 +2788,6 @@ impl App {
             }
             KeyCode::Char('?') if self.input.is_empty() && !self.finding => {
                 self.help = !self.help;
-                Action::None
-            }
-            // With nothing to switch between it is a letter as any other.
-            KeyCode::Char('p')
-                if !ctrl
-                    && !alt
-                    && self.input.is_empty()
-                    && !self.finding
-                    && self.profiles().len() > 1 =>
-            {
-                self.cycle_profile();
                 Action::None
             }
             _ => {
