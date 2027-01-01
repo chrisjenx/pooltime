@@ -60,6 +60,8 @@ pub enum Manage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Facts {
     pub version: String,
+    /// Why `config.toml` could not be loaded (the rest then goes by the defaults).
+    pub config_trouble: Option<String>,
     pub pool: Pool,
     pub manage: Manage,
     /// Alert lines from `/api/v1/status` (when it could be read).
@@ -102,7 +104,10 @@ pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
 const HELP_HINT: &str = "run `pooltime --help` for commands";
 
 async fn gather(paths: &Paths, home: Option<&Path>) -> Facts {
-    let cfg = Config::load(paths).unwrap_or_default();
+    let (cfg, config_trouble) = match Config::load(paths) {
+        Ok(c) => (c, None),
+        Err(e) => (Config::default(), Some(format!("{e:#}"))),
+    };
     let addr = probe_addr(cfg.host, cfg.port);
     let remote_cfg = crate::remote_admin::load_client(paths).ok().flatten();
     let remote_url = remote_cfg
@@ -152,6 +157,7 @@ async fn gather(paths: &Paths, home: Option<&Path>) -> Facts {
     };
     Facts {
         version: env!("CARGO_PKG_VERSION").to_string(),
+        config_trouble,
         pool,
         manage,
         alerts,
@@ -320,6 +326,13 @@ pub fn render(f: &Facts, color: bool) -> String {
     let p = Paint(color);
     let label = |s: &str| p.bold(&format!("{s:<9}"));
     let mut out = format!("pooltime {}\n", f.version);
+    if let Some(why) = &f.config_trouble {
+        out.push_str(&format!(
+            "{} {} {why}\n",
+            label("config"),
+            p.bad("not loaded:")
+        ));
+    }
     let pool = match &f.pool {
         Pool::Local {
             addr,
@@ -418,6 +431,7 @@ mod tests {
     fn facts(pool: Pool) -> Facts {
         Facts {
             version: "1.19.0".into(),
+            config_trouble: None,
             pool,
             manage: Manage::Unknown,
             alerts: None,

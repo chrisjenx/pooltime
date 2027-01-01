@@ -123,14 +123,18 @@ no other session uses it. Give every wait and poll loop a time limit.
 `gh run watch`, `gh api`) and GraphQL (`gh pr checks`, `gh pr view`). So never poll in a tight loop
 or with `--watch`. To wait for a pull request's checks, run this in the background:
 ```
+e=com.github.pull_request.check_suite.status.changed.v1
 n=0; for i in $(seq 30); do
-  gh event listen --resource <PR URL> --timeout 10m \\
-    --event com.github.pull_request.check_suite.status.changed.v1 & l=$!; sleep 5
+  gh event listen --resource <PR URL> --timeout 10m --event $e & l=$!; sleep 5
   out=$(gh pr checks <PR URL> 2>&1); rc=$?
   case \"$rc $out\" in 8*) n=0;; 0*|*$'\\tfail\\t'*) n=9;; *) n=$((n+1));; esac
   [ $n -gt 3 ] && { kill $l 2>/dev/null; break; }
   wait $l; case $? in 0|8) ;; *) sleep 120;; esac
-done; echo \"$out\"; exit $rc
+done
+gh event subscription list -L 100 --json id,resourceUrl,eventTypes \\
+  --jq '.[]|select(.resourceUrl==\"<PR URL>\" and .eventTypes==[\"'$e'\"]).id' |
+  xargs -rn1 gh event subscription delete >&2
+echo \"$out\"; exit $rc
 ```
 Exit 0: none failed (look for cancelled ones); 8: still pending; 1: read the output: one failed,
 none started (a merge conflict?), or `gh` got no answer. `gh event listen --help` lists events for reviews, merges and pushes.
@@ -185,6 +189,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "41b391981f8c09d83f7cbfdef7b2a9598928a15ebeacdce10e95e496f20f3558",
     // Before it said how to ask the user a question.
     "2afd0331e65eb56869cacd38357fd92c0e6c2362a95c096cd3994ab5eda3bb9d",
+    // Before waiting for a pull request's checks took its event subscription away again.
+    "affbe2640b9889d33a1f84499e9c8d2767056cb772ed7db6fb5e53f5ab6218da",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1169,9 +1175,10 @@ mod tests {
         // from an agent inside this one, 5200 until automated sessions were tagged,
         // 5400 until sessions shared emulators, 5900 until a message woke a sleeping one,
         // 6200 until sessions said when they needed the user, 6400 until they waited on
-        // GitHub's events rather than polling, 7600 until it said how to ask a question).
+        // GitHub's events rather than polling, 7600 until it said how to ask a question, 7900 until a wait
+        // took its event subscription away again).
         assert!(
-            FLEET_RULE_TEXT.len() < 7900,
+            FLEET_RULE_TEXT.len() < 8100,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1179,7 +1186,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "affbe2640b9889d33a1f84499e9c8d2767056cb772ed7db6fb5e53f5ab6218da"
+            "0593628a6bfd2e6409e957f7306287b434c1a1f108196ab849a84c474400f215"
         );
     }
 
