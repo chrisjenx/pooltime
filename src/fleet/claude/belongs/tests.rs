@@ -548,5 +548,8 @@ fn its_owner_is_told_which_pictures_are_guessed_or_missing() {
     assert_eq!(of(&lost, &drew), is(&noted(NOT_LINKED), "/w/a.png"));
     // None at all.
     assert_eq!(of(&lost, &drew[1..]), is(&noted(NO_PICTURE), ""));
+    // Something to look at is linked, if no picture.
+    let page = [("/w/mock.html", "message", true)];
+    assert_eq!(of(&lost, &page), is(&lost, "/w/mock.html"));
     assert_eq!(of("", &[]), is("", ""));
 }

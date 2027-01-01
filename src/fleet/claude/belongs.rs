@@ -305,7 +305,11 @@ pub fn looked_at(b: &mut Belongs, q: &Question) {
     let summary = b.said.contains(ONLY_A_SUMMARY);
     let pictures = b.shown.iter().filter(|s| is_picture(&s.target));
     let note = match pictures.map(|s| s.from.as_str()).collect::<Vec<_>>() {
-        none if none.is_empty() && summary && LOOK.is_match(&text.replace(ONLY_A_SUMMARY, "")) => {
+        none if none.is_empty()
+            && b.shown.is_empty()
+            && summary
+            && LOOK.is_match(&text.replace(ONLY_A_SUMMARY, "")) =>
+        {
             NO_PICTURE
         }
         all if all.iter().any(|f| matches!(*f, "made" | "sent" | "seen")) => NOT_LINKED,

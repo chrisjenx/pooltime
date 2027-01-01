@@ -28,6 +28,12 @@ impl ListStore {
     ) -> Result<bool, ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // An older server, run again for a while, drops questions and knows nothing of their copies.
+        tx.execute(
+            "DELETE FROM list_pictures AS p WHERE NOT EXISTS (SELECT 1 FROM list_items i
+                 WHERE i.list = p.list AND i.n = p.n AND i.kind = 'question')",
+            [],
+        )?;
         let new: u64 = all.iter().map(|(_, b)| b.len() as u64).sum();
         let had: i64 = tx.query_row(
             "SELECT COALESCE(SUM(size), 0) FROM list_pictures",

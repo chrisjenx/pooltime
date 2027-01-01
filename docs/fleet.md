@@ -3668,7 +3668,7 @@ project. You answer it there, and the answer goes straight to that session, not 
   all that was said since your last word: notes and reports on the work are left out, and where no message belongs to the question, none is there.
   Of a message written right before the dialog, Claude Code often keeps only a summary, without its links. Then that stands there, and says so.
   Where no picture is linked and the question is about a look, those that the session drew or looked at since your last word are there (12 at
-  most, nothing it downloaded or made by the dozen), and it says that they are a guess. A picture that is named and gone is listed as not there.
+  most, nothing it downloaded or made by the dozen), and it says that they are a guess. A picture that is named and gone stays listed, and opening it says that it is not here.
 - A permission prompt has the rules of [Allow and Deny from a view](#allow-and-deny-from-a-view): `↓` leads to *Allow once* only after all of the call was in view,
   no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
@@ -3989,13 +3989,16 @@ What was told is kept as ids and times in `fleet.db`, without words, and goes wi
 ### What is kept, and for how long
 
 **What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as
-they are recognised), the requests it became, questions with your answers, proposals, levels, rules and decisions, and who changed what when. Each message says where it came from;
+they are recognised), the requests it became, questions with your answers and copies of their pictures, proposals, levels, rules and decisions, and who changed what when. Each message says where it came from;
 only the server sets `pressed`, for what came with a view's token. It lies in `fleet.db` (mode 0600) on the
 fleet server, and in no log or notification.
 
 **For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
 message that no request came from 30 days after it was sorted. A decision, an answered proposal and a rule that ended go after `keep_days` too, but not before 30 days; what you never want proposed again stays, and so does a no as long as it holds. What is deleted is overwritten in the
-file; a backup or snapshot of the server's disk still has it.
+file; a backup or snapshot of the server's disk still has it. A question's pictures are copied when it is asked (8 MB
+each, 40 MB a question, and only pictures; none of a profile whose text must not be kept) and go with the question.
+All copies take at most 500 MB, in the same `fleet.db`: for a new one, those of questions that have been over the
+longest go first.
 
 **Losing a machine** loses nothing of a list. The fleet server's own disk is the one place it lies, so back
 up `~/.pooltime/fleet/fleet.db` if you would miss it (`sqlite3 … ".backup FILE"` copies it while the server

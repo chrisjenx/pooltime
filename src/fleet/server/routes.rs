@@ -79,6 +79,10 @@ impl ApiError {
         ApiError(self.0, self.1, Some(code))
     }
 
+    pub(crate) fn status(&self) -> StatusCode {
+        self.0
+    }
+
     pub(crate) fn message(&self) -> &str {
         &self.1
     }

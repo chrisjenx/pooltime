@@ -14,7 +14,7 @@ use super::{read_file, ApiError, Shared};
 use crate::fleet::list::work::number;
 use crate::fleet::list::Picture;
 use crate::fleet::looks::is_picture;
-use crate::fleet::proto::{FleetSession, Snapshot};
+use crate::fleet::proto::{CommandResult, FleetSession, Snapshot};
 use crate::fleet::server::lists::{ListStore, PICTURES_IN_ALL};
 
 /// The largest picture that is copied: what a machine sends in one part.
@@ -29,33 +29,59 @@ fn session<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a FleetSession> {
     here.or_else(|| snap.offline_sessions.iter().find(|s| s.info.is(id)))
 }
 
+/// Whether the file that `got` read is the one that was asked for, not one of its name that its machine found
+/// elsewhere. A relative path is read from the session's folder, wherever that puts it.
+fn meant(got: &CommandResult, path: &str) -> bool {
+    let full = path.starts_with(['/', '~']);
+    let at = got.path.as_deref().filter(|at| !at.is_empty());
+    !full || at.is_none_or(|at| at == path)
+}
+
 /// What became of one picture.
 enum Got {
     Copy(Vec<u8>),
-    /// It is there, and no copy is kept of it.
-    There,
+    /// No picture, by its name: it is not copied.
+    NotPicture,
+    /// Of a session of whose profile nothing may be kept. It is not even read.
+    NotKept,
     TooLarge,
+    /// Its machine didn't answer, so nobody knows whether it is there.
+    Unreached,
     /// Why nobody will see it.
     Missing(String),
 }
 
-/// Read `p` where its session runs, by the same rules as for its owner. What is no picture is only looked for.
+/// Read `p` where its session runs, by the same rules as for its owner.
 async fn fetch(state: &Shared, p: &Picture) -> Got {
     let its = p.session.as_deref().unwrap_or_default();
     let snap = state.snapshot();
     let Some(s) = session(&snap, its) else {
         return Got::Missing(format!("there is no session {its}"));
     };
-    let copied = is_picture(&p.path);
-    let span = (Some(0), Some(if copied { LARGEST } else { 1 }));
+    if let Some(profile) = s.info.profile.clone() {
+        let kept = with(state, move |l| Ok(!l.refuses(&profile))).await;
+        if !matches!(kept, Ok(true)) {
+            return Got::NotKept;
+        }
+    }
+    if !is_picture(&p.path) {
+        return Got::NotPicture;
+    }
+    if snap.offline_sessions.iter().any(|o| o.info.is(its)) {
+        return Got::Unreached;
+    }
+    let span = (Some(0), Some(LARGEST));
     let its = Some(s.info.session_id.clone());
     let got = read_file(state, &s.machine, &p.path, its, span, Instant::now()).await;
     let (result, _) = match got {
         Ok(got) => got,
-        Err(e) => return Got::Missing(e.message().to_owned()),
+        Err(e) if e.status() == StatusCode::NOT_FOUND => {
+            return Got::Missing(e.message().to_owned())
+        }
+        Err(_) => return Got::Unreached,
     };
-    if !copied {
-        return Got::There;
+    if !meant(&result, &p.path) {
+        return Got::Missing("there is no file there".into());
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(result.data.unwrap_or_default());
     match bytes {
@@ -77,11 +103,12 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
     let work = tokio::spawn(async move {
         let one = async |p: &Picture| {
             let got = tokio::time::timeout(WAIT, fetch(&state, p)).await;
-            got.unwrap_or_else(|_| Got::Missing("its machine did not answer in time".into()))
+            got.unwrap_or(Got::Unreached)
         };
         let got = futures_util::future::join_all(pictures.iter().map(one)).await;
         let (mut kept, mut room) = (Vec::new(), TOGETHER);
-        let [mut missing, mut only_there, mut no_room] = [const { String::new() }; 3];
+        let [mut missing, mut large, mut no_room, mut others, mut private, mut unreached] =
+            [const { String::new() }; 6];
         for (at, (p, got)) in pictures.iter().zip(got).enumerate() {
             match got {
                 Got::Copy(b) if b.len() <= room => {
@@ -89,9 +116,17 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
                     kept.push((at + 1, b));
                 }
                 Got::Copy(_) | Got::TooLarge => {
-                    let _ = write!(only_there, "\n- {}", p.path);
+                    let _ = write!(large, "\n- {}", p.path);
                 }
-                Got::There => {}
+                Got::NotPicture => {
+                    let _ = write!(others, "\n- {}", p.path);
+                }
+                Got::NotKept => {
+                    let _ = write!(private, "\n- {}", p.path);
+                }
+                Got::Unreached => {
+                    let _ = write!(unreached, "\n- {}", p.path);
+                }
                 Got::Missing(why) => {
                     let _ = write!(missing, "\n- {}: {why}", p.path);
                 }
@@ -122,18 +157,32 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
             );
         }
         let stay = "so your user sees these only as long as their files stay where they are";
-        if !only_there.is_empty() {
-            let (one, all) = (LARGEST >> 20, TOGETHER >> 20);
-            let _ = write!(
-                said,
-                "\n\nToo large to be copied ({one} MB each, {all} MB together), {stay}:{only_there}"
-            );
-        }
-        if !no_room.is_empty() {
-            let _ = write!(
-                said,
-                "\n\nThe fleet server has no room for more copies, {stay}:{no_room}"
-            );
+        let (one, all) = (LARGEST >> 20, TOGETHER >> 20);
+        for (these, why) in [
+            (
+                large,
+                format!("Too large to be copied ({one} MB each, {all} MB together)"),
+            ),
+            (
+                no_room,
+                "The fleet server has no room for more copies".into(),
+            ),
+            (
+                others,
+                "Only pictures are copied (png, jpg, gif, webp, svg), none of these".into(),
+            ),
+            (
+                private,
+                "Not copied, as nothing of their session's profile may be kept".into(),
+            ),
+            (
+                unreached,
+                "Their machine didn't answer, so there is no copy of these yet".into(),
+            ),
+        ] {
+            if !these.is_empty() {
+                let _ = write!(said, "\n\n{why}, {stay}:{these}");
+            }
         }
         said
     });
@@ -174,6 +223,9 @@ pub(super) async fn show(
             let s = session(&snap, &its).ok_or_else(|| gone("the session that had it is gone"))?;
             let its = Some(s.info.session_id.clone());
             let got = read_file(&state, &s.machine, &p.path, its, (None, None), since).await?;
+            if !meant(&got.0, &p.path) {
+                return Err(gone("there is no file there"));
+            }
             let got =
                 base64::engine::general_purpose::STANDARD.decode(got.0.data.unwrap_or_default());
             got.map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "the agent sent a broken file"))?
