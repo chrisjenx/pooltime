@@ -1961,3 +1961,104 @@ async fn a_flag_stays_where_nobody_knows_whose_it_is() {
         assert_eq!(still.as_deref(), Some(DOESNT_READ), "{unreadable}");
     }
 }
+
+/// A start that works now and then, and a crash before it read anything, is no end of it.
+#[tokio::test]
+async fn one_that_crashes_on_its_news_still_doesnt_start() {
+    let fails = || Takes::No("that session is asleep and did not start: x");
+    let rig = Rig::new(Running::On);
+    let lists = rig.state.lists.clone().unwrap();
+    let gone = || vec![without_process("a1", SessionState::Failed)];
+    rig.report(gone());
+    rig.say(NOW);
+    for m in [0, 4, 8] {
+        rig.look(NOW + m * MINUTE, fails()).await;
+    }
+    assert_eq!(rig.flag().as_deref(), Some(DOESNT_START));
+    let now = NOW + 2 * HOUR;
+    assert!(rig.hears(now).await);
+    rig.report(vec![idle("a1")]);
+    rig.look(now + 10 * SECOND, Takes::Yes).await;
+    rig.report(gone());
+    rig.look(now + 2 * MINUTE, Takes::Yes).await;
+    assert_eq!(rig.flag().as_deref(), Some(DOESNT_START));
+    // The next one it reacts to, or is up for a while with.
+    for acts in [true, false] {
+        let now = now + 16 * MINUTE;
+        rig.report(vec![idle("a1")]);
+        if acts {
+            lists.acted(&rig.id, now).unwrap();
+        }
+        rig.look(now, Takes::Yes).await;
+        rig.look(now + MINUTE, Takes::Yes).await;
+        assert_eq!(rig.flag(), None, "{acts}");
+    }
+}
+
+/// What no list of its knows of is not so; what another list says of the same session is.
+#[tokio::test]
+async fn only_what_a_list_says_stands_on_an_assistant() {
+    let rig = Rig::new(Running::On);
+    rig.state.raise_flag("a1", DOESNT_READ, true).unwrap();
+    let lists = rig.state.lists.clone().unwrap();
+    let other = lists.make("claude", "acme/other", "Other", NOW).unwrap().id;
+    let set = |h: &mut Head, l: &mut Whole| {
+        h.machine = Some("m1".into());
+        l.about.assistant = Some("a1".into());
+        l.about.running = Running::On;
+        Ok(())
+    };
+    lists.change(&other, ("x", "y"), NOW, set).unwrap();
+    let says = |flag: Option<&str>| {
+        // So often unread that it is so.
+        let sql = "INSERT OR REPLACE INTO list_desk (list, told_at, unread, silent, flag)
+             VALUES (?1, ?2, 4, 4, ?3)";
+        let conn = lists.conn();
+        conn.execute(sql, params![other, NOW as i64, flag]).unwrap();
+    };
+    says(Some(DOESNT_READ));
+    rig.look(NOW + SECOND, Takes::Yes).await;
+    assert_eq!(rig.flag().as_deref(), Some(DOESNT_READ));
+    says(None);
+    rig.look(NOW + 2 * SECOND, Takes::Yes).await;
+    assert_eq!(rig.flag(), None);
+}
+
+/// An older server that ran for a while counted only what wasn't looked at.
+#[tokio::test]
+async fn what_an_older_server_left_flags_nobody() {
+    let rig = Rig::new(Running::On);
+    let lists = rig.state.lists.clone().unwrap();
+    let sql = "INSERT INTO list_desk (list, told_at, unread, silent) VALUES (?1, ?2, 0, 5)";
+    let conn = || lists.conn();
+    conn().execute(sql, params![rig.id, NOW as i64]).unwrap();
+    rig.look(NOW + 16 * MINUTE, Takes::Yes).await;
+    assert_eq!(rig.flag(), None);
+}
+
+/// A notice to the one before it fails after another took over: that one still begins anew.
+#[test]
+fn a_notice_that_fails_gives_nothing_back_to_another_assistant() {
+    let rig = Rig::new(Running::On);
+    let lists = rig.state.lists.clone().unwrap();
+    let sql = "INSERT INTO list_desk (list, told_at, unread, silent) VALUES (?1, ?2, 3, 3)";
+    (lists.conn().execute(sql, params![rig.id, NOW as i64])).unwrap();
+    let desk = || {
+        let mut conn = lists.conn();
+        let desk = desk_of(&conn.transaction().unwrap(), &rig.id, NOW);
+        desk.unwrap().0
+    };
+    let was = desk();
+    let now = NOW + HOUR;
+    assert!(lists.claim(&rig.id, "a1", &was, &[], now).unwrap());
+    rig.change(|_, l| l.about.assistant = Some("a2".into()));
+    lists.unclaim(&rig.id, &was, &[], now, None).unwrap();
+    assert_eq!((desk().unread, desk().silent), (0, 0));
+    // The same one has what it had.
+    rig.change(|_, l| l.about.assistant = Some("a1".into()));
+    let sql = "UPDATE list_desk SET unread = 3, silent = 3, told_at = ?2 WHERE list = ?1";
+    (lists.conn().execute(sql, params![rig.id, NOW as i64])).unwrap();
+    assert!(lists.claim(&rig.id, "a1", &was, &[], now).unwrap());
+    lists.unclaim(&rig.id, &was, &[], now, Some(now)).unwrap();
+    assert_eq!((desk().unread, desk().silent, desk().failed), (3, 3, 1));
+}

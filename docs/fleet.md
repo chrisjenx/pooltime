@@ -3904,7 +3904,7 @@ What holds for all news:
   as it is is told again after 4, 8 and 16 hours, then daily; a session that is done again and again ever more seldom.
   At most 6 notices an hour and 40 a day, and 30 an hour with something you said.
 - **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong, until that is over: it has been
-  up again for a minute, its profile takes messages, it is on a machine that does, or a notice arrived. Once it is up again or looks
+  up again for a minute, its profile takes messages, it is on a machine that does, or it reacted to a notice. Once it is up again or looks
   at its list, news goes to it at once; where it only calls other tools, it is tried again after 15 minutes instead of an hour.
   While its machine is away the news waits. Nothing of this stays on a session that is no assistant any more.
 - **Macs only**, as [messages between sessions](#sessions-talking-across-machines) are: an assistant on a Linux machine can't be told anything, and

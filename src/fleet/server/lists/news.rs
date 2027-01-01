@@ -296,7 +296,7 @@ impl ListStore {
         let sql = "DELETE FROM list_news_times WHERE list = ?1 AND at = ?2";
         tx.execute(sql, params![id, now as i64])?;
         tx.execute(
-            "UPDATE list_desk SET told_at = ?2, unread = ?3, silent = MAX(silent - 1, 0),
+            "UPDATE list_desk SET told_at = ?2, unread = MIN(unread, ?3), silent = MAX(silent - 1, 0),
                  failed = failed + ?4,
                  tried_at = CASE WHEN ?4 THEN ?5 ELSE tried_at END WHERE list = ?1",
             params![
@@ -341,11 +341,19 @@ impl ListStore {
         Ok(())
     }
 
-    fn flag_of(&self, id: &str) -> Result<Option<String>, ListError> {
+    /// Whether a list whose assistant is `s` has something to say of it.
+    fn flags(&self, s: &SessionInfo) -> Result<bool, ListError> {
+        let all = self.all()?;
         let conn = self.conn();
-        let sql = "SELECT flag FROM list_desk WHERE list = ?1";
-        let flag = conn.query_row(sql, [id], |r| r.get(0)).optional()?;
-        Ok(flag.flatten())
+        let sql = "SELECT 1 FROM list_desk WHERE list = ?1 AND flag IS NOT NULL";
+        let mut q = conn.prepare(sql)?;
+        let its = |a: &crate::fleet::list::About| a.assistant.as_deref().is_some_and(|a| s.is(a));
+        for (head, _) in all.iter().filter(|(_, a)| its(a)) {
+            if q.exists([&head.id])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The assistant of list `id`, which didn't start, is up since `at`.
@@ -482,13 +490,17 @@ fn takes_messages(snap: &Snapshot, s: &FleetSession) -> Option<bool> {
 
 /// Whether what its owner was told of the assistant of `o`, which is `s`, is so no more: each by its own
 /// reason alone, whatever else is open. What is not known to be over stays.
-fn is_over(state: &FleetState, snap: &Snapshot, o: &Office, s: &FleetSession) -> bool {
+fn is_over(state: &FleetState, snap: &Snapshot, o: &Office, s: &FleetSession, now: u64) -> bool {
     let (i, desk) = (&s.info, &o.desk);
     let arrived = desk.failed == 0;
     match o.flag.as_deref() {
         Some(START_IT) => !stopped(i),
         // Once it is up for good, its failures are forgotten too ([`Teller::back`]).
-        Some(DOESNT_START) => arrived,
+        // Nor by a notice that it crashed on.
+        Some(DOESNT_START) => {
+            let stands = i.status.is_some() && now.saturating_sub(desk.told_at) >= UP;
+            arrived && (desk.silent == 0 || stands)
+        }
         Some(DOESNT_READ) => desk.silent <= UNREAD,
         Some(HOLDS) => arrived || takes_messages(snap, s) == Some(true),
         Some(ELSEWHERE) => {
@@ -1130,7 +1142,7 @@ impl Teller {
         let snap = state.snapshot();
         // Before all that can keep news from it: it may be at a dialog.
         if let Some(s) = its_session(state, &snap, &o) {
-            if is_over(state, &snap, &o, s) {
+            if is_over(state, &snap, &o, s, now) {
                 self.settle(state, &o, &s.info.session_id).await;
                 // Nothing keeps news from it any more: it goes at the next look.
                 if matches!(o.flag.as_deref(), Some(HOLDS | ELSEWHERE)) {
@@ -1139,7 +1151,7 @@ impl Teller {
                 }
                 o.flag = None;
             } else if o.flag.is_none() {
-                self.settle_unknown(state, &id, s).await;
+                self.settle_unknown(state, s).await;
             }
             if self.back(state, &id, &o.desk, s, now).await {
                 // The next look goes by it.
@@ -1290,15 +1302,15 @@ impl Teller {
         true
     }
 
-    /// Take back what pooltime said of `s`, the assistant of list `id`, where the list knows nothing of it:
-    /// it was said of it as the assistant before, or under another id.
-    async fn settle_unknown(&self, state: &FleetState, id: &str, s: &FleetSession) {
+    /// Take back what pooltime said of `s`, an assistant, where no list of its knows of that: it was said of
+    /// it as the assistant before, or under another id.
+    async fn settle_unknown(&self, state: &FleetState, s: &FleetSession) {
         if !(s.info.needs_you.as_ref()).is_some_and(|f| is_ours(&f.what)) {
             return;
         }
         // It may have been said since the lists were read.
-        let list = id.to_owned();
-        if on_lists(state, move |l| l.flag_of(&list)).await == Some(None) {
+        let its = s.info.clone();
+        if on_lists(state, move |l| l.flags(&its)).await == Some(false) {
             if let Err(e) = state.settle_flag(&s.info.session_id) {
                 tracing::warn!("a flag of an assistant's stays: {e:#}");
             }
