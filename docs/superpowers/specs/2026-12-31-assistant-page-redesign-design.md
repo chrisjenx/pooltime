@@ -31,6 +31,18 @@ parts under parents, questions, a proposal, news, 13 sessions.
 6. **Changing a level takes five steps**, the picker says "enter to leave it as it is", and Esc closes without a word.
 7. **The footer talks about what the cursor is not on** ("esc closes the question" while the cursor is three pages down).
 
+Today's page was also run as the built `pooltime view` against a test server, with a list made through the server's own
+routes and tools (32 screens at 140x40). It showed the same page, and more that the redraw has to get right:
+
+- Enter on "Sessions" at the end unfolds it below the window. Nothing scrolls; only `↓ sessions` in the rule says so.
+- A question that can't be undone shows two lines that start with `1`: "1 counts as your yes for: Can't be undone", then "1 Delete them".
+- The row under "everything passed, about to be closed" says nothing after its title, and a request under "waits for your
+  answer" says only "started".
+- A session's question first reads "reading what it asks…", and a permission prompt "wants your permission" until it is opened.
+- Opening a request closes the open question, and it stays closed after Esc.
+- A session that only vanished from its machine's report stayed listed as working.
+- The line to pause or turn off shows only for an assistant that was set up and approved; for another list the page ends at "Sessions".
+
 ## The new page
 
 ![Today beside new](assets/2026-12-31-assistant-page-redesign/1-today-and-new.png)
