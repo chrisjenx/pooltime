@@ -88,11 +88,12 @@ async fn what_is_finished_is_closed_with_one_key_and_taken_back() {
 
     // Their step in the middle: it goes on, and isn't closed.
     let mut view = the_page(&f, "1 to answer · 2 to close").await;
-    view.shows("? Postcode check: fine to go on?   then: released")
+    view.shows("? Postcode check: fine to go on?   on the test shop since")
         .await;
     view.shows("1 fine, go on to released").await;
     view.keys(b"1");
-    view.shows("✓ Postcode check   passed just now").await;
+    view.shows("✓ Postcode check   you said fine just now · then: released")
+        .await;
     until_it("only the two are left", &mut view, |v| {
         v.read();
         let row = v.screen.screen().contents();

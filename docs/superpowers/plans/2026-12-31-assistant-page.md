@@ -39,9 +39,14 @@ Branch `worktree-assistant-page-answers`, on top of #835, with `fix/web-answers-
 - **What the row says** (`rows.rs`: `on_its_way`, `unread`, `read_yet`): "on its way" until the list has it, as it can't be changed before; then "sent to the assistant · not read yet[ for 12m]", "the assistant has read it". It names who
   really reads it; a session's own dialog counts as read once that took the answer. Too late is a 400 with the code `read` (go by the code, `refused_as_read`): the page says so, with the words put into the field.
 - **The second `Enter`** (`is_for_good`, `App::is_sure`, `Page.sure`): only for a question that is `for_good`, when the picked option is its `yes`, or it has no `yes`, or the words are their own. Any other key, a click elsewhere or a paste takes the first back.
-- **`Enter` held down is one** (`HELD_DOWN`, 0.7 seconds since the last one, `Page.entered`): it neither confirms, nor opens the answer again, nor takes a close back.
-- **Closing** (`press.rs`): `1` on a row under "Finished" or on "fine to go on?" posts `requests/R5/close` with `shown`, the state's `press` as the JSON it came as, never through a struct. The row stays and says "closed just now" or "passed just now", isn't
+  After the first it says so under the choice as well (`once_more`). A click doesn't confirm an `Enter`, nor the other way round, and the time runs from when the page with the question was on the screen (`page_shown`).
+- **`Enter` held down is one** (`HELD_DOWN`, 0.7 seconds since the last one, `Page.entered`): it neither confirms, nor opens the answer again, nor takes a close back. A keyboard that begins to repeat later than that is seen by its next repeat: so an answer that can't be undone
+  waits half a second (`REPEATS`), and another `Enter` meanwhile takes it back and asks anew (`not_sent_after_all`). What is left: such a keyboard, let go after exactly one repeat, can't be told from two presses.
+- **Closing** (`press.rs`): `1` on a row under "Finished" or on "fine to go on?" posts `requests/R5/close` with `shown`, the state's `press` as the JSON it came as, never through a struct. The row stays and says "closing…" until the server has it, then "closed just now" or "you said fine just now · then: released", isn't
   counted, and `Enter` takes it back (`requests/R…/reopen`, to `press.items[0].request`, which for a pass can be a part). It leaves after 8 seconds, or 60 while the cursor is on it (`App::fine_leaves`). Taken back it stays in its place.
+  Not answered, it is asked again every 5 seconds (`presses_due`); `Enter` before it has arrived takes it back once it has. Only while the page is open: a press that was under way when they left isn't asked again.
+- **A number may begin words**: typed on within a second, `1. fix the cart` is text, and the close is taken back (`began_to_say`); after `2` a space, `.`, `:` or `)` does the same.
+- **A press that became another** is not done within 1.5 seconds after the list that changed it (`Page.other`), nor just after the row under the cursor left.
 - **`2`, something is missing**: a line under the row (`Page.missing`, `Spot::Tell`), sent as a message with `about` and `missing: true`. From then on the row isn't counted (`Page::is_settled`), and it goes to where it belongs once the list has the words.
 - An opened finished request has both as deeds (`Spot::Fine`, `Spot::Missing`), with "with its 3 parts" or "only its part …".
 - A server without `list_states`: no key is offered, and `1` says that closing needs a newer one. Without a `press` from a newer server (the assistant hasn't read their last words): "not yet".
@@ -52,22 +57,21 @@ Tests: `tests/at_once.rs`, `tests/press.rs`, and `tests/it/fleet_list_press.rs` 
 
 ### Left
 
-1. **All three parts** beside the pictures by a fresh agent, from pictures only.
-2. The gates, a fresh review of the code, green checks.
+1. The fresh review of the code, green checks.
+2. `main` once more, after the release of 1 January.
 
-### The picture that is still owed
+### For the owner to see before the merge
 
-The owner's step in the middle of a request (`state` `pass`) is a row under Needs you that no approved picture has. **The owner sees it once before the merge**, at rest and after `1`, in one picture from the built page; the assistant "Pooltime Assistant" shows it, with any other
-difference that is more than small. Built in `rows/needs.rs`, `step_of_theirs`, not pictured yet:
+Three pictures from the built page, sent to the assistant "Pooltime Assistant", which shows them: the owner's step in the middle of a request (`state` `pass`, `step_of_theirs` in `rows/needs.rs`; no approved picture has that row), at rest and after `1`; the words that differ; an opened request.
 
-    ? Postcode check: fine to go on?   then: released · on the test shop since 18:10          the assistant    2h
-    ✓ Postcode check   passed just now
+    ? Postcode check: fine to go on?   on the test shop since 09:00 · test.shop.example/cart · then: released          the assistant    2h
+    ✓ Postcode check   you said fine just now · then: released
 
 ### Traps
 
 - `press` can be missing on a request of state `close` or `pass`: a part, or the assistant hasn't read the last answer.
 - Two presses on one request that the assistant wasn't told of are taken back together. Taking back is possible for a minute at least, and is refused (400) where the request was closed otherwise since.
-- While the cursor is among the requests their places are kept (`Page.pinned`): what has to move although the cursor is there needs `Page::unpin`.
+- While the cursor is among the requests, those of the work keep their places (`Page.pinned`); what was just closed keeps its own by `Fine.since`.
 - A change of how the assistant works never takes a second `Enter`: it can be taken back.
 - Permission prompts go at once, and only once all of them was in view.
 - `.take()` on a JSON value leaves null, which isn't a missing key: tests remove the key.
@@ -84,7 +88,7 @@ difference that is more than small. Built in `rows/needs.rs`, `step_of_theirs`, 
 ## Checks before the review
 
 The built page beside the approved pictures, state by state, at the three sizes: done by the builder for all three parts, by cells with their colours (`design.py` makes the approved ones, `write_them` the built ones; with `TZ=Etc/GMT-3` the clock times are
-the same). A fresh agent does the same with only the two sets of pictures.
+the same). A fresh agent did the same with only the two sets of pictures, and what it found is fixed or in the lists below.
 
 ## Where the built page differs from the pictures
 
@@ -119,7 +123,10 @@ Of the third part:
 - When all that is finished was just closed, the line says "Finished", without the question and the number.
 - After `2`, until the server has the words, the row says what they wrote and "on its way".
 - While a wish is typed, the bottom line also says "ctrl+j for a new line".
-- At 80 columns: "2 something missing", and "enter again for “…”" for the second `Enter`.
+- At 80 columns: "2 something missing", and where to look and what comes after "fine to go on?" on a line of their own.
+- After the first `Enter` on what can't be undone, an amber line under the choice says that it isn't sent yet; the picture has only the bottom line.
+- Until the server has a close, its row says "closing…".
+- "→ opens the session …" is not in the bottom line while the cursor is on an answered row.
 
 Seen beside the pictures of all three parts, cell by cell with their colours, and kept:
 
