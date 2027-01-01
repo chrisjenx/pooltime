@@ -1,7 +1,7 @@
 //! What the page is made of: a list as the fleet server gives it, the sessions of its project, and
 //! what follows from both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -16,10 +16,11 @@ use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Area, Decision, Level};
 use crate::fleet::list::open::short;
 use crate::fleet::list::setup::Looked;
-pub use crate::fleet::list::stands::Place;
+use crate::fleet::list::state::{Life, Look, Session, Stood, Why};
 use crate::fleet::list::work::number;
-use crate::fleet::list::{About, Request, Running, Source, Whole};
-use crate::fleet::proto::{FleetSession, SessionState};
+use crate::fleet::list::{About, Running, Who, Whole};
+use crate::fleet::proto::{ActivityKind, FleetSession, SessionState};
+use crate::fleet::server::lists::lives;
 
 /// A list, without what is on it.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +93,8 @@ pub struct Read {
     pub now: u64,
     pub at: u64,
     pub whole: Whole,
+    /// How each request stands, as the server works it out. None from one before it did ([`states`]).
+    pub stood: BTreeMap<u64, Stood>,
     /// The sessions' own questions that the assistant closed, the oldest first.
     pub closed: Vec<Closing>,
     /// The levels that the server offers for each area, with what the assistant does at each, in a
@@ -194,7 +197,17 @@ impl Read {
             decisions: numbered(&v["decisions"], 'D').ok_or_else(newer)?,
             ..Whole::default()
         };
+        // All of them or none: two ways to tell would put a request at two places.
+        let stood = |(k, v): (&String, &Value)| {
+            let s = Stood::deserialize(&v["stands"]).ok()?;
+            s.state?;
+            Some((number('R', k).ok()?, s))
+        };
+        let stood: Option<_> = v["requests"]
+            .as_object()
+            .and_then(|all| all.iter().map(stood).collect());
         Ok(Read {
+            stood: stood.unwrap_or_default(),
             profile: its.profile,
             project: its.project,
             rev: its.rev,
@@ -413,20 +426,55 @@ pub fn alive(app: &App, id: &str) -> bool {
     session(app, id).is_some_and(|s| !s.info.finished() && s.info.state != SessionState::Failed)
 }
 
-/// Where request `n` stands.
-pub fn place(app: &App, read: &Read, n: u64, now: u64) -> Place {
-    let waits = |id: &str| session(app, id).is_some_and(asks);
-    read.whole.place(n, now, |id| alive(app, id), waits)
+/// How each request of `read` stands: what the server says, else the same worked out here, with what this
+/// computer knows of the sessions.
+pub fn states(app: &App, read: &Read, now: u64) -> BTreeMap<u64, Stood> {
+    if !read.stood.is_empty() {
+        return read.stood.clone();
+    }
+    let all = || app.snap.sessions.iter().chain(&app.snap.offline_sessions);
+    let look = |w: &Who| match all().find(|s| s.info.is(&w.id)) {
+        Some(s) => lives::of(s, now),
+        None => Session {
+            name: w.name.clone(),
+            life: Life::Still(Why::Gone, None),
+            says: None,
+        },
+    };
+    let sessions = &app.snap.sessions;
+    let open = (read.whole).all_open(&read.profile, &read.project, sessions, now);
+    read.whole.states(&Look {
+        now,
+        night: false,
+        open: &open,
+        told: &HashMap::new(),
+        session: &look,
+    })
 }
 
-/// What happens with a request, in a line: what its assistant says, or what is known without it.
-pub fn line(app: &App, read: &Read, n: u64, place: &Place) -> String {
-    read.whole.says(n, place, |id| alive(app, id))
+/// Whether the server works out how requests stand, and takes what is pressed about them.
+pub fn stands_by_server(read: &Read) -> bool {
+    !read.stood.is_empty() || read.whole.requests.is_empty()
 }
 
-/// Since when it is so.
-pub fn since(r: &Request) -> u64 {
-    r.stands_since()
+/// How the server calls what waits under `key` ([`Stood::asks`]).
+pub fn called(key: &Key) -> String {
+    match key {
+        Key::Asked(n) => format!("Q{n}"),
+        Key::Change(n) => format!("C{n}"),
+        Key::Prompt(s, id) => format!("prompt:{s}:{id}"),
+        Key::Dialog(s, id) => format!("dialog:{s}:{id}"),
+        Key::Session(s) => format!("session:{s}"),
+    }
+}
+
+/// Whether `s` does something right now, and when it last did.
+pub fn lively(s: &FleetSession) -> (bool, Option<u64>) {
+    use super::super::model::{activity_of, work_group, Group};
+    let now = s.offline_since.is_none()
+        && work_group(&s.info) == Group::Working
+        && activity_of(&s.info).is_none_or(|k| k == ActivityKind::Active);
+    (now, active_at(s))
 }
 
 /// What was decided without the owner since `since`, in `area` or all, the newest first.
@@ -438,50 +486,6 @@ pub fn decided(read: &Read, since: u64, area: Option<Area>) -> Vec<(u64, &Decisi
     let mut all: Vec<_> = its.map(|(n, d)| (*n, d)).collect();
     all.sort_by_key(|(n, d)| std::cmp::Reverse((d.gone_at, *n)));
     all
-}
-
-/// The messages that the owner typed for the assistant, and hasn't seen what became of. An answer in
-/// their own words is one from when the assistant has read it until that has sorted it.
-pub fn told(read: &Read) -> impl Iterator<Item = u64> + '_ {
-    let l = &read.whole;
-    let its = l.messages.iter().filter(|(_, m)| {
-        let here = match m.to {
-            None => m.seen_at.is_none(),
-            Some(q) => m.sorted_at.is_none() && l.questions.get(&q).is_some_and(|q| q.taken()),
-        };
-        m.source == Source::Pressed && m.session.is_none() && here
-    });
-    its.map(|(n, _)| *n)
-}
-
-/// What became of a message, one thing after the other as the owner wrote them.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Became {
-    Request(u64),
-    /// Words that ask for no work, and what the assistant says to them.
-    Said {
-        quote: String,
-        answer: String,
-    },
-}
-
-pub fn became(read: &Read, n: u64) -> Vec<Became> {
-    let l = &read.whole;
-    let m = &l.messages[&n];
-    let at = |quote: &str| m.text.find(quote.trim()).unwrap_or(usize::MAX);
-    let requests = l.requests.iter().filter(|(_, r)| r.from == Some(n));
-    let mut all: Vec<(usize, Became)> = requests
-        .map(|(n, r)| (at(&r.words), Became::Request(*n)))
-        .collect();
-    all.extend(m.left_out.iter().map(|o| {
-        let said = Became::Said {
-            quote: plain(&o.quote),
-            answer: o.why.trim().to_owned(),
-        };
-        (at(&o.quote), said)
-    }));
-    all.sort_by_key(|(at, _)| *at);
-    all.into_iter().map(|(_, b)| b).collect()
 }
 
 /// How often the assistant's pick was the owner's, of how many answers to a question with one.
@@ -516,6 +520,31 @@ pub fn day(ms: u64, now: u64, offset: Option<UtcOffset>) -> String {
         1 => "yesterday".into(),
         2..=6 => t.weekday().to_string(),
         _ => format!("{} {}", t.day(), t.month()),
+    }
+}
+
+/// When something is to come: `in 50m`, `tomorrow, 08:00`, `Monday, 08:00`, `3 January`; `brief`, without
+/// the time of day.
+pub fn ahead(ms: u64, now: u64, brief: bool, offset: Option<UtcOffset>) -> String {
+    const SOON: u64 = 8 * 3600 * 1000;
+    if ms <= now {
+        return "now".into();
+    }
+    let (Some(t), Some(n)) = (local(ms, offset), local(now, offset)) else {
+        return String::new();
+    };
+    let days = (t.date() - n.date()).whole_days();
+    if days == 0 || ms - now < SOON {
+        return format!("in {}", super::super::model::age(ms, Some(now)));
+    }
+    let day = match days {
+        1 => "tomorrow".into(),
+        2..=6 => t.weekday().to_string(),
+        _ => return format!("{} {}", t.day(), t.month()),
+    };
+    match brief {
+        true => day,
+        false => format!("{day}, {}", clock(ms, offset)),
     }
 }
 

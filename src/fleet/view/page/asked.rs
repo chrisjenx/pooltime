@@ -702,7 +702,6 @@ impl App {
             return;
         }
         let own = p.words.own.remove(key).unwrap_or_default();
-        p.lifted = None;
         let asks = p.words.asks.get_mut(id).expect("it was read");
         if !asks.give(given, own.text) {
             let begun = asks.begun();

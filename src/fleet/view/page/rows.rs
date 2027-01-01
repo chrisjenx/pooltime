@@ -3,26 +3,33 @@
 
 mod decides;
 mod itself;
+mod needs;
 mod scripts;
 mod setup;
+mod since;
+mod work;
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+pub use self::needs::head;
+use self::needs::Counted;
+pub use self::since::tray;
 use super::super::allow::Drawn;
 use super::super::app::App;
 use super::super::input::Input;
-use super::super::model::{age, plain, summary, work_group, wrap, Group as Work};
+use super::super::model::{age, plain, wrap};
 use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
-use super::data::{self, Became, Place, Read};
+use super::data::{self, Read};
 use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::list::closing::Closing;
-use crate::fleet::list::levels::{Moved, Mover, Said, What};
-use crate::fleet::list::{By, Question, Running, Source};
+use crate::fleet::list::state::{State, Stood};
+use crate::fleet::list::{Question, Running, Source};
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
 pub const SMALL: usize = 20;
@@ -39,10 +46,9 @@ const CHANGE: &str = " · enter to change it";
 /// Where a line belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    Questions,
+    Needs,
     Since,
-    Asked,
-    Found,
+    Work,
     Assistant,
     // The assistant's own page, in place of the others.
     Itself,
@@ -57,7 +63,9 @@ impl Part {
     /// What it is called where it is further down.
     pub fn name(self) -> Option<&'static str> {
         Some(match self {
-            Part::Found => "found",
+            Part::Needs => "for you",
+            Part::Since => "since you were here",
+            Part::Work => "work",
             Part::Assistant => "the assistant",
             Part::Decides => "what it may decide",
             Part::Ways => "how work gets done",
@@ -162,6 +170,9 @@ pub struct Builder<'a> {
     out: Vec<Row>,
     /// The open prompt, once it is among them.
     prompt: Option<Drawn>,
+    /// How each request stands, and in which group its row is.
+    states: BTreeMap<u64, Stood>,
+    groups: Vec<(u64, State)>,
 }
 
 impl<'a> Builder<'a> {
@@ -183,11 +194,19 @@ impl<'a> Builder<'a> {
             tight: false,
             now,
             at,
-            part: Part::Questions,
+            part: Part::Needs,
             group: 0,
             out: Vec::new(),
             prompt: None,
+            states: data::states(app, read, at),
+            groups: Vec::new(),
         }
+    }
+
+    /// How much there is of what the top row counts.
+    pub fn counts(&mut self) -> Counted {
+        self.groups = self.groups();
+        self.all_counts()
     }
 
     /// The lines, and the open prompt as it is in them.
@@ -200,11 +219,10 @@ impl<'a> Builder<'a> {
             self.itself();
             return (self.out, None);
         }
-        self.questions();
-        self.changes();
+        self.needs_you();
         self.since();
-        self.asked();
-        self.rest();
+        self.work();
+        self.leads_to_itself();
         (self.out, self.prompt)
     }
 
@@ -353,29 +371,6 @@ impl<'a> Builder<'a> {
                 None,
                 "",
             );
-        }
-        let coming = self.read.whole.decisions.values();
-        let coming = coming.filter(|d| d.waits(self.at)).count();
-        if self.page.rows.is_empty() && self.page.changes.is_empty() && coming == 0 {
-            let r = &self.read.whole.requests;
-            let empty = !r.values().any(|r| r.closed_at.is_none());
-            let text = match empty {
-                true => "Nothing waits for you, and nothing is on the list.",
-                false => "Nothing waits for you.",
-            };
-            self.push(Line::styled(format!("  {text}"), grey()), None);
-            if empty {
-                self.gap();
-                let text = format!(
-                    "Type below what you want for {}, one thing or ten: a wish, something that is \
-                     broken, a half idea, a question. The assistant sorts them, and here you see how \
-                     far each one is.",
-                    self.read.title()
-                );
-                for l in wrap(&text, self.width.saturating_sub(4).min(90)) {
-                    self.push(format!("  {l}"), None);
-                }
-            }
         }
     }
 
@@ -885,10 +880,10 @@ impl<'a> Builder<'a> {
                 };
                 let mut line = [lead, vec![Span::styled(l.clone(), style)]].concat();
                 if q.pick == Some(n) && i + 1 == label.len() {
-                    let why = format!("✦ my pick: {}", plain(&q.why));
+                    let why = format!("✦ the assistant's pick: {}", plain(&q.why));
                     let fits = width(&line) + 2 + why.width() < self.width;
                     if self.width < NARROW && !all {
-                        line.push(Span::styled("  ✦ my pick", green()));
+                        line.push(Span::styled("  ✦ its pick", green()));
                         self.push(line, Some(spot.clone()));
                         // In the smallest windows the choices come first.
                         if self.height >= SMALL {
@@ -962,252 +957,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    // What came since they were here.
-
-    fn since(&mut self) {
-        self.part = Part::Since;
-        let (opened, since) = (self.page.opened, self.page.since);
-        // An answer that still stands among the questions says it there.
-        let stands = |n: &u64| {
-            let to = self.read.whole.messages[n].to.map(Key::Asked);
-            to.is_some_and(|k| self.page.rows.iter().any(|r| r.key == k))
-        };
-        let told = data::told(self.read).filter(|n| !stands(n));
-        let told: Vec<u64> = told.collect();
-        let is_new = |n: &u64| self.read.whole.messages[n].at >= opened;
-        let (new, old): (Vec<u64>, Vec<u64>) = told.into_iter().partition(is_new);
-        let went: Vec<u64> = {
-            let r = self.read.whole.requests.iter();
-            let its = r.filter(|(_, r)| {
-                r.parent.is_none() && !r.dropped && r.closed_at.is_some_and(|c| c > since)
-            });
-            let mut its: Vec<_> = its.map(|(n, r)| (r.closed_at, *n)).collect();
-            its.sort();
-            its.into_iter().map(|(_, n)| n).collect()
-        };
-        // One that stands among the questions says it there.
-        let stands = |c: &Closing| {
-            let mut rows = self.page.rows.iter();
-            rows.any(|r| !self.app.waits(&r.key) && self.read.closed_in(r) == Some(c))
-        };
-        let closed = self.read.closed.iter().filter(|c| c.at > since);
-        let closed: Vec<Closing> = closed.filter(|c| !stands(c)).cloned().collect();
-        let decided = data::decided(self.read, since, None);
-        // What they did on this page they know.
-        let theirs = |m: &Moved| matches!(m.by, Mover::Owner | Mover::Yes | Mover::Undone);
-        let moves = self.read.whole.about.moves.iter();
-        let moves: Vec<_> = moves
-            .filter(|m| m.at > since && !(m.at >= opened && theirs(m)))
-            .collect();
-        // Scripts and stages; a level says so itself.
-        let agreed = self.read.whole.changes.iter().filter_map(|(n, c)| {
-            let v = c.verdict.as_ref().filter(|v| v.said == Said::Yes)?;
-            let its = matches!(c.what, What::Stages { .. } | What::Check { .. });
-            let new = its && v.at > since && v.at < opened;
-            new.then(|| (c, v.at, self.read.whole.holds(*n)))
-        });
-        let agreed: Vec<_> = agreed.collect();
-        let some = !decided.is_empty() || !moves.is_empty() || !agreed.is_empty();
-        if !old.is_empty() || !went.is_empty() || !closed.is_empty() || some {
-            self.gap();
-            let when = data::when(since, self.at, None);
-            self.heading(Line::styled(format!("Since {when}"), bold()));
-            for n in old {
-                self.message(n);
-            }
-            if !went.is_empty() {
-                let names = self.names(&went, self.width.saturating_sub(18));
-                self.fold(Fold::WentOut, "went out", Some(went.len()), &names);
-                if self.unfolded(Fold::WentOut) {
-                    for n in went {
-                        let r = &self.read.whole.requests[&n];
-                        let note = r.note.as_deref().map(plain).unwrap_or_default();
-                        let (title, at) = (plain(&r.title), data::since(r));
-                        self.pair(&title, &note, at);
-                    }
-                }
-            }
-            for c in &closed {
-                self.closing(c);
-            }
-            self.decided(&decided);
-            for m in moves {
-                self.moved(m);
-            }
-            for (c, at, holds) in agreed {
-                self.agreed(c, at, holds);
-            }
-        }
-        if !new.is_empty() || !self.page.words.said.is_empty() {
-            self.gap();
-            self.heading(Line::styled("Just now", bold()));
-            for n in new {
-                self.message(n);
-            }
-            for s in &self.page.words.said {
-                self.words(&self.about(s.about), &s.text, None, 3);
-                self.push(Line::styled("     ✻ on its way", grey()), None);
-            }
-        }
-    }
-
-    /// A session's question that the assistant closed: what it asked, and why it is over.
-    fn closing(&mut self, c: &Closing) {
-        let right = self.who(&self.read.short(&c.name), Some(c.at));
-        let left = vec![
-            Span::raw(" "),
-            Span::styled("–", grey()),
-            Span::styled(format!(" {}", plain(&c.asked)), Style::new()),
-        ];
-        self.push(ends(left, right, self.width), None);
-        self.text(&closed_by(c), 3, grey(), None);
-    }
-
-    fn quoted(&self, text: &str, about: Option<u64>) -> String {
-        let about = self.about(about);
-        let room = self.width.saturating_sub(5 + about.width());
-        format!("{about}“{}”", cut(&plain(text), room))
-    }
-
-    /// The request that words are about, to stand before them.
-    fn about(&self, request: Option<u64>) -> String {
-        let r = request.and_then(|r| self.read.whole.requests.get(&r));
-        r.map_or(String::new(), |r| format!("{}: ", plain(&r.title)))
-    }
-
-    /// What the owner wrote, after what it is `about`, on `most` rows.
-    fn words(&mut self, about: &str, text: &str, spot: Option<Spot>, most: usize) {
-        let lines = wrap(
-            &format!("{about}“{}”", plain(text)),
-            self.width.saturating_sub(6),
-        );
-        let all = lines.len();
-        let style = spot
-            .as_ref()
-            .map_or(Style::new(), |s| self.style(s, Style::new()));
-        for (i, l) in lines.into_iter().take(most).enumerate() {
-            let lead = match (&spot, i) {
-                (Some(s), 0) => self.lead(s, 0, 3),
-                _ => Span::raw("   "),
-            };
-            let mut line = vec![lead, Span::styled(l, style)];
-            if i + 1 == most && all > most {
-                line.push(Span::styled("… ▸", grey()));
-            }
-            self.push(line, spot.clone());
-        }
-    }
-
-    /// Two rows for each thing that a message was: the words, and what became of them.
-    fn message(&mut self, n: u64) {
-        let spot = Spot::Message(n);
-        let m = &self.read.whole.messages[&n];
-        if m.sorted_at.is_none() {
-            let most = match self.page.whole.contains(&n) {
-                true => usize::MAX,
-                false => 3,
-            };
-            let to = m.to.and_then(|q| self.read.whole.questions.get(&q));
-            let about = match to {
-                Some(q) => format!("{} ", plain(&q.text)),
-                None => self.about(m.about),
-            };
-            self.words(&about, &m.text, Some(spot.clone()), most);
-            let state = self.sorting();
-            return self.push(Line::styled(format!("     {state}"), grey()), Some(spot));
-        }
-        let whole = self.page.whole.contains(&n);
-        for (i, b) in data::became(self.read, n).into_iter().enumerate() {
-            let lead = match i {
-                0 => self.lead(&spot, 0, 3),
-                _ => Span::raw("   "),
-            };
-            let (title, under) = match b {
-                Became::Request(r) => {
-                    let title = plain(&self.read.whole.requests[&r].title);
-                    (title, vec![Span::styled(self.now_is(r), grey())])
-                }
-                Became::Said { quote, answer } => {
-                    let quote = self.quoted(&quote, m.about.filter(|_| i == 0));
-                    if whole {
-                        let line = vec![lead, Span::styled(quote, self.style(&spot, Style::new()))];
-                        self.push(line, Some(spot.clone()));
-                        let white = Style::new().fg(Color::White);
-                        self.text(&answer, 5, white, Some(spot.clone()));
-                        continue;
-                    }
-                    let room = self.width.saturating_sub(5);
-                    let one = plain(&answer);
-                    let text = match one.width() > room {
-                        true => format!("{} ▸", cut(&one, room.saturating_sub(2))),
-                        false => one,
-                    };
-                    (
-                        quote,
-                        vec![Span::styled(text, Style::new().fg(Color::White))],
-                    )
-                }
-            };
-            let line = vec![lead, Span::styled(title, self.style(&spot, Style::new()))];
-            self.push(Line::from(fit(line, self.width)), Some(spot.clone()));
-            let under = [vec![Span::raw("     ")], under].concat();
-            self.push(Line::from(fit(under, self.width)), Some(spot.clone()));
-        }
-        if let Some(r) = self.out.last_mut() {
-            r.seen = Some(n);
-        }
-    }
-
-    /// What becomes of words that the assistant hasn't sorted: never more than is so.
-    fn sorting(&self) -> String {
-        match self.read.whole.about.running {
-            Running::Paused => return "kept until the assistant goes on".into(),
-            Running::Off => return "kept: the assistant is turned off".into(),
-            Running::SettingUp | Running::On => {}
-        }
-        match data::assistant(self.app, self.read) {
-            None => "kept until the assistant is there".into(),
-            Some(s) if s.offline_since.is_some() => format!("waits for {}", plain(&s.machine)),
-            Some(s) if work_group(&s.info) == Work::Working => "✻ being sorted".into(),
-            Some(_) => "kept: the assistant sorts it when it next looks at the list".into(),
-        }
-    }
-
-    /// How a request that came out of a message is, in a line.
-    fn now_is(&self, n: u64) -> String {
-        let place = data::place(self.app, self.read, n, self.at);
-        let line = data::line(self.app, self.read, n, &place);
-        let with = |what: &str| match line.is_empty() {
-            true => what.to_owned(),
-            false => format!("{what}: {line}"),
-        };
-        match place {
-            Place::NotStarted | Place::Found => with("not started"),
-            Place::Waits => "waits for your answer".into(),
-            Place::Done if self.read.whole.requests[&n].dropped => line,
-            Place::Done => with("done"),
-            _ if line.is_empty() || line == "started" => "a session started".into(),
-            _ => line,
-        }
-    }
-
-    // What they asked for.
-
-    /// The names of `all`, as many as fit in `room`.
-    fn names(&self, all: &[u64], room: usize) -> String {
-        let of = |n: &u64| plain(&self.read.whole.requests[n].title);
-        let mut out = String::new();
-        for (i, name) in all.iter().map(of).enumerate() {
-            let next = if i == 0 { name } else { format!(", {name}") };
-            // Never cut in a name, but for the first.
-            if i > 0 && out.width() + next.width() + 3 > room {
-                return out + ", …";
-            }
-            out += &next;
-        }
-        out
-    }
-
     fn fold(&mut self, f: Fold, name: &str, count: Option<usize>, more: &str) {
         self.begins();
         let spot = Spot::Fold(f);
@@ -1224,452 +973,6 @@ impl<'a> Builder<'a> {
         self.push(Line::from(fit(line, self.width)), Some(spot));
     }
 
-    /// A row that nothing opens: what it is, and what is said of it.
-    fn pair(&mut self, title: &str, text: &str, at: u64) {
-        let col = self.column();
-        let room = col.saturating_sub(5);
-        let title = cut(title, room);
-        let fill = " ".repeat(col.saturating_sub(3 + title.width()));
-        let left = vec![
-            Span::raw(format!("   {title}{fill}")),
-            Span::styled(text.to_owned(), grey()),
-        ];
-        let line = ends(left, self.who("", Some(at)), self.width);
-        self.push(line, None);
-    }
-
-    /// The column where a request's row says what happens with it.
-    fn column(&self) -> usize {
-        let titles = self.read.whole.requests.values();
-        let titles = titles.filter(|r| r.parent.is_none() && r.closed_at.is_none());
-        let longest = titles.map(|r| r.title.width() + 5).max().unwrap_or(0);
-        (self.width * 5 / 13).max(longest).min(self.width / 2)
-    }
-
-    /// The requests that are no part of another, each with its place: as it was when the cursor came
-    /// among them.
-    fn places(&self) -> Vec<(u64, Place)> {
-        let l = &self.read.whole;
-        let top = l.requests.iter().filter(|(_, r)| r.parent.is_none());
-        let mut now: Vec<(u64, Place)> = top
-            .map(|(n, _)| (*n, data::place(self.app, self.read, *n, self.at)))
-            .collect();
-        let by_age = |(n, _): &(u64, Place)| (l.requests[n].asked_at, *n);
-        now.sort_by_key(by_age);
-        let among = match &self.page.at {
-            Spot::Request(_)
-            | Spot::Tell(_)
-            | Spot::On(..)
-            | Spot::Link(..)
-            | Spot::Drop(_)
-            | Spot::DropYes(_)
-            | Spot::DropNo(_) => true,
-            Spot::Fold(f) => {
-                matches!(f, Fold::Waits | Fold::NotStarted | Fold::Done | Fold::Found)
-            }
-            _ => false,
-        };
-        let mut pinned = self.page.pinned.borrow_mut();
-        if !among {
-            *pinned = None;
-            return now;
-        }
-        let was = pinned.get_or_insert_with(|| now.clone());
-        was.retain(|(n, _)| l.requests.contains_key(n));
-        let new: Vec<_> = (now.into_iter())
-            .filter(|(n, _)| !was.iter().any(|(w, _)| w == n))
-            .collect();
-        was.extend(new);
-        was.clone()
-    }
-
-    /// How many of theirs are open.
-    pub fn open_requests(read: &Read) -> usize {
-        let r = read.whole.requests.values();
-        r.filter(|r| r.parent.is_none() && r.closed_at.is_none() && r.own.is_none())
-            .count()
-    }
-
-    fn asked(&mut self) {
-        self.part = Part::Asked;
-        let places = self.places();
-        let at = |p: &Place| -> Vec<u64> {
-            let its = places.iter().filter(|(_, x)| x == p);
-            its.map(|(n, _)| *n).collect()
-        };
-        let open = |(_, p): &&(u64, Place)| !matches!(p, Place::Done | Place::Found);
-        let any = places.iter().any(|p| open(&p));
-        let mut done = at(&Place::Done);
-        done.sort_by_key(|n| std::cmp::Reverse(self.read.whole.requests[n].closed_at));
-        if any {
-            self.gap();
-            self.heading(Line::styled("What you asked for", bold()));
-        }
-        self.stage("stands still", Style::new(), &at(&Place::Still));
-        self.stage("in work", grey(), &at(&Place::InWork));
-        for s in &self.read.whole.about.stages {
-            self.stage(&plain(&s.name), grey(), &at(&Place::Stage(s.name.clone())));
-        }
-        self.stage(
-            "everything passed, about to be closed",
-            grey(),
-            &at(&Place::Closing),
-        );
-        let waits = at(&Place::Waits);
-        if !waits.is_empty() {
-            let names = self.names(&waits, self.width.saturating_sub(31));
-            self.fold(
-                Fold::Waits,
-                "waits for your answer",
-                Some(waits.len()),
-                &names,
-            );
-            if self.unfolded(Fold::Waits) {
-                self.requests(&waits);
-            }
-        }
-        let later = at(&Place::NotStarted);
-        if !later.is_empty() {
-            let next = format!("next: {}", self.names(&later[..1], self.width));
-            self.fold(Fold::NotStarted, "not started", Some(later.len()), &next);
-            if self.unfolded(Fold::NotStarted) {
-                self.requests(&later);
-            }
-        }
-        if done.is_empty() {
-            return;
-        }
-        let latest = format!(
-            "latest: {}",
-            self.names(&done[..done.len().min(2)], self.width.saturating_sub(23))
-        );
-        if any && self.page.quiet {
-            self.gap();
-            self.heading(Line::styled("Done", bold()));
-            let (last, before) = done.split_at(done.len().min(2));
-            self.requests(last);
-            if !before.is_empty() {
-                self.fold(Fold::Done, "done before", Some(before.len()), "");
-                if self.unfolded(Fold::Done) {
-                    self.requests(before);
-                }
-            }
-            return;
-        }
-        if any {
-            self.fold(Fold::Done, "done", Some(done.len()), &latest);
-        } else {
-            self.gap();
-            self.fold(Fold::Done, "Done", Some(done.len()), &latest);
-        }
-        if self.unfolded(Fold::Done) {
-            self.requests(&done);
-        }
-    }
-
-    fn stage(&mut self, name: &str, style: Style, its: &[u64]) {
-        if its.is_empty() {
-            return;
-        }
-        let line = Line::styled(format!(" {name}  {}", its.len()), style);
-        self.heading(line);
-        self.requests(its);
-    }
-
-    fn requests(&mut self, its: &[u64]) {
-        for n in its {
-            match &self.page.open {
-                Some(super::Open::Request(o)) if o == n => self.opened(*n),
-                _ => self.request(*n),
-            }
-        }
-    }
-
-    fn request(&mut self, n: u64) {
-        let spot = Spot::Request(n);
-        let r = &self.read.whole.requests[&n];
-        let place = data::place(self.app, self.read, n, self.at);
-        let col = self.column();
-        let mut title = plain(&r.title);
-        let mut line = Vec::new();
-        if self.width >= NARROW {
-            title = cut(&title, col.saturating_sub(5));
-            let fill = " ".repeat(col.saturating_sub(3 + title.width()));
-            let style = match place {
-                Place::Still => Style::new().fg(Color::White),
-                _ => grey(),
-            };
-            let said = data::line(self.app, self.read, n, &place);
-            line = vec![Span::raw(fill), Span::styled(said, style)];
-        }
-        let title = Span::styled(title, self.style(&spot, Style::new()));
-        let left = [vec![self.lead(&spot, 0, 3), title], line].concat();
-        let right = self.who("", Some(data::since(r)));
-        self.push(ends(left, right, self.width), Some(spot.clone()));
-        if self.width < NARROW && place == Place::Still {
-            // What happens next, which is what they look for here.
-            let said = data::line(self.app, self.read, n, &place);
-            self.text(&said, 5, Style::new().fg(Color::White), Some(spot));
-        }
-    }
-
-    /// The open request: their words, how far it is, who is on it, and what can be done.
-    fn opened(&mut self, n: u64) {
-        let head = Spot::Request(n);
-        let l = &self.read.whole;
-        let r = &l.requests[&n];
-        let mut left = self.sign(&head, "▾", Style::new());
-        left.push(Span::styled(plain(&r.title), bold()));
-        let right = self.who("", Some(data::since(r)));
-        self.push(ends(left, right, self.width), Some(head.clone()));
-        let words = match &r.own {
-            None => {
-                let from = r.from.and_then(|m| l.messages.get(&m));
-                let who = match from.map(|m| m.source) {
-                    Some(Source::Imported) => "You, in the list before",
-                    _ => "You",
-                };
-                format!("{who}: “{}”", r.words.trim())
-            }
-            Some(why) => format!("The assistant found it: {}", why.trim()),
-        };
-        self.text(&words, 5, Style::new(), Some(head.clone()));
-        self.passed(n, &head);
-        self.parts(n, &head);
-        if !r.line.is_empty() {
-            let ago = age(self.at, r.line_at);
-            let indent = 5 + ago.width() + 2;
-            let line = wrap(&plain(&r.line), self.width.saturating_sub(indent + 1));
-            for (i, l) in line.into_iter().enumerate() {
-                let ago = if i == 0 { ago.as_str() } else { "" };
-                let text = format!("{}{l}", " ".repeat(indent - 5 - ago.width()));
-                let text = format!("     {ago}{text}");
-                self.push(Line::styled(text, grey()), Some(head.clone()));
-            }
-        }
-        if let Some(next) = r.next.as_ref().filter(|_| r.closed_at.is_none()) {
-            let when = match next.look > self.at {
-                true => format!(
-                    " · looked at again in {} at the latest",
-                    age(next.look, Some(self.at))
-                ),
-                false => String::new(),
-            };
-            let text = format!("Next: {}{when}", plain(&next.what));
-            self.text(&text, 5, grey(), Some(head.clone()));
-        }
-        for (_, q) in l.asked_about(n) {
-            if let Some(a) = l.answered(q) {
-                let at = q.answer.as_ref().map_or(0, |a| a.at);
-                let day = data::day(at, self.at, None);
-                let who = match q.imported() {
-                    true => "the list before says you",
-                    false => "you",
-                };
-                let text = format!("{} → {}: {who}, {day}", plain(&q.text), plain(&a));
-                self.text(&text, 5, grey(), Some(head.clone()));
-            }
-        }
-        if let Some(note) = &r.note {
-            let what = if r.dropped { "Dropped" } else { "Done" };
-            self.text(
-                &format!("{what}: {}", plain(note)),
-                5,
-                grey(),
-                Some(head.clone()),
-            );
-        }
-        let other = r.different.as_deref().map(plain);
-        if let Some(d) = other.filter(|d| !d.eq_ignore_ascii_case("nothing")) {
-            self.text(
-                &format!("Other than you said: {d}"),
-                5,
-                Style::new(),
-                Some(head),
-            );
-        }
-        if self.height >= LOW {
-            self.gap();
-        }
-        self.deeds(n);
-        if self.height >= SMALL {
-            self.gap();
-        }
-    }
-
-    /// The stages: what passed and by whom, where it stands, what is left.
-    fn passed(&mut self, n: u64, head: &Spot) {
-        let l = &self.read.whole;
-        let r = &l.requests[&n];
-        let at = l.stage(n).map(|s| s.name.clone());
-        let stages = l.stages_of(n);
-        let here = at
-            .as_ref()
-            .and_then(|a| stages.iter().position(|s| s.name == *a));
-        let mut all: Vec<Vec<Span<'static>>> = Vec::new();
-        let mut word_only = false;
-        for (i, s) in stages.iter().enumerate() {
-            let name = plain(&s.name);
-            all.push(match r.passed.get(&s.name) {
-                Some(p) if Some(i) != here => {
-                    let sure = p.by >= By::Check;
-                    word_only |= !sure;
-                    let sign = match sure {
-                        true => Span::styled("✓ ", green()),
-                        false => Span::raw("◐ "),
-                    };
-                    let yes = match p.by {
-                        By::Owner => format!(", your yes {}", on_day(p.at, self.at)),
-                        _ => String::new(),
-                    };
-                    vec![sign, Span::raw(format!("{name}{yes}"))]
-                }
-                _ if Some(i) == here => {
-                    let parts = l.parts(n);
-                    let done = parts.iter().filter(|p| p.closed_at.is_some()).count();
-                    let of = match parts.len() {
-                        0 => String::new(),
-                        all => format!(", {done} of {all}"),
-                    };
-                    vec![Span::styled(format!("{name}{of}"), bold())]
-                }
-                // It went past this one, and nobody says that it passed.
-                _ if here.is_none_or(|h| i < h) => vec![Span::styled(name, grey())],
-                _ => vec![Span::styled(format!("○ {name}"), grey())],
-            });
-        }
-        if word_only {
-            all.push(vec![Span::styled("◐ a session's word only", grey())]);
-        }
-        let mut line: Vec<Span<'static>> = vec![Span::raw("     ")];
-        for s in all {
-            let first = width(&line) == 5;
-            if !first && width(&line) + 3 + width(&s) > self.width {
-                let full = std::mem::replace(&mut line, vec![Span::raw("     ")]);
-                self.push(full, Some(head.clone()));
-            } else if !first {
-                line.push(Span::raw("   "));
-            }
-            line.extend(s);
-        }
-        if width(&line) > 5 {
-            self.push(line, Some(head.clone()));
-        }
-    }
-
-    fn parts(&mut self, n: u64, head: &Spot) {
-        let parts = self.read.whole.parts(n);
-        let (done, left): (Vec<_>, Vec<_>) = parts.iter().partition(|p| p.closed_at.is_some());
-        // Whether pooltime or the owner looked, or a session only said so.
-        let sure = |r: &crate::fleet::list::Request| match r
-            .passed
-            .values()
-            .map(|p| p.by >= By::Check)
-            .reduce(|a, b| a && b)
-        {
-            None => "",
-            Some(true) => " ✓",
-            Some(false) => " ◐ its word only",
-        };
-        let names = |all: &[&&crate::fleet::list::Request]| {
-            let one = |p: &&&crate::fleet::list::Request| {
-                let mark = if p.closed_at.is_some() { sure(p) } else { "" };
-                format!("{}{mark}", plain(&p.title))
-            };
-            all.iter().map(one).collect::<Vec<_>>().join(", ")
-        };
-        let mut text = Vec::new();
-        if !done.is_empty() {
-            text.push(format!("Done: {}.", names(&done)));
-        }
-        if !left.is_empty() {
-            text.push(format!("Left: {}.", names(&left)));
-        }
-        if !text.is_empty() {
-            self.text(&text.join(" "), 5, grey(), Some(head.clone()));
-        }
-    }
-
-    /// What can be done about an open request.
-    fn deeds(&mut self, n: u64) {
-        let r = &self.read.whole.requests[&n];
-        let spot = Spot::Tell(n);
-        let style = self.style(&spot, Style::new());
-        let lead = vec![self.lead(&spot, 3, 5), Span::styled("✎ ", style)];
-        let typed = self.page.words.tell.get(&n);
-        self.typed(
-            lead,
-            typed,
-            "Tell the assistant something about this",
-            style,
-            spot,
-        );
-        for w in &r.who {
-            let Some(s) = data::session(self.app, &w.id) else {
-                continue;
-            };
-            let spot = Spot::On(n, s.info.session_id.clone());
-            let label = format!("→ The session on it: {}", self.read.short(&s.info.name));
-            let said = plain(&summary(s));
-            self.deed(spot, label, &said);
-        }
-        for (i, link) in r.links.iter().enumerate() {
-            let label = match link_of(link) {
-                Some((kind, number)) => format!("▣ {kind} #{number}"),
-                None => format!("▣ {}", plain(link)),
-            };
-            self.deed(Spot::Link(n, i), label, "in your browser");
-        }
-        if r.closed_at.is_some() {
-            return;
-        }
-        let what = self.touched(n);
-        if self.page.dropping != Some(n) {
-            let says = match what.is_empty() {
-                true => String::new(),
-                false => format!("says first what happens to {what}"),
-            };
-            return self.deed(Spot::Drop(n), "Drop it…".into(), &says);
-        }
-        let parts = self.read.whole.parts(n);
-        let open = parts.iter().filter(|p| p.closed_at.is_none()).count();
-        let with = match open {
-            0 => String::new(),
-            1 => ", with its open part".into(),
-            n => format!(", with its {n} open parts"),
-        };
-        let rest = match what.is_empty() {
-            true => String::new(),
-            false => format!(
-                " Nothing happens to {what} yet: the assistant is told, and clears that away."
-            ),
-        };
-        let text = format!("Drop it? It goes off the list{with}, and can't be put back.{rest}");
-        // A click on it is none: it stands where `Drop it…` was.
-        self.text(&text, 5, Style::new(), None);
-        self.deed(Spot::DropYes(n), "1 Drop it".into(), "");
-        self.deed(Spot::DropNo(n), "2 Keep it".into(), "");
-    }
-
-    /// The sessions and pull requests of a request, in words.
-    fn touched(&self, n: u64) -> String {
-        let r = &self.read.whole.requests[&n];
-        let there = r
-            .who
-            .iter()
-            .filter(|w| data::session(self.app, &w.id).is_some());
-        let sessions = there.count();
-        let mut what: Vec<String> = match sessions {
-            0 => Vec::new(),
-            1 => vec!["the session".into()],
-            n => vec![format!("the {n} sessions")],
-        };
-        let links = r.links.iter().filter_map(|l| link_of(l));
-        let pulls = links.filter(|(kind, _)| *kind == "Pull request");
-        what.extend(pulls.map(|(_, number)| format!("#{number}")));
-        what.join(" and ")
-    }
-
     fn deed(&mut self, spot: Spot, label: String, more: &str) {
         self.deed_at(spot, label, more, 5);
     }
@@ -1683,24 +986,6 @@ impl<'a> Builder<'a> {
             line.push(Span::styled(format!("   {more}"), grey()));
         }
         self.push(Line::from(fit(line, self.width)), Some(spot));
-    }
-
-    // The rest.
-
-    fn rest(&mut self) {
-        let places = self.places();
-        self.part = Part::Found;
-        let found = places.iter().filter(|(_, p)| *p == Place::Found);
-        let found: Vec<u64> = found.map(|(n, _)| *n).collect();
-        if !found.is_empty() {
-            self.gap();
-            let more = "what the assistant came across by itself";
-            self.fold(Fold::Found, "Found, not started", Some(found.len()), more);
-            if self.unfolded(Fold::Found) {
-                self.requests(&found);
-            }
-        }
-        self.leads_to_itself();
     }
 
     // What ctrl+f finds, also in what is done and answered.
@@ -1721,7 +1006,7 @@ impl<'a> Builder<'a> {
                 self.closed(&r);
             }
         }
-        self.part = Part::Asked;
+        self.part = Part::Work;
         let mut its: Vec<_> = (l.requests.iter())
             .filter(|(_, r)| {
                 let (note, line) = (r.note.as_deref().unwrap_or(""), r.line.as_str());
@@ -1753,7 +1038,7 @@ impl<'a> Builder<'a> {
             let answers: Vec<&str> = m.left_out.iter().map(|o| o.why.as_str()).collect();
             let own = m.source == Source::Pressed && m.session.is_none() && m.to.is_none();
             if own && (has(&[&m.text]) || has(&answers)) {
-                self.message(*n);
+                self.answered(*n);
             }
         }
         if self.out.is_empty() {
@@ -1795,65 +1080,6 @@ fn marked(line: &str, room: usize) -> Vec<Vec<Span<'static>>> {
     let line = if strong { format!("`{line}`") } else { line };
     let rows = super::super::ui::wrap_code(&line, room);
     rows.into_iter().map(|l| l.spans).collect()
-}
-
-/// The top row: the project, what waits, and what is in work.
-pub fn head(app: &App, page: &Page, width: usize, at: u64) -> Line<'static> {
-    let Some(read) = &page.read else {
-        return Line::styled("assistant", grey());
-    };
-    let title = read.title();
-    let name = match title.to_lowercase().contains("assistant") {
-        true => vec![Span::styled(title, bold())],
-        false => vec![
-            Span::styled(title, bold()),
-            Span::styled(" assistant", grey()),
-        ],
-    };
-    if page.behind.is_some() {
-        let here = vec![
-            Span::styled(" › ", grey()),
-            Span::styled("its settings and sessions", bold()),
-        ];
-        return ends([name, here].concat(), Vec::new(), width);
-    }
-    let waits = page.rows.iter().filter(|r| app.waits(&r.key)).count();
-    let requests = read
-        .whole
-        .requests
-        .iter()
-        .filter(|(_, r)| r.parent.is_none());
-    let work = requests
-        .filter(|(n, _)| data::place(app, read, **n, at).in_work())
-        .count();
-    let mut right = Vec::new();
-    if waits > 0 {
-        let amber = Style::new().fg(AMBER);
-        right.push(Span::styled(format!("{waits} to answer"), amber));
-    }
-    let changes = page.changes.iter().filter(|n| app.waits(&Key::Change(**n)));
-    match changes.count() {
-        0 => {}
-        n => {
-            let dot = if right.is_empty() { "" } else { " · " };
-            let of = if n == 1 { "" } else { "s" };
-            let amber = Style::new().fg(AMBER);
-            right.push(Span::styled(format!("{dot}{n} change{of}"), amber));
-        }
-    }
-    // Wherever the page is scrolled to: it is done unless they say no.
-    let coming = read.whole.decisions.values().filter(|d| d.waits(at));
-    let coming = coming.count();
-    if coming > 0 {
-        let dot = if right.is_empty() { "" } else { " · " };
-        let text = format!("{dot}{coming} can't be undone");
-        right.push(Span::styled(text, Style::new().fg(AMBER)));
-    }
-    if work > 0 && width >= NARROW {
-        let dot = if right.is_empty() { "" } else { " · " };
-        right.push(Span::styled(format!("{dot}{work} in work"), grey()));
-    }
-    ends(name, right, width)
 }
 
 /// The row under it: trouble with the assistant itself, and what the owner can do meanwhile.

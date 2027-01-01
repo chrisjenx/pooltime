@@ -147,7 +147,7 @@ fn unlisted(state: &FleetState, id: &str, machine: Option<&String>) -> Life {
 }
 
 /// What `s` is at.
-fn of(s: &FleetSession, now: u64) -> Session {
+pub fn of(s: &FleetSession, now: u64) -> Session {
     let i = &s.info;
     let detail = i.detail.as_deref().map(crate::fleet::view::model::plain);
     let detail = detail.filter(|d| !d.is_empty());

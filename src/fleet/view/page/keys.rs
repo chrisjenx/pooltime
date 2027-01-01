@@ -13,10 +13,11 @@ use super::super::ui::input_room;
 use super::levels::SAYS;
 use super::rows::Builder;
 use super::{
-    asked, attach, data, pictures, put_back, Asks, Digit, Do, Fold, HeldState, Key, Open, Page,
-    Read, Said, Spot, TOO_SOON,
+    asked, attach, data, pictures, Asks, Digit, Do, Fold, HeldState, Key, Open, Page, Read, Said,
+    Spot, TOO_SOON,
 };
 use crate::fleet::list::levels::{Area, Level};
+use crate::fleet::list::state::State;
 use crate::fleet::list::MAX_TEXT;
 use crate::fleet::prompt::MAX_WORDS;
 use crate::util::now_ms;
@@ -159,23 +160,7 @@ impl Page {
             Typing::Limit => return vec!["type the limit, then enter".into(), chat],
             Typing::Field if typed => {
                 let tell = say("enter to tell the assistant", "enter: tell it");
-                return match self.open_question().filter(|k| self.options(k).is_some()) {
-                    Some(k) => {
-                        let who = self.rows.iter().find(|r| r.key == *k);
-                        let who = who.map(|r| r.who.clone()).filter(|w| !w.is_empty());
-                        let to = who.map_or(String::new(), |w| format!(" to {w}"));
-                        let long = match k {
-                            Key::Prompt(..) => "tab to deny with this".to_owned(),
-                            _ => format!("tab to make it your answer{to}"),
-                        };
-                        let brief = match k {
-                            Key::Prompt(..) => "tab: deny with it",
-                            _ => "tab: your answer",
-                        };
-                        vec![tell, say(&long, brief)]
-                    }
-                    None => vec![tell, line],
-                };
+                return vec![tell, line];
             }
             Typing::Field => {}
         }
@@ -437,7 +422,6 @@ impl Page {
         let typed = self.typed().is_some();
         match self.typing() {
             Typing::Find => return say("esc ends finding", "esc ends"),
-            Typing::Own(_) if self.lifted.is_some() => return say("esc puts it back", "esc: back"),
             Typing::Own(_) | Typing::Tell(_) | Typing::Rule(_) | Typing::Limit if typed => {
                 return say("esc keeps it for later", "esc keeps it")
             }
@@ -500,9 +484,6 @@ impl Page {
 
     pub(super) fn go(&mut self, to: Spot) {
         self.view.loose.set(false);
-        if !matches!(self.at, Spot::Choice(..)) || !matches!(to, Spot::Choice(..)) {
-            self.lifted = None;
-        }
         self.at = to;
     }
 
@@ -1012,30 +993,10 @@ impl App {
         Action::None
     }
 
-    /// The chat; with words in the field and a question open, those become the answer to it.
+    /// The chat. What is typed stays in the field.
     fn page_tab(&mut self, now: Instant) -> Action {
         let p = self.page();
         p.digit = None;
-        let open = p.open_question().cloned();
-        let own = open.and_then(|k| Some((p.options(&k)? + 1, k)));
-        if let Some((n, key)) =
-            own.filter(|_| !p.words.field.is_empty() && p.typing() == Typing::Field)
-        {
-            let text = std::mem::take(&mut p.words.field.text);
-            p.words.field = Input::default();
-            let own = p.words.own.entry(key.clone()).or_default();
-            match own.is_empty() {
-                true => own.set(&text),
-                false => {
-                    let end = own.text.len();
-                    own.put_line(end, &text);
-                    own.end();
-                }
-            }
-            p.go(Spot::Choice(key.clone(), n));
-            p.lifted = Some(key);
-            return Action::None;
-        }
         let read = self.page_read();
         match read
             .and_then(|r| data::assistant(self, r))
@@ -1058,12 +1019,6 @@ impl App {
             return Action::None;
         }
         if let Typing::Own(key) = p.typing() {
-            if p.lifted.take().is_some() {
-                let own = p.words.own.remove(&key).unwrap_or_default();
-                put_back(&mut p.words.field, &own.text);
-                p.at = Spot::Question(key);
-                return Action::None;
-            }
             if p.typed().is_some() {
                 p.at = Spot::Question(key);
                 return Action::None;
@@ -1432,26 +1387,9 @@ impl App {
     }
 
     fn enter_message(&mut self, n: u64) {
-        let Some(read) = self.page_read() else {
-            return;
-        };
-        let became = match read.whole.messages.contains_key(&n) {
-            true => data::became(read, n),
-            false => Vec::new(),
-        };
-        let said = |b: &data::Became| matches!(b, data::Became::Said { .. });
-        let request = became.iter().find_map(|b| match b {
-            data::Became::Request(r) => Some(*r),
-            data::Became::Said { .. } => None,
-        });
-        match request.filter(|_| !became.iter().any(said)) {
-            Some(r) => self.enter_request(r),
-            None => {
-                let p = self.page();
-                if !p.whole.remove(&n) {
-                    p.whole.insert(n);
-                }
-            }
+        let p = self.page();
+        if !p.whole.remove(&n) {
+            p.whole.insert(n);
         }
     }
 
@@ -1464,20 +1402,15 @@ impl App {
             return;
         };
         let top = read.whole.requests[&n].parent.unwrap_or(n);
-        let place = data::place(self, read, top, now_ms());
+        let stood = data::states(self, read, now_ms());
+        let queued = (stood.get(&top)).is_some_and(|s| s.state == Some(State::Queued));
         let p = self.page();
         let found = p.find.take().is_some();
         if p.open == Some(Open::Request(top)) && !found {
             p.open = None;
             return;
         }
-        p.unfolded.extend(match place {
-            data::Place::Waits => Some(Fold::Waits),
-            data::Place::NotStarted => Some(Fold::NotStarted),
-            data::Place::Done => Some(Fold::Done),
-            data::Place::Found => Some(Fold::Found),
-            _ => None,
-        });
+        p.unfolded.extend(queued.then_some(Fold::Queued));
         p.open = Some(Open::Request(top));
         p.dropping = None;
         p.view.loose.set(false);
