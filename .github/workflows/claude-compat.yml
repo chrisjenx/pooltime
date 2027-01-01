@@ -30,6 +30,7 @@ on:
       - "tests/it/move_e2e.rs"
       - "tests/it/move_e2e/**"
       - ".github/workflows/claude-compat.yml"
+      - ".github/workflows/tests.yml"
 
 # A newer push to the same pull request cancels its older run (see ci.yml); scheduled and manual
 # runs are each their own group.
@@ -39,26 +40,48 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Compiled on Linux for both systems, as in ci.yml.
+  build:
+    name: build (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(github.event.pull_request.draft && '["linux"]' || '["linux","macos"]') }}
+    uses: ./.github/workflows/tests.yml
+    with:
+      build-on: ubuntu-latest
+      macos: ${{ matrix.system == 'macos' }}
+      only: --test it
+
   compat:
-    name: compat (${{ matrix.os }})
+    name: ${{ matrix.tests }} (${{ matrix.os }})
+    needs: build
+    # A build that failed for one system leaves the other's tests alone; its own fail without it.
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["macos-latest","ubuntu-latest"]') }}
+        # `slice` deals the tests out in turn, so that the long ones don't end up together.
+        tests: [compat, moves 1/2, moves 2/2]
+    outputs:
+      claude: ${{ steps.version.outputs.claude }}
+    env:
+      NEXTEST_PROFILE: compat
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          persist-credentials: false
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
       - name: install Claude Code
         run: |
           curl -fsSL https://claude.ai/install.sh | bash
@@ -66,46 +89,70 @@ jobs:
       - name: version
         id: version
         run: echo "claude=$(claude --version | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: compat test
-        id: compat
-        run: cargo test --test it claude_compat -- --nocapture
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests-${{ matrix.os == 'macos-latest' && 'macos' || 'ubuntu-latest' }}
+          path: ${{ runner.temp }}
+      - name: test
+        run: |
+          case $TESTS in
+          compat) set -- -E 'test(/^claude_compat::/)' ;;
+          moves*) set -- -E 'test(/^move_e2e::/)' --partition "slice:${TESTS#moves }" ;;
+          esac
+          cargo nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" --extract-to . --extract-overwrite \
+            --success-output final "$@"
         env:
+          TESTS: ${{ matrix.tests }}
           POOLTIME_CLAUDE_COMPAT: "1"
-          POOLTIME_CC_COMMANDS_OUT: ${{ runner.temp }}/cc_commands.json
-      - name: move end-to-end tests
-        id: move_e2e
-        if: ${{ !cancelled() }}
-        run: cargo test --test it move_e2e -- --nocapture --test-threads 4
-        env:
           POOLTIME_MOVE_E2E: "1"
+          POOLTIME_CC_COMMANDS_OUT: ${{ runner.temp }}/cc_commands.json
+      - name: failed tests
+        if: failure()
+        run: sh scripts/name-failed-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
       - name: upload the slash commands found
-        if: failure() && steps.compat.outcome == 'failure'
+        if: failure() && matrix.tests == 'compat'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cc_commands-${{ matrix.os }}
           path: ${{ runner.temp }}/cc_commands.json
           if-no-files-found: ignore
-      # One issue per failing step (each deduped by its own title). The compat one also covers a
-      # job that failed before its tests ran.
-      - name: open an issue for the compat test
-        if: failure() && github.event_name == 'schedule' && steps.compat.outcome != 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CLAUDE_VERSION: ${{ steps.version.outputs.claude }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  # One issue for each system and kind of test that failed in the daily run (each deduped by its
+  # own title). The compat one also covers a build that failed.
+  report:
+    name: open issues
+    needs: [build, compat]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.run_id }}
+      CLAUDE_VERSION: ${{ needs.compat.outputs.claude }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: open an issue for each
         run: |
-          title="Claude Code ${CLAUDE_VERSION:-latest} breaks fleet mode: compat test (${{ matrix.os }})"
-          if ! gh issue list --state open --search "in:title \"$title\"" --json number -q '.[0].number' | grep -q .; then
-            gh issue create --title "$title" --body "The compat test step (tests/it/claude_compat.rs) failed, or the job failed before it ran: $RUN_URL. When only the slash commands changed, the run's cc_commands artifact is the new src/fleet/view/cc_commands.json."
-          fi
-      - name: open an issue for the move end-to-end tests
-        if: failure() && github.event_name == 'schedule' && steps.move_e2e.outcome == 'failure'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CLAUDE_VERSION: ${{ steps.version.outputs.claude }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          title="Claude Code ${CLAUDE_VERSION:-latest} breaks session moves: move end-to-end tests (${{ matrix.os }})"
-          if ! gh issue list --state open --search "in:title \"$title\"" --json number -q '.[0].number' | grep -q .; then
-            gh issue create --title "$title" --body "The move end-to-end tests step (tests/it/move_e2e.rs) failed: $RUN_URL. A failing test prints the server's moves and both agents' state and logs. A Claude Code outside the range moving is tested on fails at the move's check, which names the range."
-          fi
+          failed=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name')
+          report() { # title, text
+            if ! gh issue list --state open --search "in:title \"$1\"" --json number -q '.[0].number' | grep -q .; then
+              gh issue create --title "$1" --body "$2"
+            fi
+          }
+          for os in macos-latest ubuntu-latest; do
+            case $os in macos*) system=macos ;; *) system=linux ;; esac
+            if printf '%s\n' "$failed" | grep -qF -e "compat ($os)" -e "build ($system)"; then
+              report "Claude Code ${CLAUDE_VERSION:-latest} breaks fleet mode: compat test ($os)" \
+                "The compat test (tests/it/claude_compat.rs) failed, or the tests could not be built: $RUN_URL. When only the slash commands changed, the run's cc_commands artifact is the new src/fleet/view/cc_commands.json."
+            fi
+            if printf '%s\n' "$failed" | grep -q "^moves .*($os)"; then
+              report "Claude Code ${CLAUDE_VERSION:-latest} breaks session moves: move end-to-end tests ($os)" \
+                "The move end-to-end tests (tests/it/move_e2e.rs) failed: $RUN_URL. A failing test prints the server's moves and both agents' state and logs. A Claude Code outside the range moving is tested on fails at the move's check, which names the range."
+            fi
+          done

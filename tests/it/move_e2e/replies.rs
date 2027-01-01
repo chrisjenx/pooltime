@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pooltime::fleet::proto::OpenPlan;
+use pooltime::fleet::proto::{OpenPlan, SessionStatus};
 use serde_json::{json, Value};
 
 use super::rig::{self, Machine, Rig, Setup};
@@ -260,6 +260,17 @@ async fn e2e_without_the_hook_no_answer_goes_to_the_prompt() {
     assert!(!s.folder.join("made-by-the-subagent").exists());
 }
 
+/// The session's prompt is up, as its machine reports it. Claude Code says what it needs a moment before it
+/// says that it waits, which on a slow machine is long enough to look in between.
+async fn prompt_is_up(rig: &Rig, sid: &str) {
+    rig.wait("the prompt to be up", rig::SESSION_WAIT, async |r| {
+        let snap = r.view.snapshot().await?;
+        let its = snap.sessions.iter().find(|x| x.info.session_id == sid)?;
+        (its.info.status == Some(SessionStatus::Waiting)).then_some(())
+    })
+    .await;
+}
+
 /// `text` is not sent to the session, which stands at a permission prompt: Claude Code has nothing of it.
 async fn refuses(rig: &Rig, sid: &str, text: &str) {
     let (code, out) = reply(rig, sid, json!({ "text": text })).await;
@@ -325,6 +336,7 @@ async fn e2e_no_words_go_to_a_permission_prompt() {
             job["needs"].as_str()?.starts_with(needs).then_some(())
         })
         .await;
+        prompt_is_up(&rig, &s.sid).await;
         refuses(&rig, &s.sid, "yes").await;
         assert!(!s.folder.join("ran").exists());
         if name == "plan" {
@@ -978,6 +990,7 @@ async fn e2e_a_question_closed_as_no_longer_needed_lets_its_session_go_on() {
         needs.starts_with("approve Bash").then_some(())
     })
     .await;
+    prompt_is_up(&rig, &p.sid).await;
     let args = json!({"session": p.sid, "dialog": "toolu_run", "why": why});
     let (failed, said) = closes(&rig, &assistant, args).await;
     assert!(failed && said.contains("only your user's"), "{said}");

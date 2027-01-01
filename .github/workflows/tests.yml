@@ -8,12 +8,16 @@ name: Tests
 on:
   workflow_call:
     inputs:
+      only:
+        description: Which tests to compile, as arguments to cargo. Empty compiles all.
+        type: string
+        default: ""
       build-on:
         description: The runner that compiles.
         type: string
         required: true
       run-on:
-        description: The runner the tests run on. Empty compiles only, which keeps the cache warm.
+        description: The runner the tests run on. Empty runs none; the archive is kept if `only` is set.
         type: string
         default: ""
       macos:
@@ -77,9 +81,12 @@ jobs:
           tool: nextest
       - name: compile the tests
         working-directory: ${{ env.ROOT }}
-        run: cargo nextest archive --archive-file "$RUNNER_TEMP/tests.tar.zst"
+        run: cargo nextest archive $ONLY --archive-file "$RUNNER_TEMP/tests.tar.zst"
+        env:
+          ONLY: ${{ inputs.only }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.run-on != ''
+        # Compiled for the cache alone otherwise.
+        if: inputs.run-on != '' || inputs.only != ''
         with:
           name: tests-${{ inputs.macos && 'macos' || inputs.build-on }}
           path: ${{ runner.temp }}/tests.tar.zst
@@ -87,7 +94,7 @@ jobs:
           retention-days: 1
       # They have no part in the archive. macOS runs them on main.
       - name: doc tests
-        if: ${{ !inputs.macos }}
+        if: ${{ !inputs.macos && inputs.only == '' }}
         run: cargo test --doc
 
   run:
