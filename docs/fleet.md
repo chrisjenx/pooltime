@@ -1409,7 +1409,8 @@ the list; `Ctrl+]` leaves from anywhere. Neither stops the session.
 
 Claude Code doesn't start a session again whose folder is gone. One whose worktree was removed
 (`.claude/worktrees/<name>`, once its work was merged, say) therefore opens in its project's folder, with
-its whole conversation, and stays there. For any other folder the view says which one to make again.
+its whole conversation, and stays there. For any other folder the view says which one to make again. (Over
+ssh, to an older machine, the view shows what Claude Code said instead.)
 
 For a machine whose agent reports the `attach` capability, the view needs only its own token: no ssh
 keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
@@ -4204,8 +4205,8 @@ A session can also be on no list for a moment. It keeps its worktree:
 subagents had it and none of them wrote anything for 3 hours (then also when they did nothing in it), or when the sessions that have it are done or
 stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question or a flag for you, a board
 or an open pull request, or one being moved, still has its worktree, and so does one where any of that can't be told. A done session whose work
-didn't land keeps its own worktree: Claude Code says `done` after every turn, and a session can't be started
-again once its folder is gone.
+didn't land keeps its own worktree: Claude Code says `done` after every turn, and a session opened
+after its worktree is gone goes on in the project's folder, without that work.
 
 **A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits.
 One in a `.claude/worktrees/` never waits longer than `stale_days` (3); the longer limits are for those made by
