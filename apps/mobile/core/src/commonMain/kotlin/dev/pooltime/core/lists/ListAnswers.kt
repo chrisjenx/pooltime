@@ -102,6 +102,9 @@ class ListAnswers(
     private var timer: Job? = null
     private var sending: Job? = null
 
+    /** Until what failed is tried again. */
+    private var pause: Job? = null
+
     init {
         scope.launch { fleet.map { it.link == Link.Live }.distinctUntilChanged().collect { if (it) go() } }
         scope.launch { lists.state.collect(::settle) }
@@ -136,8 +139,11 @@ class ListAnswers(
     }
 
     private fun hold(q: ListQuestion, g: Given): Boolean {
-        // Another one that is still held goes at once.
-        sendNow()
+        // One that left, or is about to, can't be caught up with: two would be on their way.
+        if (_state.value.of(g.list, g.question)?.let { it.step == GivenStep.Going || it.step == GivenStep.There } == true) return false
+        // Another question's that is still held goes at once.
+        if (_state.value.holding?.isFor(g.list, g.question) == false) sendNow()
+        timer?.cancel()
         val wait = if (q.forGood) HOLD_FOR_GOOD_MS else HOLD_MS
         put(g.copy(step = GivenStep.Holding, goes = clock() + wait))
         timer = scope.launch {
@@ -187,48 +193,59 @@ class ListAnswers(
         go()
     }
 
-    /** It isn't to be said any more: its words are in the field again when that is empty. */
+    /** What was refused isn't to be said any more: its words are in the field again when that is empty. */
     fun untell(told: Told) = change { s ->
+        // One that may be on its way could arrive all the same.
+        if (s.told.none { it.id == told.id && it.why != null }) return@change s
         val at = "${told.list}/"
         s.copy(told = s.told.filterNot { it.id == told.id }, typed = if (s.typed[at].isNullOrBlank()) s.typed + (at to told.text) else s.typed)
     }
 
-    /** Send all that waits, one after the other. Nothing counts as sent before the server said so. */
+    /** Send all that waits, one after the other; what failed before is tried again at once. */
     private fun go() {
+        pause?.cancel()
         if (sending?.isActive == true) return
         sending = scope.launch {
             var tries = 0
-            while (true) {
-                if (fleet.value.link != Link.Live) return@launch
-                val s = _state.value
-                val g = s.given.firstOrNull { it.step == GivenStep.Going }
-                val t = s.told.firstOrNull { it.why == null }
-                if (g == null && t == null) return@launch
-                try {
-                    val to = api() ?: return@launch
-                    if (g != null) {
-                        val rev = to.answerQuestion(g.list, g.question, g.shown, g.picked, g.words)
-                        put(g.copy(step = GivenStep.There, rev = rev))
-                        change { it.copy(typed = it.typed - "${g.list}/${g.question}") }
-                    } else {
-                        to.tellAssistant(t!!.list, t.text, t.id)
-                        change { it.copy(told = it.told - t) }
-                    }
-                    tries = 0
-                    lists.reload()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    val why = refused(e)
-                    if (why == null) {
-                        delay(AGAIN_MS[minOf(tries++, AGAIN_MS.lastIndex)])
-                        continue
-                    }
-                    if (g != null) put(g.copy(step = GivenStep.Failed, why = why)) else change { it.copy(told = it.told.map { x -> if (x.id == t!!.id) x.copy(why = why) else x }) }
-                    lists.reload()
+            while (fleet.value.link == Link.Live) {
+                val to = api() ?: return@launch
+                // A list that can't be reached holds up no other; on one, messages keep their order.
+                val stuck = mutableSetOf<String>()
+                while (true) {
+                    val s = _state.value
+                    val g = s.given.firstOrNull { it.step == GivenStep.Going && it.list !in stuck }
+                    val t = s.told.firstOrNull { it.why == null && it.list !in stuck }
+                    if (g != null) send(to, g) || stuck.add(g.list) else if (t != null) send(to, t) || stuck.add(t.list) else break
                 }
+                if (stuck.isEmpty()) return@launch
+                val wait = launch { delay(AGAIN_MS[minOf(tries++, AGAIN_MS.lastIndex)]) }
+                pause = wait
+                wait.join()
             }
         }
+    }
+
+    /** False when it is to be tried again. */
+    private suspend fun send(to: FleetApi, g: Given): Boolean = attempt({
+        val rev = to.answerQuestion(g.list, g.question, g.shown, g.picked, g.words)
+        change { s -> s.copy(given = s.given.map { if (it == g) g.copy(step = GivenStep.There, rev = rev) else it }, typed = s.typed - "${g.list}/${g.question}") }
+    }) { why -> change { s -> s.copy(given = s.given.map { if (it == g) g.copy(step = GivenStep.Failed, why = why) else it }) } }
+
+    private suspend fun send(to: FleetApi, t: Told): Boolean = attempt({
+        to.tellAssistant(t.list, t.text, t.id)
+        change { it.copy(told = it.told - t) }
+    }) { why -> change { s -> s.copy(told = s.told.map { if (it.id == t.id) it.copy(why = why) else it }) } }
+
+    private suspend fun attempt(sends: suspend () -> Unit, onRefused: (String) -> Unit): Boolean {
+        try {
+            sends()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onRefused(refused(e) ?: return false)
+        }
+        lists.reload()
+        return true
     }
 
     /** Why the same would be refused again; null when it may go later. */

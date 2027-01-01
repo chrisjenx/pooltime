@@ -20,7 +20,7 @@ use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project, FleetSession, SessionState};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{runs_on, Head, ListError, ListStore, Wish};
-use crate::fleet::server::push::watch::needs_owner;
+use crate::fleet::server::push::watch::needs_input;
 use crate::util::now_ms;
 
 /// Characters of a list's title.
@@ -146,7 +146,9 @@ fn stand(v: &mut Value, list: &Whole, here: &[FleetSession], now: u64) {
     let alive = |id: &str| {
         session(id).is_some_and(|s| !s.info.finished() && s.info.state != SessionState::Failed)
     };
-    let waits = |id: &str| session(id).is_some_and(|s| s.offline_since.is_none() && needs_owner(s));
+    // Not for what is on its board: it goes on with its work meanwhile.
+    let asks = |s: &FleetSession| needs_input(s) || s.info.needs_you.is_some();
+    let waits = |id: &str| session(id).is_some_and(|s| s.offline_since.is_none() && asks(s));
     for n in list.requests.keys() {
         v["requests"][format!("R{n}")]["stands"] = list.stands(*n, now, alive, waits);
     }
@@ -1060,11 +1062,14 @@ mod tests {
             rev: 7,
             made_at: T,
         };
+        // Questions on its own board don't keep it from working.
+        let board = json!({"title": "b", "waiting": 2, "version": "1", "path": "/b", "live": true});
         let s1 = FleetSession {
             machine: "mini-1".into(),
             info: SessionInfo {
                 session_id: "s1".into(),
                 state: SessionState::Working,
+                board: serde_json::from_value(board).unwrap(),
                 ..SessionInfo::default()
             },
             placement: None,

@@ -17,6 +17,7 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -44,6 +45,10 @@ class ListAnswersTest {
 
         /** Refuses what is sent: its status and words; 0 breaks the connection. */
         var refuses: Pair<Int, String>? = null
+
+        /** So long the server takes for what is sent, and the list it can't write. */
+        var takes = 0L
+        var broken: String? = null
         private val json = headersOf("Content-Type", "application/json")
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath.removePrefix("/fleet/v1/lists").trim('/')
@@ -54,6 +59,8 @@ class ListAnswersTest {
                 else respond(body(path), headers = json)
             } else {
                 posts += path to FleetJson.parseToJsonElement(req.body.toByteArray().decodeToString()).jsonObject
+                delay(takes)
+                if (parts[0] == broken) return@testEngine respond("""{"error":"no"}""", HttpStatusCode.InternalServerError, json)
                 refuses?.let { (status, why) -> if (status == 0) error("gone") else return@testEngine respond("""{"error":"$why"}""", HttpStatusCode.fromValue(status), json) }
                 if (parts[1] == "questions") open.getValue(parts[0]) -= parts[2]
                 rev[parts[0]] = rev.getValue(parts[0]) + 1
@@ -144,18 +151,62 @@ class ListAnswersTest {
     @Test
     fun withoutAConnectionItWaitsAlsoThroughAnEndOfTheApp() = runTest {
         val f = Fleet(this)
+        f.link(Link.Reconnecting(null))
         f.answers.pick("shop", f.q("shop", "Q1"), 1)
         f.answers.tell("blog", "Write about the cart")
-        f.link(Link.Reconnecting(null))
         advanceTimeBy(60_000)
-        val before = f.posts.size
+        assertEquals(emptyList(), f.posts)
         assertEquals(GivenStep.Going, f.answers.state.value.of("shop", "Q1")?.step)
         val again = Fleet(this, f.drafts)
         advanceTimeBy(1_000)
-        assertTrue("shop/questions/Q1/answer" in again.posts.map { it.first })
-        assertEquals(1, (f.posts + again.posts).count { it.first == "shop/questions/Q1/answer" })
-        assertTrue(before <= 1)
+        assertEquals(listOf("shop/questions/Q1/answer", "blog/messages"), again.posts.map { it.first })
         assertEquals(emptyList(), again.answers.state.value.given)
+        assertEquals(emptyList(), again.answers.state.value.told)
+    }
+
+    @Test
+    fun anAnswerThatLeftIsNotOvertaken() = runTest {
+        val f = Fleet(this)
+        f.takes = 10_000
+        val q = f.q("shop", "Q1")
+        assertTrue(f.answers.pick("shop", q, 1))
+        // While it is held, another takes its place, with the time anew.
+        advanceTimeBy(3_000)
+        assertTrue(f.answers.pick("shop", q, 2))
+        advanceTimeBy(3_000)
+        assertEquals(emptyList(), f.posts)
+        advanceTimeBy(2_001)
+        assertFalse(f.answers.pick("shop", q, 1))
+        advanceTimeBy(60_000)
+        assertEquals(listOf("2"), f.posts.map { it.second["picked"]?.jsonPrimitive?.content })
+    }
+
+    @Test
+    fun aListThatFailsHoldsUpNoOther() = runTest {
+        val f = Fleet(this)
+        f.broken = "shop"
+        f.answers.tell("shop", "one")
+        f.answers.tell("shop", "two")
+        f.answers.tell("blog", "three")
+        runCurrent()
+        assertEquals(listOf("shop/messages", "blog/messages"), f.posts.map { it.first })
+        // Mended: what waits goes with the next thing said, in its order.
+        f.broken = null
+        f.posts.clear()
+        f.answers.tell("blog", "four")
+        runCurrent()
+        assertEquals(listOf("one", "two", "four"), f.posts.map { it.second["text"]?.jsonPrimitive?.content })
+    }
+
+    @Test
+    fun whatMayBeOnItsWayIsNotTakenBack() = runTest {
+        val f = Fleet(this)
+        f.takes = 1_000
+        f.answers.tell("blog", "Write about the cart")
+        runCurrent()
+        f.answers.untell(f.answers.state.value.told.single())
+        assertEquals("", f.answers.typed("blog"))
+        assertEquals(1, f.answers.state.value.told.size)
     }
 
     @Test

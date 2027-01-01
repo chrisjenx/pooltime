@@ -55,8 +55,8 @@ class Lists(
     /** They were asked for while they were being read: what that brings may be older. */
     private var twice = false
 
-    /** The sessions' states that each list was read with. */
-    private val readWith = HashMap<String, Int>()
+    /** The sessions' states that each list was read with, and when. */
+    private var readWith = emptyMap<String, Pair<Int, Long>>()
 
     init {
         // At once when the connection is there (again).
@@ -116,11 +116,15 @@ class Lists(
             val sessions = statesOf(s.snapshot)
             val was = _state.value.lists.associateBy { it.id }
             var error: String? = null
+            val now = clock()
+            val with = HashMap(readWith)
             val lists = parseHeads(from.lists()).mapNotNull { head ->
                 val known = was[head.id]
-                if (known?.rev == head.rev && readWith[head.id] == sessions) return@mapNotNull known
+                val (then, at) = with[head.id] ?: (null to 0L)
+                // Where a request stands also changes with the time.
+                if (known?.rev == head.rev && then == sessions && now - at < AGE_MS) return@mapNotNull known
                 try {
-                    parseList(from.list(head.id)).also { readWith[head.id] = sessions }
+                    parseList(from.list(head.id)).also { with[head.id] = sessions to now }
                 } catch (e: ListUnreadable) {
                     error = e.message
                     known
@@ -131,6 +135,7 @@ class Lists(
                     known
                 }
             }
+            readWith = with
             _state.value = ListsState(lists, loaded = true, at = clock(), error = error)
         } catch (e: CancellationException) {
             throw e
@@ -142,7 +147,7 @@ class Lists(
     /** Leaving the fleet leaves nothing of them behind. */
     fun clearAll() {
         reading?.cancel()
-        readWith.clear()
+        readWith = emptyMap()
         _state.value = ListsState()
     }
 
@@ -150,10 +155,13 @@ class Lists(
 
     /** Stands for which sessions are there and how they are. */
     private fun statesOf(s: Snapshot?): Int =
-        s?.sessions.orEmpty().map { listOf(it.sessionId, it.state, it.status, it.needs != null, it.needsYou?.since) }.hashCode()
+        s?.sessions.orEmpty().map { listOf(it.sessionId, it.state, it.status, it.needs != null, it.needsYou?.since, it.with != null, it.activity?.kind) }.sortedBy { it.first().toString() }.hashCode()
 
     companion object {
         const val OFTEN_MS = 5_000L
         const val SELDOM_MS = 30_000L
+
+        /** One is read anew after this, also when nothing seems to have changed. */
+        const val AGE_MS = 60_000L
     }
 }
