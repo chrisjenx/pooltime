@@ -1939,7 +1939,7 @@ impl App {
 
     /// The session under the cursor, to change it; none, and why, while it is still being started: no
     /// machine has it yet.
-    fn to_change(&mut self, now: Instant) -> Option<FleetSession> {
+    fn session_to_change(&mut self, now: Instant) -> Option<FleetSession> {
         let s = self.selected_session()?.clone();
         if is_starting(&s.info.session_id) {
             let why = format!("{} is still starting: try again in a moment", s.info.name);
@@ -1950,7 +1950,7 @@ impl App {
     }
 
     fn toggle_pin(&mut self, now: Instant) -> Action {
-        let Some(s) = self.to_change(now) else {
+        let Some(s) = self.session_to_change(now) else {
             return Action::None;
         };
         let want = !s.info.pinned;
@@ -1967,7 +1967,7 @@ impl App {
 
     /// Alt+A: tag the selected session automated, or untag it.
     fn toggle_automated(&mut self, now: Instant) -> Action {
-        let Some(s) = self.to_change(now) else {
+        let Some(s) = self.session_to_change(now) else {
             return Action::None;
         };
         if !self.can_automate() {
@@ -2642,7 +2642,7 @@ impl App {
                 self.toggle_dismissed(now);
                 Action::None
             }
-            KeyCode::Char('l') if ctrl => match self.to_change(now) {
+            KeyCode::Char('l') if ctrl => match self.session_to_change(now) {
                 Some(s) if self.can_respawn() => Action::Respawn(s),
                 Some(_) => {
                     let why = "the fleet server can't respawn sessions: update pooltime there";
@@ -2652,7 +2652,7 @@ impl App {
                 None => Action::None,
             },
             KeyCode::Char('r') if ctrl => {
-                if let Some(s) = self.to_change(now) {
+                if let Some(s) = self.session_to_change(now) {
                     let mut name = Input::default();
                     name.set(&s.info.name);
                     let (id, from) = (s.info.session_id.clone(), s.info.name.clone());
@@ -2917,7 +2917,7 @@ impl App {
             self.hide_set_up(now);
             return Action::None;
         }
-        let Some(s) = self.to_change(now) else {
+        let Some(s) = self.session_to_change(now) else {
             return Action::None;
         };
         if self.ask_to_stop(&s, now) || self.ask_to_turn(&s, now) {

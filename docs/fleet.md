@@ -1307,7 +1307,7 @@ acme/shop
 | `Ctrl+]` | leave a session at once, from anywhere, to the same place |
 | `Opt+1`…`Opt+9` | open the nth session |
 | `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups |
-| `Shift+↑`/`↓` | reorder: swap with the neighbour in the same group |
+| `Shift+↑`/`↓` | reorder: swap with the neighbour in the same group (not in the list by folder, which goes by age) |
 | `Space` | peek: summary, the question a waiting session asks, PRs, and a reply box |
 | type, then `Enter` | start a new session with that prompt |
 | type, then `Opt+Enter` | start it and open it |
@@ -1326,9 +1326,9 @@ acme/shop
 | `Alt+A` | mark the session automated, or yours again |
 | `Opt+D` | dismiss what a session [needs you for](#sessions-that-need-you-while-they-work); again within 5 s to take that back |
 | `Ctrl+L` | respawn the session on its machine's installed Claude Code ([Sessions on an older Claude Code](#sessions-on-an-older-claude-code)) |
-| `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
+| `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it. A state is a group's name (`s:needs`, `s:working`, `s:idle`, `s:scheduled`, `s:completed`, `s:offline`) or how it ended (`s:done`, `s:failed`, `s:stopped`), and its start will do |
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
-| `Ctrl+C` | clear typed text; on an empty prompt press it twice to quit |
+| `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
