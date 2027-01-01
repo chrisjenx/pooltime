@@ -3430,7 +3430,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (`at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
-| `POST /fleet/v1/assistants` `{profile, project, title, machine, keep, again}` | starts [setting one up](#setting-up-an-assistant) and answers the list's `id`, the `session` and its `machine` |
+| `POST /fleet/v1/assistants` `{profile, project, title, machine, keep, again, taken_over}` | starts [setting one up](#setting-up-an-assistant) and answers the list's `id`, the `session` and its `machine`. With `taken_over`, the `areas` of a list that was [taken over](#taking-over-a-try-outs-list) as they were shown, it works at once; 409 when they changed |
 | `POST /fleet/v1/lists/{id}/setup/approve` `{shown, levels}` | your yes to the page it proposes: `shown` is `setup.page` as the list has it, and anything else is refused (409). `levels` are those you changed on it: `{area, level, does}`, with what that level lets it do as you were shown it |
 | `POST /fleet/v1/lists/{id}/setup/wrong` `{text, send_id}` | what is wrong with the page: it proposes another |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
@@ -3492,7 +3492,7 @@ Under how work gets done stands what of it pooltime checks on GitHub; for all ot
 
 - **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
   on with its conversation.
-- **Turned off before your yes**, its session goes, and the list too if it was made for it.
+- **Turned off before your yes**, its session goes, and the list too if it was made for it and no files were [taken over](#taking-over-a-try-outs-list) into it since.
 - **Turned off later**, it is held as when paused, for good. The list and the sessions it started stay, and those are yours. Setting one up
   again takes `keep`: `true` goes on with the list and the levels you had, `false` starts an empty one.
 
@@ -3864,7 +3864,9 @@ runs as your user could use the view's token.
 | `pooltime view take-over FOLDER` | says the same, and does just that once you typed `yes` |
 | `… --area L3=merge` | gives a rule its [area](#how-much-an-assistant-decides), where the files don't tell |
 | `… --without NAME` | leaves a script out |
-| `pooltime view take-over FOLDER --back` | deletes the list that these files made here, with all that is on it, also what came since, after a typed `yes`. A list that was there before them it leaves alone |
+| `pooltime view take-over FOLDER --start` | once all of it is there and you answered what it proposed: says what the assistant may decide, and after a typed `yes` starts one for the list and switches it on. Give it the same `--area` and `--without` |
+| `pooltime view take-over FOLDER --off` | switches that assistant off, for good, after a typed `yes`. The list stays, and `--start` starts another for it |
+| `pooltime view take-over FOLDER --back` | switches the assistant off if there is one, and deletes the list that these files made here, with all that is on it, also what came since, after a typed `yes`. A list that was there before them it leaves alone |
 
 - **The files are only read.** So the way back is to let the try-out's assistant go on with them. While it still works on them only `--dry-run` goes.
 - **They are data, and no yes of yours.** Your words come with `source` `imported`, and `before` on each thing says how it was known there, what had
@@ -3874,7 +3876,9 @@ runs as your user could use the view's token.
   yes, a session's word is enough for its stage. A script gets less here than there, only `request` and `links`: the plan names those that speak of more.
 - **Run it as often as you like.** What was taken once isn't taken again, also when the list has let go of it since, and nothing on the list is changed. What changed in the files since is named, not taken.
 - **Left out**, each time with the reason: what is over for longer than a list keeps it, questions still open in a session's dialog, what a session wrote, rules you ended, decisions, the history but for the notes,
-  and pictures, of which the list has the paths. The levels start as everywhere, and nothing is switched on.
+  and pictures, of which the list has the paths. The levels start as everywhere, and only `--start` switches anything on.
+- **Its assistant** is a new session on a remote Mac, with the instructions, tools and limits of one that was [set up](#setting-up-an-assistant), but without the
+  page: you decided its stages and levels on the list. It can only read until the list names it. Turned off, its session stays and can only read.
 
 ## Port tunnels
 

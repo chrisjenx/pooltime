@@ -41,7 +41,7 @@ threads-required = 'num-test-threads'
 [profile.ci.junit]
 path = "junit.xml"
 
-# Pull requests on macOS (`.github/workflows/ci.yml`): all but the tests of parts that are the same
+# Pull requests on macOS (`macos` in `.github/workflows/ci.yml`): all but the tests of parts that are the same
 # on every system, which Linux runs. On main macOS runs everything. A new part runs on macOS until it
 # is listed here. Before listing one, see that neither its tests nor the code they run depend on the
 # system; `scripts/check-macos-skips.py` finds only the plain cases (code for one system in its files).
