@@ -68,8 +68,8 @@ can find something:
 - For a pull request, **Linux compiles the macOS tests and Macs only run them**
   (`.github/workflows/tests.yml`): compiling takes 10 GB and GitHub's Macs have 7. The Rust compiler is the same;
   the C code of dependencies and the linking go through `scripts/cross-macos/cc`. Clippy for macOS runs on Linux too.
-  So after an update of a dependency with C code, look at the macOS check on `main`: that one compiles everything on a
-  Mac, as the release does.
+  So after an update of a dependency with C code, or a call to a system function or framework that is new here, look at
+  the macOS check on `main`: that one compiles and links everything on a Mac, as the release does.
 - For a pull request, macOS leaves out the doc tests and the tests of parts that are the same on every system (the
   view's screens, push and the API translation, among others); Linux runs them. The
   list is `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so what only macOS shows in
