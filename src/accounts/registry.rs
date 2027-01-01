@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -142,7 +142,12 @@ impl Registry {
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let m: AccountMeta =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            // Without the error's own text: it quotes the line, which may hold the account's email.
+            toml::from_str(&text).map_err(|e| {
+                let at = e.span().and_then(|s| text.get(..s.start)).unwrap_or_default();
+                let line = at.matches('\n').count() + 1;
+                anyhow!("{} does not parse (line {line})", path.display())
+            })?;
         if &m.id != id {
             bail!(
                 "{} declares id {:?}, expected {id}",
@@ -493,6 +498,17 @@ mod tests {
         reg.upsert(b.clone()).unwrap();
         assert_eq!(reg.get(&id("b")).unwrap().priority, 1);
         assert_eq!(reg.list().len(), 2);
+    }
+
+    #[test]
+    fn a_broken_account_toml_is_an_error_without_what_is_in_it() {
+        let (_d, paths, reg) = setup();
+        reg.upsert(meta("work")).unwrap();
+        let f = paths.accounts.join("work/account.toml");
+        fs::write(&f, "id = \"work\"\nemail = \"user@example.com\n").unwrap();
+        let e = format!("{:#}", reg.read_meta(&id("work")).unwrap_err());
+        assert!(e.contains("(line 2)"), "{e}");
+        assert!(!e.contains("user@"), "{e}");
     }
 
     #[test]

@@ -682,14 +682,20 @@ impl FleetAuth {
     /// Revoke every token and proxy key and drop every unused join code of `name`; returns
     /// whether any token was revoked.
     pub fn revoke(&self, name: &str) -> anyhow::Result<bool> {
-        Ok(!self.revoke_roles(name, None)?.is_empty())
+        Ok(!self.revoke_roles(name, None)?.0.is_empty())
     }
 
     /// Revoke `name`'s active tokens and drop its unused join codes, only those of `role` when
     /// given (a machine's proxy key goes with its machine token). Returns the roles whose token
-    /// was revoked, sorted.
-    pub fn revoke_roles(&self, name: &str, role: Option<Role>) -> anyhow::Result<Vec<Role>> {
-        let conn = self.conn();
+    /// was revoked, sorted, and how many unused join codes went.
+    pub fn revoke_roles(
+        &self,
+        name: &str,
+        role: Option<Role>,
+    ) -> anyhow::Result<(Vec<Role>, usize)> {
+        // At once: a code redeemed in between would leave a token that still works.
+        let mut conn = self.conn();
+        let conn = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let role = role.map(Role::as_str);
         let mut roles = conn
             .prepare(
@@ -713,7 +719,7 @@ impl FleetAuth {
                 params![now_secs(), name],
             )?;
         }
-        conn.execute(
+        let codes = conn.execute(
             "DELETE FROM join_codes WHERE name = ?1 AND used_at IS NULL AND (?2 IS NULL OR role = ?2)",
             params![name, role],
         )?;
@@ -721,7 +727,8 @@ impl FleetAuth {
             "DELETE FROM push_tokens WHERE name = ?1 AND (?2 IS NULL OR role = ?2)",
             params![name, role],
         )?;
-        Ok(roles)
+        conn.commit()?;
+        Ok((roles, codes))
     }
 
     /// Call machine `old` `new`: its token and pool key stay and mean the new name from now on,
@@ -1375,7 +1382,7 @@ mod tests {
         let pending_view = make(&a, Role::View, "mini");
         assert_eq!(
             a.revoke_roles("mini", Some(Role::Machine)).unwrap(),
-            [Role::Machine]
+            (vec![Role::Machine], 0)
         );
         assert_eq!(a.verify(&machine), None);
         assert_eq!(a.proxy_key_owner(&key), None);
@@ -1383,14 +1390,18 @@ mod tests {
         assert!(a
             .revoke_roles("mini", Some(Role::Admin))
             .unwrap()
+            .0
             .is_empty());
         assert!(a.verify(&view).is_some());
         assert!(a.redeem(&pending_view).is_ok());
         let (_, _) = a.redeem(&make(&a, Role::Admin, "mini")).unwrap();
         assert_eq!(
             a.revoke_roles("mini", None).unwrap(),
-            [Role::Admin, Role::View]
+            (vec![Role::Admin, Role::View], 0)
         );
+        let unused = make(&a, Role::View, "mini");
+        assert_eq!(a.revoke_roles("mini", None).unwrap(), (vec![], 1));
+        assert!(a.redeem(&unused).is_err());
     }
 
     #[test]

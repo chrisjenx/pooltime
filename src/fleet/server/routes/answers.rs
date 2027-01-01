@@ -711,6 +711,13 @@ mod tests {
                 json!("refused"),
             ),
             (ONLY_THERE.into(), 409, json!("refused")),
+            (
+                "its folder is gone. Make it again on the session's machine, then try again: \
+                 mkdir -p '/r/app'"
+                    .into(),
+                409,
+                json!("refused"),
+            ),
             // For good, as far as anyone knows.
             ("the service refused it".into(), 200, Value::Null),
         ] {

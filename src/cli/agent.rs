@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context};
-use clap::Subcommand;
+use clap::{ArgGroup, Subcommand};
 
 use crate::config::Paths;
 use crate::fleet::agent::{self, AgentConfig};
@@ -61,9 +61,10 @@ pub enum AgentCmd {
     /// with the other machines, through the fleet server (--server) or a mounted shared folder
     /// (--dir). The seed's copies win the first time; joining machines keep a backup of what they
     /// had.
+    #[command(group(ArgGroup::new("what").required(true).multiple(true).args(["dir", "server", "off", "confirm_deletes", "secrets_profile", "adopt_memory"])))]
     Share {
         /// The mounted shared folder (the same share on every machine).
-        #[arg(long, value_name = "DIR", required_unless_present_any = ["off", "server", "confirm_deletes", "secrets_profile", "adopt_memory"], conflicts_with = "server")]
+        #[arg(long, value_name = "DIR", conflicts_with = "server")]
         dir: Option<PathBuf>,
         /// Sync through the fleet server instead of a folder: works with the other machines off.
         #[arg(long)]
@@ -250,9 +251,9 @@ pub enum AgentCmd {
     NotifyHook,
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
+    #[command(group(ArgGroup::new("which").required(true).args(["repos", "all"])))]
     Trust {
         /// Repo names (from `agent set --repo` or a repo root) or folders.
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
         repos: Vec<String>,
         /// Every repo the agent offers by name (`--repo`).
         #[arg(long)]
@@ -2546,11 +2547,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             };
             if only_prompts {
                 AgentConfig::save_prompts(&dir, &prompts)?;
-            } else {
+            } else if cfg != before {
                 cfg.save(&dir)?;
             }
             drop(lock);
-            println!("saved {}", AgentConfig::path(&dir).display());
+            if cfg == before {
+                println!("nothing to change in {}", AgentConfig::path(&dir).display());
+            } else {
+                println!("saved {}", AgentConfig::path(&dir).display());
+            }
             if let Some(on) = &prompts.own_worktrees {
                 println!("{}", describe_own_worktrees(on));
             }
@@ -2881,6 +2886,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
                 println!("the agent runs again");
                 return Ok(0);
+            }
+            if matches!(
+                service::status(&job, paths),
+                Ok(service::Status::NotInstalled)
+            ) {
+                bail!("no agent service is installed: pooltime agent service install");
             }
             println!(
                 "restarting the agent: `pooltime ssh` connections and port tunnels to this machine end"

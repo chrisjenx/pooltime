@@ -141,7 +141,8 @@ fn an_answer_from_the_browser_that_waits_can_be_taken_back_here() {
         .web_goes(to_list(None, Some("Yes — in green\n[Image #1]")));
     p.app.web_waits("w1", true);
     p.has("waits for");
-    p.has("enter to change it");
+    p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(1));
+    p.has("enter changes your answer");
     assert!(p.app.answers_due(p.now + 2 * AGAIN, true, true).is_empty());
     p.app.web_again("w1");
     p.has("on its way");

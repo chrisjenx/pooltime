@@ -312,31 +312,29 @@ pub(super) async fn the_view(f: &Fleet) -> View {
 pub(super) async fn the_page(f: &Fleet, shows: &str) -> View {
     let mut view = the_view(f).await;
     view.shows("Shop: assistant").await;
-    let mut now = String::new();
-    for _ in 0..120 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Until the view knows of the list, enter tries to open the session, which no machine here has.
+    // Then the assistant's row moves to the top: look each time where it and the cursor are.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
         view.read();
-        now = view.screen.screen().contents();
-        if now.contains(shows) {
+        let screen = view.screen.screen().contents();
+        if screen.contains(shows) {
             return view;
         }
-        // Its row goes to the top once the view knows of the list, so look where it and the cursor are.
-        let row = now.lines().position(|l| l.contains("Shop: assistant"));
-        let cursor = now.lines().position(|l| l.starts_with('❯'));
-        let (Some(row), Some(cursor)) = (row, cursor) else {
-            continue;
-        };
-        match cursor.cmp(&row) {
-            std::cmp::Ordering::Less => view.keys(b"\x1b[B"),
-            std::cmp::Ordering::Greater => view.keys(b"\x1b[A"),
-            std::cmp::Ordering::Equal => {
-                // Until it knows, this tries to open the session, which no machine here has.
-                view.keys(b"\r");
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let row = |what: &str| screen.lines().position(|l| l.contains(what));
+        let wait = match (row("❯ "), row("Shop: assistant")) {
+            (Some(at), Some(its)) if at != its => {
+                view.keys(if at < its { b"\x1b[B" } else { b"\x1b[A" });
+                200
             }
-        }
+            _ => {
+                view.keys(b"\r");
+                2000
+            }
+        };
+        assert!(std::time::Instant::now() < end, "no page:\n{screen}");
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
     }
-    panic!("the page never showed {shows:?}:\n{now}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

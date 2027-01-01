@@ -802,6 +802,40 @@ pub struct AndroidPushCfg {
     pub sender_id: String,
 }
 
+/// Why a TOML file that may hold a key or token does not parse: the place and the reason. The error's own
+/// text quotes the line, which may be the one with the key.
+pub(crate) fn unquoted(text: &str, e: &toml::de::Error) -> anyhow::Error {
+    unquoted_at(text, e.span(), e.message())
+}
+
+/// `text` to edit with its comments; an error names the place, as [`unquoted`] does.
+pub(crate) fn parse_to_edit(text: &str) -> anyhow::Result<toml_edit::DocumentMut> {
+    text.parse()
+        .map_err(|e: toml_edit::TomlError| unquoted_at(text, e.span(), e.message()))
+}
+
+fn unquoted_at(text: &str, span: Option<std::ops::Range<usize>>, message: &str) -> anyhow::Error {
+    let Some(at) = span
+        .map(|s| s.start)
+        .filter(|at| text.is_char_boundary(*at))
+    else {
+        return anyhow!("not valid TOML");
+    };
+    let start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+    let line = text[start..].lines().next().unwrap_or_default();
+    let place = format!(
+        "line {}, column {}",
+        text[..at].matches('\n').count() + 1,
+        text[start..at].chars().count() + 1
+    );
+    // The reason can name the value (`invalid type: integer `1``).
+    if crate::redact::redact(line, "") == line {
+        anyhow!("{place}: {message}")
+    } else {
+        anyhow!("{place} (not shown: it may hold a key)")
+    }
+}
+
 impl Config {
     /// Runtime path: `config.toml` (missing file = defaults, corrupt = error),
     /// then the `POOLTIME_*` env overlay, then clamping. Do NOT use this for
@@ -827,6 +861,7 @@ impl Config {
     pub fn load_file(p: &Paths) -> anyhow::Result<Config> {
         let cfg = match fs::read_to_string(&p.config) {
             Ok(s) => toml::from_str::<Config>(&s)
+                .map_err(|e| unquoted(&s, &e))
                 .with_context(|| format!("parsing {}", p.config.display()))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", p.config.display())),
@@ -1157,6 +1192,24 @@ mod tests {
         c.save(&p).unwrap();
         let mode = std::fs::metadata(&p.config).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_never_quoted_where_it_may_hold_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        for (text, said) in [
+            ("port = \"abc\"\n", "line 1, column 8: invalid type"),
+            ("port = 1\nproxy_key = \"SEKRIT\n", "line 2, column"),
+            ("proxy_key = 77777\n", "line 1, column 13 (not shown"),
+            ("proxy_key = SEKRIT\n", "line 1, column 13 (not shown"),
+        ] {
+            std::fs::write(&p.config, text).unwrap();
+            let e = format!("{:#}", Config::load_file(&p).unwrap_err());
+            assert!(e.contains(said), "{text}: {e}");
+            assert!(!e.contains("SEKRIT") && !e.contains("77777"), "{e}");
+            assert!(!e.contains('\n'), "one line: {e}");
+        }
     }
 
     #[test]

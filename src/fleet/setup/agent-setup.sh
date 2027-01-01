@@ -520,10 +520,9 @@ main() {
     fi
     ok "settings saved: profile $P_PROFILE, ssh $ssh_target, repos:${repo_names:- none}"
     if [ -n "$P_SSH" ]; then
-        note "views attach to sessions here with ssh $ssh_target; to change it: $pt agent set --ssh USER@HOST"
+        note "ssh target $ssh_target, used only when sessions here can't open through the fleet server; to change it: $pt agent set --ssh USER@HOST"
     else
-        note "views attach to sessions here with ssh $ssh_target (this machine's user@hostname; no --ssh was given)"
-        left "check views reach this machine as $ssh_target (from a view: ssh $ssh_target true); if not: $pt agent set --ssh USER@HOST (a name or address that resolves there)"
+        note "ssh target $ssh_target (this machine's user@hostname), used only when sessions here can't open through the fleet server; to change it: $pt agent set --ssh USER@HOST"
     fi
     if [ -n "$repo_names" ]; then
         if "$pt" agent trust --help >/dev/null 2>&1; then
@@ -582,7 +581,7 @@ main() {
             ok "installed as a headless launchd daemon (starts at boot, nobody logged in)"
         else
             has_tty || blocker "the agent service is a launchd daemon in $P_DAEMON_DIR, which needs sudo, and $no_tty"
-            approve "next: sudo installs $daemon, a launchd daemon that runs $pt agent run as $user from boot, with nobody logged in (sudo asks for $user's password)" ||
+            approve "next: sudo installs $daemon, a launchd daemon that runs $pt agent launch as $user from boot, with nobody logged in (sudo asks for $user's password)" ||
                 blocker "not approved, so nothing was run as root: to finish by hand, $pt agent service install --headless, then $pt agent doctor (or run this again with POOLTIME_SETUP_NO_SERVICE=1 to skip the service)"
             doing "install the agent as a headless launchd daemon"
             on_tty "$pt" agent service install --headless || blocker "installing the service failed (above): $pt agent service install --headless"
@@ -635,9 +634,9 @@ main() {
 
     if [ "$os" = Darwin ]; then
         if [ -z "${SSH_CONNECTION:-}" ]; then
-            left "Remote Login, so views can open sessions here: System Settings > General > Sharing > Remote Login (on for $user)"
+            left "optional: Remote Login, for a plain ssh or pooltime fleet onboard from another machine (views and pooltime ssh don't need it): System Settings > General > Sharing > Remote Login (on for $user)"
         fi
-        left "System Settings > Energy: prevent automatic sleep, and start up after a power failure"
+        left "System Settings > Energy: prevent automatic sleep, and have this Mac start by itself when the power is back: set \"Start up when power is connected\" to Always or, on a Mac without that setting, turn on \"Start up automatically after a power failure\""
         if [ "$P_GUI" = 1 ]; then
             left "automatic login vs FileVault: pick one (see the service step above)"
         else

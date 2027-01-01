@@ -240,13 +240,6 @@ fn without_an_answer_it_is_tried_again() {
     p.has(LIVE);
     p.has("3 to close");
     p.hasnt("Not taken back");
-
-    // Nobody is there to try again.
-    let mut p = on_it((140, 60));
-    let ask = press(p.key(KeyCode::Char('1')));
-    p.key(KeyCode::Esc);
-    p.came_of(&ask, Err(none()));
-    p.has("What you said of a request may not have arrived: look at it again.");
 }
 
 /// What they want to say may begin with a number: that is no press.
@@ -263,14 +256,26 @@ fn words_that_begin_with_a_number_close_nothing() {
         }
         (p, asks)
     };
-    for text in ["1. fix the cart", "1 fix", "10 mails", "1st page is slow"] {
+    for text in [
+        "1. fix the cart",
+        "1 fix",
+        "10 mails",
+        "1st page is slow",
+        "11 orders are lost",
+        "12 of them",
+    ] {
         let (mut p, asks) = typed(text);
         assert_eq!(p.page().words.field.text, text);
         p.has("taking it back…");
         p.came_of(&asks[0], Ok(6));
         assert_eq!(p.app.presses_due(p.now)[0].call().1, "requests/R20/reopen");
     }
-    for text in ["2 bugs in the cart", "2. the cart"] {
+    for text in [
+        "2 bugs in the cart",
+        "2. the cart",
+        "24 orders",
+        "22 orders",
+    ] {
         let (mut p, asks) = typed(text);
         assert!(asks.is_empty());
         assert_eq!(p.page().words.field.text, text);
@@ -280,6 +285,28 @@ fn words_that_begin_with_a_number_close_nothing() {
         };
         assert_eq!((about, missing), (None, false));
     }
+    // On a row that was just closed, and stays so.
+    let (mut p, asks) = typed("1");
+    p.came_of(&asks[0], Ok(6));
+    p.now += Duration::from_secs(5);
+    for c in "2 more things".chars() {
+        p.quick(KeyCode::Char(c));
+    }
+    assert_eq!(p.page().words.field.text, "2 more things");
+    p.has("closed just now");
+    assert_eq!(p.app.presses_due(p.now), []);
+    // On a request that has no press, beside an open question, it stands there once.
+    let mut p = list((140, 60));
+    at_spot(&mut p, Spot::Request(1));
+    for c in "1. fix the cart".chars() {
+        p.quick(KeyCode::Char(c));
+    }
+    assert_eq!(p.page().words.field.text, "1. fix the cart");
+    // Held down it is one press.
+    let (mut p, asks) = typed("111111");
+    assert_eq!(asks.len(), 1);
+    assert!(p.page().words.field.is_empty());
+    p.has("closing…");
     // What is missing, written at once.
     let (mut p, _) = typed("2the mail");
     p.has("✎ the mail");
@@ -289,6 +316,58 @@ fn words_that_begin_with_a_number_close_nothing() {
     p.key(KeyCode::Char('a'));
     p.has("closed just now");
     assert_eq!(p.page().words.field.text, "a");
+}
+
+/// Questions are answered with a number and `enter`: that `enter` takes nothing back.
+#[test]
+fn an_enter_right_after_the_number_is_part_of_it() {
+    for (before, after) in [(150, false), (1200, false), (1600, true)] {
+        let mut p = on_it((140, 60));
+        let ask = press(p.key(KeyCode::Char('1')));
+        p.came_of(&ask, Ok(6));
+        p.now += Duration::from_millis(before);
+        let did = p.quick(KeyCode::Enter);
+        assert_eq!(did != Action::None, after, "{before}");
+        if !after {
+            p.has("it is taken as your yes: enter again takes it back");
+            press(p.key(KeyCode::Enter));
+        }
+    }
+}
+
+/// Each asks for itself: what is due of another stays due.
+#[test]
+fn a_press_that_is_due_is_not_lost_to_another() {
+    let mut p = on_it((140, 60));
+    let one = press(p.key(KeyCode::Char('1')));
+    p.came_of(&one, Ok(6));
+    at_spot(&mut p, Spot::Request(21));
+    let two = press(p.key(KeyCode::Char('1')));
+    p.came_of(&two, Err(anyhow::anyhow!("no route")));
+    p.now += AGAIN;
+    at_spot(&mut p, Spot::Request(20));
+    assert_eq!(press(p.key(KeyCode::Enter)).call().1, "requests/R20/reopen");
+    assert_eq!(p.app.presses_due(p.now), [two]);
+}
+
+/// Left in between, it still gets there; the page opened again shows how it is.
+#[test]
+fn leaving_the_page_loses_no_press() {
+    let mut p = on_it((140, 60));
+    let ask = press(p.key(KeyCode::Char('1')));
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Esc);
+    assert!(!p.app.on_page() && !p.app.page_settled());
+    p.app.pressed(&ask, Ok(6), p.now);
+    let back = p.app.presses_due(p.now).remove(0);
+    assert_eq!(back.call().1, "requests/R20/reopen");
+    p.app
+        .pressed(&back, Err(anyhow::anyhow!("no route")), p.now);
+    assert_eq!(p.app.answers_unsent().len(), 1);
+    p.now += AGAIN;
+    assert_eq!(p.app.presses_due(p.now), std::slice::from_ref(&back));
+    p.app.pressed(&back, Ok(7), p.now);
+    assert!(p.app.answers_unsent().is_empty());
 }
 
 /// A list comes in just before the key: what it would do now isn't what they saw.
@@ -534,7 +613,21 @@ fn a_passed_step_is_not_counted_over_the_chat() {
     assert!(count(&p).contains("2 to answer"));
     press(p.key(KeyCode::Char('1')));
     p.has("1 to answer");
-    assert!(count(&p).contains("1 to answer"));
+    let mut chat = p.app.chat(&own).unwrap();
+    assert!(super::asked::row_text(&chat, 120).contains("1 to answer"));
+    // Another part's step comes.
+    let (mut l, _) = drawn();
+    let mut r = request("Postcode check", &["on the test shop"], "", DAY);
+    r["stands"] = json!({"state": "pass", "live": {"since": NOW},
+        "press": {"title": "Postcode check", "closes": false,
+            "items": [{"request": "R2", "title": "Letters"}]}});
+    l["requests"] = json!({"R1": r});
+    l["questions"] = json!({});
+    chat.came(
+        None,
+        Some(Read::of(&l, NOW).unwrap_or_else(|e| panic!("{}", e.why))),
+    );
+    assert!(super::asked::row_text(&chat, 120).contains("2 to answer"));
 }
 
 /// Of a part: the press is on the request, and the way back to the part.

@@ -939,9 +939,12 @@ impl<'a> Builder<'a> {
     /// Under the answer that can't be undone, once `enter` was pressed on it: that nothing went out yet.
     fn once_more(&mut self, key: &Key, picked: Option<usize>, spot: &Spot) {
         let asks = (self.page.sure.as_ref())
-            .is_some_and(|(it, _)| *key == Key::Asked(it.question) && it.picked == picked);
-        if asks {
-            let text = "Not sent yet, as it can't be undone: enter once more sends it.";
+            .filter(|(it, _)| *key == Key::Asked(it.question) && it.picked == picked);
+        if let Some((it, _)) = asks {
+            let text = match it.clicked {
+                true => "Not sent yet, as it can't be undone: click once more to send it.",
+                false => "Not sent yet, as it can't be undone: enter once more sends it.",
+            };
             self.text(text, 5, Style::new().fg(AMBER), Some(spot.clone()));
         }
     }

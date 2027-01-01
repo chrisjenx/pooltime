@@ -83,7 +83,7 @@ impl Builder<'_> {
         let r = &l.requests[&n];
         if self.page.is_settled(n) {
             let (says, _) = self.says_of(n, r, &s);
-            let mut left = match self.page.fine.contains_key(&n) {
+            let mut left = match self.page.words.fine.contains_key(&n) {
                 true => self.sign(&spot, "✓", green()),
                 false => self.sign(&spot, " ", grey()),
             };

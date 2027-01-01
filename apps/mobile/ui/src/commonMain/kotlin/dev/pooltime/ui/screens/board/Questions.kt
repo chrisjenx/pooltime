@@ -102,6 +102,9 @@ import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.math.roundToInt
 
 /** What a session with a board shows: the questions it keeps for its owner, or its conversation. */
@@ -294,11 +297,16 @@ internal fun QuestionBody(
             var given = 0
             snapshotFlow { scroll.viewportSize to scroll.value }.collect { (now, _) ->
                 val less = was - now
-                if (was != 0 && less > 0 && types) given += scroll.scrollBy(less.toFloat()).roundToInt()
-                else if (less < 0 && given > 0) {
-                    val back = minOf(-less, given)
-                    given -= back
-                    scroll.scrollBy((stood - back - scroll.value).toFloat())
+                try {
+                    if (was != 0 && less > 0 && types) given += scroll.scrollBy(less.toFloat()).roundToInt()
+                    else if (less < 0 && given > 0) {
+                        val back = minOf(-less, given)
+                        given -= back
+                        scroll.scrollBy((stood - back - scroll.value).toFloat())
+                    }
+                } catch (_: CancellationException) {
+                    // A finger on the text goes first; the next change of room is followed again.
+                    currentCoroutineContext().ensureActive()
                 }
                 was = now
                 stood = scroll.value

@@ -85,9 +85,10 @@ fn a_click_elsewhere_takes_it_back_too() {
     };
     let on = Spot::Choice(Key::Asked(4), 1);
     click(&mut p, on.clone());
-    p.has(SURE_OF_IT);
+    p.has("can't be undone: click once more to answer “Delete the 340");
+    p.has("Not sent yet, as it can't be undone: click once more to send it.");
     click(&mut p, Spot::Fold(Fold::Queued));
-    p.hasnt(SURE_OF_IT);
+    p.hasnt("click once more");
     click(&mut p, on.clone());
     assert!(sent(&mut p).is_empty());
     click(&mut p, on.clone());
@@ -143,6 +144,19 @@ fn a_held_down_enter_is_one() {
     p.quick(KeyCode::Enter);
     p.has("3 ✎ all of them");
     assert!(sent(&mut p).is_empty());
+    // With a draft in the field too, which doesn't go either.
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('4'));
+    p.write("not now");
+    p.app.lists.page.as_mut().unwrap().words.field.insert('x');
+    p.key(KeyCode::Enter);
+    assert_eq!(p.app.lists.held.len(), 1);
+    p.now += Duration::from_millis(400);
+    for _ in 0..20 {
+        assert_eq!(p.quick(KeyCode::Enter), Action::None);
+        p.now += Duration::from_millis(33);
+    }
+    assert_eq!(p.page().words.field.text, "x");
 
     // Nor does it open what it just answered again.
     let mut p = Page_::open(&day(), (104, 52));

@@ -1254,7 +1254,9 @@ impl Engine {
             Place::OwnMarkets => markets_to_shared(&raw)?,
             Place::Colors => {
                 let text = std::str::from_utf8(&raw).context("agent.toml is not UTF-8")?;
-                let cfg: toml::Table = toml::from_str(text).context("agent.toml")?;
+                let cfg: toml::Table = toml::from_str(text)
+                    .map_err(|e| crate::config::unquoted(text, &e))
+                    .context("agent.toml")?;
                 let colors: BTreeMap<String, String> = cfg
                     .get("colors")
                     .and_then(toml::Value::as_table)
@@ -2276,8 +2278,9 @@ impl Engine {
                     // No agent.toml: not an agent's folder; nothing to write into.
                     let Some(cur) = cur else { return Ok(None) };
                     let text = std::str::from_utf8(cur).context("agent.toml is not UTF-8")?;
-                    let mut cfg: super::config::AgentConfig =
-                        toml::from_str(text).context("agent.toml")?;
+                    let mut cfg: super::config::AgentConfig = toml::from_str(text)
+                        .map_err(|e| crate::config::unquoted(text, &e))
+                        .context("agent.toml")?;
                     if cfg.colors == colors {
                         return Ok(None);
                     }

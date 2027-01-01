@@ -449,6 +449,11 @@ impl App {
                 let n = self.reply_sent(&s, &text, &images);
                 self.reply_ended(n, Ended::Back(why), now);
             }
+            // They are still there.
+            Action::Remove(all) => {
+                let ids: Vec<_> = all.into_iter().map(|s| s.info.session_id).collect();
+                self.change_refused(&ids, why, now);
+            }
             _ => self.set_status(why, true, now),
         }
     }

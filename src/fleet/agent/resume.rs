@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::profiles::{ProfileCli, ProfileSet};
 use crate::fleet::claude::transcript::is_task_notification;
-use crate::fleet::claude::{actions::REPLY_QUEUED, board, lock, state};
+use crate::fleet::claude::{actions::REPLY_QUEUED, board, jobfiles, lock, state};
 use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState};
 use crate::util::now_ms;
 use ended::Ended;
@@ -176,6 +176,9 @@ pub struct Resume {
     /// The machine went down, not only its process.
     #[serde(default, skip_serializing_if = "no")]
     pub rebooted: bool,
+    /// The worktree it was in is gone: `was.cwd` is the folder it goes on in.
+    #[serde(default, skip_serializing_if = "no")]
+    pub elsewhere: bool,
     pub step: Step,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<Reason>,
@@ -970,21 +973,29 @@ impl Resumer {
         if stopped_since(p, &r).await? {
             return left(r, Reason::Stopped);
         }
-        match file.await.ok()? {
+        let recorded = match file.await.ok()? {
             (false, _) => return left(r, Reason::Removed),
             (true, None) => return left(r, Reason::Damaged),
             (_, Some(j)) if j.state.as_deref() == Some("stopped") => {
                 return left(r, Reason::Stopped);
             }
-            _ => {}
-        }
+            (_, Some(j)) => j.cwd,
+        };
         let (dir, job, keeper) = (p.dir.clone(), r.was.job.clone(), self.keeper.clone());
         let kept = move || board::is_there(&dir, &job) && keeper.is_some_and(|k| k.exists());
         if tokio::task::spawn_blocking(kept).await.ok()? {
             return left(r, Reason::Kept);
         }
         if !Path::new(&r.was.cwd).is_dir() {
-            return left(r, Reason::FolderGone);
+            // Its worktree was removed: it goes on in its project's folder. Where only a folder in the
+            // worktree was, it stays there with its work.
+            match recorded.as_deref().and_then(jobfiles::starts_in) {
+                Some(at) => {
+                    r.elsewhere = jobfiles::left_worktree(&r.was.cwd, at);
+                    r.was.cwd = at.to_owned();
+                }
+                None => return left(r, Reason::FolderGone),
+            }
         }
         let (row, running) = match p.cli.session_row(&r.session).await {
             Ok(found) => found,
@@ -1148,6 +1159,7 @@ impl Resumer {
                     again: r.heard,
                     spoken: talk.spoken || theirs,
                     ran_on: r.ran_on && !r.rebooted,
+                    elsewhere: r.elsewhere.then_some(r.was.cwd.as_str()),
                     what: r.was.what,
                     needs: r.was.needs.as_deref(),
                     lost: &lost,
@@ -1470,6 +1482,7 @@ fn wakes(s: &SessionInfo, was: Was, at: u64, known: Option<&Resume>, dir: &Path)
         down: at,
         up: now_ms(),
         rebooted: false,
+        elsewhere: false,
         step: Step::Waiting,
         why: None,
         detail: None,
@@ -1546,6 +1559,7 @@ fn judge(f: Found, listed: bool) -> Resume {
         down: f.down,
         up: f.up,
         rebooted: f.rebooted,
+        elsewhere: false,
         step: Step::Waiting,
         why: None,
         detail: None,

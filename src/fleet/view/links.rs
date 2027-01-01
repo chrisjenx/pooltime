@@ -156,7 +156,9 @@ pub const MAX_ORIGINS: usize = 128;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// Where listeners' ports are picked, at random so a port rarely comes back for another session.
-const PORTS: std::ops::RangeInclusive<u16> = 20000..=60000;
+/// Above those that tests keep for themselves (`tests/support/ports.rs`, `TunnelSessionTest.kt`): a view beside them, or in
+/// one of them, would take theirs now and then.
+const PORTS: std::ops::RangeInclusive<u16> = 32000..=60000;
 /// The soft open-files limit the view raises itself to ([`raise_open_files`]).
 const OPEN_FILES: u64 = 8192;
 /// Ports tried before giving up when they are all taken.
@@ -1136,8 +1138,16 @@ pub(super) fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)>
     let line = uri
         .get(cut..)
         .and_then(|f| f.strip_prefix(b"#L"))
+        // Of `#L12-L20` and `#L12C3` the line it starts on.
+        .and_then(|n| n.split(|b| !b.is_ascii_digit()).next())
         .and_then(|n| std::str::from_utf8(n).ok()?.parse().ok());
-    let (body, line) = (&uri[..cut], line);
+    let (body, line) = match line_suffix(&uri[..cut]) {
+        // `src/a.rs:12`, and `a.rs:12`, which is no address with a scheme.
+        (at, Some(n)) if uri[..at].contains(&b'/') || named_file(&uri[..at]) => {
+            (&uri[..at], line.or(Some(n)))
+        }
+        _ => (&uri[..cut], line),
+    };
     let path = if let Some(rest) = body.strip_prefix(b"file://") {
         decode(&rest[rest.iter().position(|&b| b == b'/')?..])?
     } else if has_scheme(body) || body.starts_with(b"//") || body.is_empty() {
@@ -1150,6 +1160,12 @@ pub(super) fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)>
         return None;
     };
     Some((normalize(&path), line))
+}
+
+/// Whether `name` ends as a file named without its folder may ([`NAMED_EXTS`]).
+fn named_file(name: &[u8]) -> bool {
+    let dot = name.iter().rposition(|&b| b == b'.').filter(|d| *d > 0);
+    dot.is_some_and(|d| named_ext(&name[d + 1..], false))
 }
 
 /// Whether paths can be from `cwd`: one that is whole, or in the home folder.
@@ -1638,6 +1654,7 @@ mod tests {
         let rt = tokio::runtime::Handle::current();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free_port = crate::test_ports::reserve();
+        assert!(!PORTS.contains(&free_port), "no test's own port");
         let mut picks = vec![free_port, taken.local_addr().unwrap().port()];
         // A port held on every address. Only on Linux: on macOS a listener on a non-loopback
         // address can raise the firewall's "accept incoming connections?" dialog.
@@ -1655,7 +1672,7 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
         for _ in 0..20 {
             let p = rand::rng().random_range(PORTS);
-            assert!((20000..=60000).contains(&p));
+            assert!((32000..=60000).contains(&p));
         }
     }
 

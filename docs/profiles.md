@@ -21,7 +21,7 @@ pooltime connect                    # list the profiles found and their state; c
 pooltime connect default            # ~/.claude
 pooltime connect claude-personal    # ~/.claude-personal
 pooltime connect --all              # every ~/.claude* profile found
-pooltime connect ~/work/claude-dir  # any settings directory, by path (contains a /)
+pooltime connect ~/work/claude-dir  # any directory with a settings.json, by path (contains a /)
 ```
 
 A bare word is always a profile id, never a path relative to the current directory. A profile's
@@ -151,7 +151,7 @@ pooltime models list        # what Claude Code sees
 ## Disconnect
 
 ```sh
-pooltime disconnect                  # every connected profile
+pooltime disconnect                  # every profile on this machine's pool (name one that uses a remote pool)
 pooltime disconnect claude-personal  # just this one
 ```
 

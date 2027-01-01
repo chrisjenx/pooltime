@@ -104,7 +104,26 @@ impl Fine {
     }
 }
 
+/// Numbers typed on a request, which were presses or may become words.
+#[derive(Clone, Debug)]
+pub(super) struct Began {
+    digits: String,
+    n: u64,
+    at: Instant,
+    /// The first one said that it is fine.
+    pressed: bool,
+}
+
 impl Fine {
+    /// Whether the server has yet to be asked, or to answer.
+    pub(super) fn pending(&self) -> bool {
+        match self.is {
+            Is::Going | Is::Back(None) => true,
+            Is::There(_) => self.undo,
+            Is::Back(Some(_)) => false,
+        }
+    }
+
     fn goes_back(&self) -> bool {
         self.undo || matches!(self.is, Is::Back(_))
     }
@@ -185,35 +204,38 @@ impl Page {
         self.missing == Some(n) || self.words.lacks.contains(&n)
     }
 
-    /// Whether a press isn't known to have arrived.
-    pub(super) fn presses(&self) -> bool {
-        let goes = |f: &Fine| matches!(f.is, Is::Going | Is::Back(None));
-        self.fine.values().any(goes)
-    }
-
-    /// `c` typed right after the number `digit` on request `n`. Where that was how words begin, what the
-    /// number did is undone and it is theirs to keep.
-    pub(super) fn began_to_say(
-        &mut self,
-        (digit, n, at): (char, u64, Instant),
-        c: char,
-        now: Instant,
-    ) -> Option<char> {
-        match digit {
-            '1' if c != '1' && within(Some(at), now, TYPES_ON) => {
-                if let Some(f) = self.fine.get_mut(&n) {
-                    f.undo = true;
-                }
-            }
-            // What is missing doesn't begin so.
-            '2' if " .:)".contains(c) && self.at == Spot::Tell(n) => {
-                self.missing = None;
-                self.at = Spot::Request(n);
-            }
-            _ => return None,
+    /// `c` typed right after numbers that were taken for presses on a request. Where that was how words
+    /// begin, what they did is undone, and all of it stands in the field. Whether `c` was for this.
+    pub(super) fn began_to_say(&mut self, mut b: Began, c: char, now: Instant) -> bool {
+        let asks = self.at == Spot::Tell(b.n) && self.missing == Some(b.n);
+        let soon = within(Some(b.at), now, TYPES_ON);
+        // What is missing doesn't begin so.
+        let after = " .:)".contains(c);
+        if !soon && !(asks && after) || !asks && self.at != Spot::Request(b.n) {
+            return false;
         }
-        self.note = None;
-        Some(digit)
+        if b.digits.ends_with(c) {
+            // Held down, or `11 orders`: what comes next says it.
+            b.digits.push(c);
+            b.at = now;
+            self.began = Some(b);
+            return true;
+        }
+        if b.digits.len() > 3 || asks && !after && !c.is_ascii_digit() {
+            return false;
+        }
+        if let Some(f) = self.words.fine.get_mut(&b.n).filter(|_| b.pressed) {
+            f.undo = true;
+        }
+        if asks {
+            self.missing = None;
+            self.at = Spot::Request(b.n);
+        }
+        (self.note, self.words.failed) = (None, None);
+        for d in b.digits.chars().chain([c]) {
+            self.words.field.insert(d);
+        }
+        true
     }
 
     /// The bottom line on a row that only wants their yes.
@@ -248,7 +270,7 @@ impl Page {
     /// they said what is missing.
     pub(super) fn is_settled(&self, n: u64) -> bool {
         let mut said = self.words.said.iter();
-        self.fine.contains_key(&n) || said.any(|s| s.missing && s.about == Some(n))
+        self.words.fine.contains_key(&n) || said.any(|s| s.missing && s.about == Some(n))
     }
 
     pub(super) fn can_press(&self, app: &App, n: u64) -> bool {
@@ -258,7 +280,7 @@ impl Page {
     /// The bottom line on a row that they said is fine.
     pub(super) fn undo_says(&self, app: &App, n: u64, short: bool) -> Vec<String> {
         let say = |long: &str, brief: &str| if short { brief } else { long }.to_owned();
-        let back = match self.fine.get(&n).is_some_and(Fine::goes_back) {
+        let back = match self.words.fine.get(&n).is_some_and(Fine::goes_back) {
             true => "it is being taken back".to_owned(),
             _ => "enter takes it back".to_owned(),
         };
@@ -311,27 +333,28 @@ impl Page {
     }
 }
 
-impl Page {
-    fn presses_due(&mut self, now: Instant) -> Vec<Ask> {
-        let list = &self.list;
-        let ask = |(n, f): (&u64, &mut Fine)| {
-            let (n, to, list) = (*n, f.to, list.clone());
-            match f.is {
-                Is::There(_) if f.undo => f.is = Is::Back(None),
-                Is::Going | Is::Back(None) if f.due.is_some_and(|due| due <= now) => {}
-                _ => return None,
-            }
-            f.due = None;
-            Some(match f.is {
-                Is::Back(_) => Ask::Back { list, n, to },
-                _ => Ask::Fine {
-                    list,
-                    n,
-                    shown: f.shown.clone(),
-                },
-            })
-        };
-        self.fine.iter_mut().filter_map(ask).collect()
+impl Fine {
+    /// What is to be asked of the server now about request `n` of `list`.
+    fn ask(&mut self, list: &str, n: u64, now: Instant) -> Option<Ask> {
+        match self.is {
+            Is::There(_) if self.undo => self.is = Is::Back(None),
+            Is::Going | Is::Back(None) if self.due.is_some_and(|due| due <= now) => {}
+            _ => return None,
+        }
+        self.due = None;
+        let list = list.to_owned();
+        Some(match self.is {
+            Is::Back(_) => Ask::Back {
+                list,
+                n,
+                to: self.to,
+            },
+            _ => Ask::Fine {
+                list,
+                n,
+                shown: self.shown.clone(),
+            },
+        })
     }
 }
 
@@ -346,9 +369,12 @@ impl App {
     }
 
     /// What a press does where the cursor is.
-    pub(super) fn offered(&self) -> Option<(u64, Offer)> {
+    pub(super) fn offered(&self) -> Option<(u64, Value)> {
         let n = self.lists.page.as_ref()?.on_request()?;
-        Some((n, self.offers(n)?))
+        self.offers(n)?;
+        let read = self.page_read()?;
+        let press = data::states(self, read, read.now).remove(&n)?.press?;
+        Some((n, press))
     }
 
     /// `1` or `2` on a request that only wants their yes. `None`: the key is not for that.
@@ -358,10 +384,17 @@ impl App {
             return None;
         }
         let n = p.on_request()?;
-        let began = p.began.replace((c, n, now));
-        if p.is_settled(n) && matches!(c, '1' | '2') {
-            // Held down it is the first one still.
-            p.began = began;
+        if !matches!(c, '1' | '2') {
+            return None;
+        }
+        let began = |pressed| Began {
+            digits: c.into(),
+            n,
+            at: now,
+            pressed,
+        };
+        if p.is_settled(n) {
+            p.began = Some(began(false));
             return Some(Action::None);
         }
         let state = data::states(self, self.page_read()?, self.page_read()?.now)
@@ -370,14 +403,15 @@ impl App {
         if !matches!(state, Some(State::Close | State::Pass)) {
             return None;
         }
-        match c {
-            '1' => Some(self.press_fine(n, now)),
-            '2' => {
+        let did = match c {
+            '1' => self.press_fine(n, now),
+            _ => {
                 self.say_missing(n, now);
-                Some(Action::None)
+                Action::None
             }
-            _ => None,
-        }
+        };
+        self.page().began = Some(began(did != Action::None));
+        Some(did)
     }
 
     /// Request `n` is fine.
@@ -423,7 +457,7 @@ impl App {
             due: None,
             tried: false,
         };
-        p.fine.insert(n, fine);
+        p.words.fine.insert(n, fine);
         (p.open, p.missing) = (None, None);
         // Also where it was scrolled out of sight.
         p.go(Spot::Request(n));
@@ -438,16 +472,29 @@ impl App {
     /// It is not fine after all. `None`: nothing was said of it here.
     pub(super) fn press_back(&mut self, n: u64, now: Instant) -> Option<Action> {
         let p = self.page();
-        p.fine.get_mut(&n)?.undo = true;
+        let f = p.words.fine.get_mut(&n)?;
+        if !f.undo && within(Some(f.at), now, TOO_SOON) {
+            // Questions are answered with a number and `enter`.
+            p.note("it is taken as your yes: enter again takes it back", now);
+            return Some(Action::None);
+        }
+        f.undo = true;
         // One that isn't there yet is taken back once it is.
-        let ask = p.presses_due(now).into_iter().next();
+        let ask = f.ask(&p.list, n, now);
         Some(ask.map_or(Action::None, |a| Action::Page(Do::Press(a))))
     }
 
     /// What is to be asked of the server now: what it didn't answer to, and to take back what has arrived.
+    /// Also of pages that were left.
     pub(in crate::fleet::view) fn presses_due(&mut self, now: Instant) -> Vec<Ask> {
-        let page = self.lists.page.as_mut();
-        page.map(|p| p.presses_due(now)).unwrap_or_default()
+        let open = self.lists.page.iter_mut();
+        let open = open.map(|p| (p.list.as_str(), &mut p.words));
+        let left = self.lists.words.iter_mut().map(|(l, w)| (l.as_str(), w));
+        let all = open.chain(left).flat_map(|(list, w)| {
+            let its = w.fine.iter_mut();
+            its.filter_map(move |(n, f)| f.ask(list, *n, now))
+        });
+        all.collect()
     }
 
     /// Ask what is missing at request `n`: what they write goes to the assistant as that.
@@ -474,8 +521,13 @@ impl App {
         let read = super::refused_as_read(&got);
         let why = got.as_ref().err().map(super::not_taken);
         let (Ask::Fine { list, n, .. } | Ask::Back { list, n, .. }) = ask;
-        let mut page = self.lists.page.as_mut().filter(|p| p.list == *list);
-        let mut fine = page.as_mut().and_then(|p| p.fine.get_mut(n));
+        let open = self.lists.page.as_mut().filter(|p| p.list == *list);
+        let shows = open.is_some();
+        let mut words = match open {
+            Some(p) => Some(&mut p.words),
+            None => self.lists.words.get_mut(list),
+        };
+        let mut fine = words.as_mut().and_then(|w| w.fine.get_mut(n));
         let text = match (ask, why) {
             (_, None) => None,
             // It may have arrived: it is asked again until the server says so.
@@ -510,20 +562,19 @@ impl App {
             }
             (f.due, f.tried) = (None, false);
         }
-        match page {
-            Some(p) => {
-                if let (Ask::Fine { .. }, Err(_)) = (ask, &got) {
-                    p.fine.remove(n);
-                }
-                if text.is_some() {
-                    p.words.failed = text;
-                }
+        if let Some(w) = words {
+            if let (Ask::Fine { .. }, Err(_)) = (ask, &got) {
+                w.fine.remove(n);
             }
-            None => {
-                if let Some(text) = text {
-                    self.set_status(text, true, now);
-                }
+            if !shows {
+                // Nobody sees its row.
+                w.fine.retain(|_, f| f.pending());
+            } else if text.is_some() {
+                w.failed.clone_from(&text);
             }
+        }
+        if let Some(text) = text.filter(|_| !shows) {
+            self.set_status(text, true, now);
         }
     }
 
@@ -535,8 +586,8 @@ impl App {
         let rev = p.read.as_ref().map_or(0, |r| r.rev);
         let here = p.on_request();
         let back = |f: &Fine| matches!(f.is, Is::Back(_));
-        let all: Vec<(u64, bool)> = p.fine.iter().map(|(n, f)| (*n, back(f))).collect();
-        p.fine.retain(|n, f| match f.is {
+        let all: Vec<(u64, bool)> = p.words.fine.iter().map(|(n, f)| (*n, back(f))).collect();
+        p.words.fine.retain(|n, f| match f.is {
             Is::Going | Is::Back(None) => true,
             Is::Back(Some(back)) => rev < back,
             Is::There(at) => {
@@ -545,7 +596,7 @@ impl App {
             }
         });
         // One that was taken back stays where it is.
-        let left = |(n, back): &(u64, bool)| !back && !p.fine.contains_key(n);
+        let left = |(n, back): &(u64, bool)| !back && !p.words.fine.contains_key(n);
         if !all.iter().any(left) {
             return;
         }

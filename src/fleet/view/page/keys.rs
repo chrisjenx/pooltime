@@ -137,9 +137,10 @@ impl Page {
             let what = label.or_else(|| it.words.as_deref().map(plain));
             let what = what.unwrap_or_default();
             let cut = |most| super::super::model::truncate(&what, most);
+            let key = if it.clicked { "click" } else { "enter" };
             return vec![match short {
-                true => "can't be undone: enter once more to send it".to_owned(),
-                false => format!("can't be undone: enter once more to answer “{}”", cut(60)),
+                true => format!("can't be undone: {key} once more to send it"),
+                false => format!("can't be undone: {key} once more to answer “{}”", cut(60)),
             }];
         }
         match self.typing() {
@@ -440,7 +441,7 @@ impl Page {
             }
             // Its row has left.
             Spot::Request(_) if self.index().is_none() => vec!["↑↓ to choose".into(), chat],
-            Spot::Request(n) if self.fine.contains_key(n) => self.undo_says(app, *n, short),
+            Spot::Request(n) if self.words.fine.contains_key(n) => self.undo_says(app, *n, short),
             Spot::Request(n)
                 if self.open == Some(Open::Request(*n)) && !self.can_press(app, *n) =>
             {
@@ -1116,13 +1117,8 @@ impl App {
                 };
             }
             KeyCode::Char(c) if !ctrl && !alt => {
-                if let Some(digit) = began
-                    .filter(|_| !typed)
-                    .and_then(|b| p.began_to_say(b, c, now))
-                {
-                    // It was no press, but how what they want to say begins: `1. fix the cart`.
-                    p.type_char(digit);
-                    p.type_char(c);
+                let began = began.filter(|_| !typed);
+                if began.clone().is_some_and(|b| p.began_to_say(b, c, now)) {
                     return Action::None;
                 }
                 if c == ' ' && !typed && self.page().space() {
@@ -1284,7 +1280,7 @@ impl App {
             true => Stroke::Repeat,
             false => Stroke::Enter,
         };
-        if p.stroke == Stroke::Repeat && !p.writes() {
+        if p.stroke == Stroke::Repeat {
             if let Spot::Question(k) = p.at.clone() {
                 if self.not_sent_after_all(&k, now) {
                     return Action::None;
@@ -1295,10 +1291,11 @@ impl App {
         let p = self.lists.page.as_ref().expect("a page is open");
         let done = match &p.at {
             Spot::Question(k) => !self.waits(k),
-            Spot::Request(n) => p.fine.contains_key(n),
+            Spot::Request(n) => p.words.fine.contains_key(n),
             _ => false,
         };
-        if again && done && !p.writes() {
+        let held_down = p.stroke == Stroke::Repeat;
+        if done && (held_down || again && !p.writes()) {
             return Action::None;
         }
         let p = self.page();

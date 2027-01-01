@@ -409,6 +409,8 @@ struct Words {
     limit: Input,
     /// What they changed and wrote on the page of a set-up.
     setup: setup::Draft,
+    /// The requests that were said to be fine here ([`press`]).
+    fine: BTreeMap<u64, press::Fine>,
     /// The requests of which what is written in `tell` is missing.
     lacks: HashSet<u64>,
     said: Vec<Said>,
@@ -480,8 +482,6 @@ struct Page {
     /// When they last did something here.
     keyed: Option<Instant>,
     dropping: Option<u64>,
-    /// The requests that were said to be fine here ([`press`]).
-    fine: BTreeMap<u64, press::Fine>,
     /// The request of which they say what is missing.
     missing: Option<u64>,
     /// An answer that can't be undone, with the question as it was shown: `enter` once more sends it.
@@ -489,8 +489,8 @@ struct Page {
     /// Whether that it asks for it was on the screen.
     sure_shown: bool,
     stroke: Stroke,
-    /// `1` or `2` was the last key, and for which request: it may begin what they want to say.
-    began: Option<(char, u64, Instant)>,
+    /// `1` or `2` was the last key: it may begin what they want to say.
+    began: Option<press::Began>,
     /// When what a press on the request under the cursor does became something else.
     other: Option<Instant>,
     /// When the last `enter` came.
@@ -582,7 +582,6 @@ impl Page {
             was_here: false,
             keyed: None,
             dropping: None,
-            fine: BTreeMap::new(),
             missing: None,
             sure: None,
             sure_shown: false,
@@ -814,6 +813,7 @@ impl App {
         let mut words = page.words;
         // Only its page waits for the list to say so itself.
         words.said.retain(|s| s.kept.is_none());
+        words.fine.retain(|_, f| f.pending());
         self.lists.words.insert(page.list.clone(), words);
         self.lists
             .held
@@ -1583,7 +1583,9 @@ impl App {
         if all.any(|w| w.said.iter().any(|s| s.kept.is_none()) || w.unsent()) {
             out.push("What you told your assistant may not have arrived: look at its list again.");
         }
-        if self.lists.page.as_ref().is_some_and(Page::presses) {
+        let open = self.lists.page.iter().map(|p| &p.words);
+        let mut all = self.lists.words.values().chain(open);
+        if all.any(|w| w.fine.values().any(press::Fine::pending)) {
             out.push("A request you said is fine, or took that back of, may not have changed: look at it again.");
         }
         out.into_iter().map(str::to_owned).collect()
@@ -1730,6 +1732,7 @@ impl Words {
         let setup = self.setup.is_empty();
         self.field.is_empty()
             && self.said.is_empty()
+            && self.fine.is_empty()
             && setup
             && !picked
             && all.all(Input::is_empty)

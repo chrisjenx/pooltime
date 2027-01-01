@@ -85,7 +85,7 @@ impl Builder<'_> {
                     state => state,
                 };
                 // What they said to be fine stays where it was for a moment.
-                let fine = self.page.fine.get(n);
+                let fine = self.page.words.fine.get(n);
                 let state = fine.map_or(state, |f| f.state);
                 let live = fine.map_or_else(|| live_since(&s), |f| f.since);
                 let last = u64::MAX;
@@ -291,7 +291,7 @@ impl Builder<'_> {
         let r = &self.read.whole.requests[&n];
         let s = self.stood(n);
         let title = plain(&r.title);
-        let fine = self.page.fine.contains_key(&n);
+        let fine = self.page.words.fine.contains_key(&n);
         let style = match fine {
             true => grey(),
             false => self.style(&spot, Style::new()),
@@ -332,7 +332,7 @@ impl Builder<'_> {
         let (wide, narrow) = (self.width >= WIDE, self.width < NARROW);
         let small = |text: String| vec![Span::styled(text, grey())];
         let white = |text: String| vec![Span::raw(text)];
-        if let Some(f) = self.page.fine.get(&n) {
+        if let Some(f) = self.page.words.fine.get(&n) {
             let (done, rest) = f.says(self.now);
             let says = vec![Span::styled(done, green()), Span::styled(rest, grey())];
             return (says, Vec::new());

@@ -25,6 +25,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
+import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FleetSession
@@ -495,6 +496,27 @@ class SetUpScreensTest {
         gone(SET_UP_OFFER)
         rule.onNodeWithText("Assistants").assertDoesNotExist()
         shown("Settings can show it again")
+    }
+
+    /** They wait on the page for it: no banner says over it that it is there. */
+    @Test
+    fun thePageOnTheScreenIsNoNews() {
+        server.push(with())
+        server.becomes("shop", list("""{"state":"reading","started_at":${now - 4 * minute}}"""))
+        AppForeground.set(true)
+        show()
+        tagged(settingUpTag("example/shop"))
+        rule.onNodeWithTag(settingUpTag("example/shop")).performClick()
+        tagged(SET_UP_PAGE)
+        rule.mainClock.autoAdvance = false
+        writes()
+        repeat(200) {
+            Thread.sleep(5)
+            rule.mainClock.advanceTimeBy(50)
+            assertEquals(0, rule.onAllNodes(hasText("needs you", substring = true) and hasAnyAncestor(hasTestTag(WAITING_CUE))).fetchSemanticsNodes().size)
+        }
+        rule.mainClock.autoAdvance = true
+        tagged(APPROVE)
     }
 
     /** From the notification. */
