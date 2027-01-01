@@ -220,6 +220,8 @@ private fun Main() {
     // Remote push: keep this device's token registered with the fleet server (inert without Firebase).
     val push = koinInject<dev.pooltime.core.push.PushRegistrar>()
     LaunchedEffect(push) { push.start() }
+    val inUse = koinInject<dev.pooltime.core.push.InUse>()
+    LaunchedEffect(inUse) { inUse.start() }
     LaunchedEffect(settings.notifications) { if (settings.notifications) askPermission() }
     // A tapped notification opens its session over the list (back returns to the list, D48).
     val openSession by DeepLinks.session.collectAsStateWithLifecycle()

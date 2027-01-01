@@ -31,9 +31,11 @@ import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.AlertsWith
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
@@ -337,6 +339,35 @@ class AssistantsTest {
         tagged(ASSISTANT_PAGE)
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         tagged(ANSWER_BUTTON)
+    }
+
+    /** An alert counts what sessions it looks after wait for: its page leads there. */
+    @Test
+    fun whatItsSessionsWaitForStandsUnderItsQuestions() {
+        val with = AlertsWith("shop", "shop-1", waits = true)
+        server.snapshot = snapshot.copy(
+            sessions = snapshot.sessions.map {
+                when (it.sessionId) {
+                    "cards" -> it.copy(state = SessionState.Blocked, needs = "approve Bash: git push origin cart-card", alertsWith = with.copy(since = ago(5 * minute)))
+                    "coupons" -> it.copy(needsYou = NeedsYou(what = "Plug in the test phone", since = ago(hour)), alertsWith = with.copy(since = ago(hour)))
+                    "shop-1" -> it.copy(alertsWith = with)
+                    else -> it
+                }
+            },
+        )
+        show()
+        open("shop")
+        shown("Wants to run a command")
+        rule.onNodeWithText("Plug in the test phone").assertIsDisplayed()
+        fun top(text: String) = rule.onNodeWithText(text).fetchSemanticsNode().boundsInRoot.top
+        val order = listOf("Build the cart card like this?", "Fix these three tickets now?", "Plug in the test phone", "Wants to run a command", "What you asked for")
+        assertEquals(order, order.sortedBy(::top))
+        // The one whose request it isn't stays out.
+        rule.onNodeWithText("Approve: run", substring = true).assertDoesNotExist()
+        shot("others-light")
+        rule.onNodeWithText("Wants to run a command").performClick()
+        gone(ASSISTANT_PAGE)
+        rule.onAllNodesWithText("cart cards").fetchSemanticsNodes().isNotEmpty().let(::assertTrue)
     }
 
     @Test

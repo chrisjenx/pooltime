@@ -440,6 +440,9 @@ listed again below, and the counts take one with questions as waiting for you.
   on the phone and goes out when the connection is back. An answer goes only to the question as you saw it: when that has changed
   meanwhile, it comes back and says so. Words typed for a question that is no longer asked move into the field for its assistant.
 
+Under its questions stands what the sessions it looks after wait for that only you can settle: *Wants to run a command*, a question dialog, a
+flag. A tap opens that session. The phone [alerts once](push.md#one-alert-for-an-assistant) for all of it, and the alert opens this page.
+
 What other sessions ask by themselves, and their approvals, stay under **Needs input**. What an assistant came across by
 itself, how much it decides later on, and its scripts are in `pooltime view` only. On a wide window the page stands beside the open question or the chat.
 

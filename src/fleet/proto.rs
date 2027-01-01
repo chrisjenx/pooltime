@@ -1026,8 +1026,8 @@ pub struct SessionInfo {
     /// of the session's agent blocks it then. As with `shell_waits`, not sent on to views.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_shell: bool,
-    /// Its tag is left out as it waits for its owner, whose it is as long as its assistant is paused:
-    /// news for them, also where it waited before. Within the server only.
+    /// It waits for its owner, as its assistant is paused or was stopped: news for them, also where it
+    /// waited before. Within the server only.
     #[serde(skip)]
     pub handed_over: bool,
     /// Whether it set a schedule or wake-up that it hasn't cancelled (one that fired already may
@@ -1050,6 +1050,11 @@ pub struct SessionInfo {
     /// agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job: Option<Job>,
+    /// An assistant looks after it, or it is that assistant: its owner hears of what it waits for in the
+    /// one alert for all that is open there, so it sends none itself. The server's to say: what an agent
+    /// reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alerts_with: Option<AlertsWith>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -1076,6 +1081,23 @@ pub struct Job {
     pub request: String,
     /// Its title.
     pub title: String,
+}
+
+/// Whose alert tells of what a session waits for ([`SessionInfo::alerts_with`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertsWith {
+    /// The assistant's list, by its id.
+    pub list: String,
+    /// The assistant's session.
+    pub session: String,
+    /// It waits for something now that only its owner can settle, which is among what is open there; or it
+    /// is the assistant, and a question of its list is open.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
+    /// Since when that session waits for it (Unix ms). `None`: nobody saw it begin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
 }
 
 /// Without the title: what is on a list is never logged.
@@ -1175,6 +1197,7 @@ impl Default for SessionInfo {
             compacted_at: None,
             runs_at: None,
             job: None,
+            alerts_with: None,
             pid: None,
             background: Default::default(),
             extra: serde_json::Map::new(),
@@ -2011,6 +2034,9 @@ pub mod server_capability {
     pub const REPLY_AFTER: &str = "reply_after";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
+    /// Has the phone app say that it is open on its screen (`POST /fleet/v1/presence` with `app`): only
+    /// assistants' alerts wait for that. An older server takes it for a view, and holds back all.
+    pub const APP_PRESENCE: &str = "app_presence";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
     pub const UPLOADS: &str = "uploads";
     /// Places by project weight and lists weights and suggestions (`/fleet/v1/weights`).

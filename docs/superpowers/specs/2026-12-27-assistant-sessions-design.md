@@ -507,7 +507,12 @@ write to it. With that the three points of #453 are settled: own words are the l
 field for the assistant. What sessions ask by themselves, and their approvals, stay under *Needs input*, as in the approved picture.
 
 **Left:** changes of what an assistant decides and its scripts on the phone (pictures 14 and 21 of the list's page), what happened since the owner was last
-there, and set-up (#658). Later: a chat without the steps, a push for each question.
+there, and set-up (#658). Later: a chat without the steps.
+
+**The alert** (#798): the phone tells once of what waits at an assistant, its own questions and what only the owner can settle for the
+sessions it looks after, and those alert no more themselves ([push.md](../../push.md#one-alert-for-an-assistant)). Decided: no reminders, as a new question alerts again; the
+phone app in use counts as looking; the sessions' own dialogs stand on the assistant's page in the app, so that the alert leads to all it counts; what the
+assistant proposes to change doesn't alert.
 
 ### Starting again
 

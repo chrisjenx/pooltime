@@ -754,9 +754,10 @@ async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
 }
 
 /// While it is paused nobody but the owner answers its sessions: one that asks is among theirs and is
-/// pushed, and only as long as it waits. Turned off, all of them are theirs.
+/// pushed, and only as long as it waits. Turned off, all of them are theirs, and what one still asks is pushed.
 #[tokio::test]
 async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
+    use crate::fleet::server::lists::asking::see;
     use crate::fleet::server::push::watch::Detector;
     let rig = Rig::new().await;
     let (id, s) = rig.approved().await;
@@ -833,9 +834,18 @@ async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
     let said = (&asks["open"], &asks["changes"], &asks["first"]);
     assert_eq!(said, (&json!(1), &json!(0), &json!("Which first?")));
     assert!(asks["since"].as_u64().is_some_and(|t| t > 0), "{asks}");
+    // The assistant's alert spoke for it until then, so it says now itself what it waits for.
+    is(SessionState::Blocked);
+    see(&rig.state).await;
+    assert_eq!(pushed(), 0);
     rig.turn(&id, "off").await;
+    is(SessionState::Blocked);
+    // However often the lists were looked at before the push looks.
+    see(&rig.state).await;
+    see(&rig.state).await;
     assert!(!tagged());
-    assert_eq!(pushed(), 0, "theirs as by their own hand");
+    assert_eq!(pushed(), 1, "nobody else tells of it");
+    assert_eq!(pushed(), 0, "once");
     assert_eq!(in_short().await.get("sessions"), None);
 }
 

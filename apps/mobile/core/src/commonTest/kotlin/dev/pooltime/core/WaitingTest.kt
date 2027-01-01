@@ -525,6 +525,60 @@ class WaitingNotificationsTest {
     }
 
     @Test
+    fun what_one_waits_for_is_said_in_plain_words() {
+        fun says(needs: String?, s: (FleetSession) -> FleetSession = { it }) = dev.pooltime.core.notify.waitsFor(s(s("a", SessionState.Blocked).copy(needs = needs)))
+        assertEquals("Wants to run a command", says("approve Bash: git push origin main"))
+        assertEquals("Wants to use mcp__shop__buy", says("approve mcp__shop__buy"))
+        assertEquals("Asks for your permission", says(null) { it.copy(waitingFor = "permission") })
+        assertEquals("Has a plan for you to approve", says("approve ExitPlanMode"))
+        assertEquals("Which colour? (Red · Blue)", says("answer: Which colour? (Red · Blue)"))
+        assertEquals("Plug in the test phone", says(null) { it.copy(state = SessionState.Working, needsYou = dev.pooltime.core.proto.NeedsYou(what = "Plug in the test phone")) })
+        assertEquals("2 questions", says(null) { it.copy(state = SessionState.Working, board = dev.pooltime.core.board.BoardInfo("shop", 2, "v2", "/home/user/board.json", live = true)) })
+        assertEquals("Waits for your answer", says(null))
+    }
+
+    /** What one waits for that an assistant looks after, the server's push for the assistant tells of: no notification, no banner, and that one stays. */
+    @Test
+    fun what_an_assistant_looks_after_alerts_nobody_here() = kotlinx.coroutines.test.runTest {
+        fun of(s: FleetSession, waits: Boolean) = s.copy(alertsWith = dev.pooltime.core.proto.AlertsWith("shop", "lead", waits))
+        for (foreground in listOf(false, true)) {
+            val (states, _, rw) = setup(foreground)
+            val (rec, w) = rw
+            val cues = mutableListOf<String>()
+            backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) { w.inApp.collect { cues += it.sessionId } }
+            fun next(vararg s: FleetSession) {
+                states.value = live(*s)
+                testScheduler.runCurrent()
+            }
+            val rests = of(s("lead", SessionState.Done), false)
+            next(rests, of(s("a", SessionState.Working), false), s("b", SessionState.Working))
+            next(rests, of(s("a", SessionState.Blocked), true), s("b", SessionState.Blocked))
+            assertEquals(listOf("b"), rec.posted + cues)
+            // "b" told of its question itself; then the assistant takes it on.
+            next(rests, of(s("a", SessionState.Blocked), true), of(s("b", SessionState.Blocked), true))
+            assertEquals(emptyList(), rec.cleared)
+            next(rests, of(s("a", SessionState.Working), false), of(s("b", SessionState.Working), false))
+            assertEquals(listOf("b"), rec.posted + cues)
+        }
+    }
+
+    /** The sweep on return leaves the assistant's notification while anything it tells of is open. */
+    @Test
+    fun the_assistants_notification_stays_while_it_has_a_question() = kotlinx.coroutines.test.runTest {
+        fun lead(waits: Boolean) = s("lead", SessionState.Done).copy(alertsWith = dev.pooltime.core.proto.AlertsWith("shop", "lead", waits))
+        val (states, fg, rw) = setup(foreground = false)
+        for ((waits, kept) in listOf(true to setOf("lead"), false to emptySet())) {
+            fg.value = false
+            testScheduler.runCurrent()
+            fg.value = true
+            testScheduler.runCurrent()
+            states.value = live(lead(waits))
+            testScheduler.runCurrent()
+            assertEquals(kept, rw.first.kept.last())
+        }
+    }
+
+    @Test
     fun coming_to_the_foreground_clears_what_no_longer_waits() = kotlinx.coroutines.test.runTest {
         val (states, fg, rw) = setup(foreground = false)
         val (rec, _) = rw

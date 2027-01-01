@@ -4,7 +4,9 @@ import dev.pooltime.core.board.boardAsks
 import dev.pooltime.core.board.boardLine
 import dev.pooltime.core.board.questionsOf
 import dev.pooltime.core.prompt.atPrompt
+import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.toolOf
+import dev.pooltime.core.prompt.wantsTo
 import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.NeedsYou
@@ -182,7 +184,8 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
         val started = mutableListOf<WaitingAlert>()
         for (s in snap.sessions) {
             val was = before?.get(s.sessionId)
-            val alerts = s.automated == null
+            // What one waits for that an assistant looks after, the assistant's alert tells of (the server's push).
+            val alerts = s.automated == null && s.alertsWith == null
             val had = was?.board
             val open = questionsOf(s)
             val onBoard = boardAsks(s) > 0
@@ -236,7 +239,7 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
             if (s.sessionId in now) continue
             val was = before?.get(s.sessionId)?.takeIf { at - it.at < FORGET_AFTER_MS }
             now[s.sessionId] = Wait(
-                false, flagsOf(s, before?.get(s.sessionId)), was?.flagUp, s.automated == null, was?.board,
+                false, flagsOf(s, before?.get(s.sessionId)), was?.flagUp, s.automated == null && s.alertsWith == null, was?.board,
                 open = questionsOf(s) > 0, told = was?.told, at = was?.at ?: at,
             )
         }
@@ -287,7 +290,7 @@ class NewsWatcher {
             val news = s.news ?: continue
             if (news.at <= (before?.get(s.sessionId) ?: -1)) continue
             now[s.sessionId] = news.at
-            if (before != null && !news.seen && s.automated == null && news.text.isNotBlank()) {
+            if (before != null && !news.seen && s.automated == null && s.alertsWith.let { it == null || it.session == s.sessionId } && news.text.isNotBlank()) {
                 told += NewsAlert(s.sessionId, nameOf(s), news.text, news.at)
             }
         }
@@ -332,6 +335,16 @@ fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null, boa
         profile = s.profileLabel.takeIf { group != DEFAULT_GROUP },
         what = flag?.what ?: questions,
     )
+}
+
+/** What [s] waits for, in a line that says it without the session's name; of a permission prompt only what kind of thing it is to do. */
+fun waitsFor(s: FleetSession): String {
+    val tool = s.needs?.let(::toolOf)
+    return when {
+        atPrompt(s) -> tool?.let { "Wants to ${straight(wantsTo(it))}" } ?: "Asks for your permission"
+        asks(s) && tool.orEmpty().contains("plan", ignoreCase = true) -> "Has a plan for you to approve"
+        else -> s.needsYou?.what ?: s.needs?.takeIf { asks(s) }?.trim()?.removePrefix("answer:")?.trim()?.ifEmpty { null } ?: boardLine(s) ?: "Waits for your answer"
+    }
 }
 
 /**
@@ -416,11 +429,12 @@ class WaitingNotifications(
                         val snap = sig.snapshot
                         val (started, ended) = watcher.next(snap)
                         val news = newsWatcher.next(snap)
-                        ended.forEach(notifier::clear)
+                        val spokenFor = spokenFor(snap)
+                        ended.filter { it !in spokenFor }.forEach(notifier::clear)
                         val shown = foreground.value
                         if (shown && sweep) {
                             sweep = false
-                            notifier.clearAllBut(watcher.waiting)
+                            notifier.clearAllBut(watcher.waiting + spokenFor)
                         }
                         if (!notificationsOn()) return@collect
                         val fresh = started.filter { it.sessionId != viewing }
@@ -437,6 +451,10 @@ class WaitingNotifications(
             }
         }
     }
+
+    /** The sessions whose notification stays though they alert of nothing themselves: what they told of before an assistant took them on, and that assistant's. */
+    private fun spokenFor(snap: Snapshot): Set<String> =
+        (snap.sessions + snap.offlineSessions).filter { it.alertsWith?.waits == true }.flatMapTo(HashSet()) { listOf(it.sessionId, it.alertsWith!!.session) }
 
     private sealed interface Signal {
         data class Foreground(val on: Boolean) : Signal

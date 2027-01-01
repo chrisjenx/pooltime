@@ -53,7 +53,7 @@ pub fn needs_input(s: &FleetSession) -> bool {
 }
 
 /// Whether questions for its owner are open on its own live board.
-fn on_board(s: &FleetSession) -> bool {
+pub fn on_board(s: &FleetSession) -> bool {
     (s.info.board.as_ref()).is_some_and(|b| b.live && b.waiting > 0)
 }
 
@@ -227,6 +227,8 @@ struct Seen {
     peer_turn: bool,
     /// Another session answered for it: it was tagged automated.
     automated: bool,
+    /// An assistant's alert spoke for it ([`SessionInfo::alerts_with`]).
+    assisted: bool,
     /// The flag it shows, last, after a shell's that the agent's own covers: that one shows again
     /// once the agent's is settled. Empty without a flag.
     flags: Vec<Known>,
@@ -276,10 +278,14 @@ impl Detector {
             let mut before = self.known.get(&s.info.session_id).cloned();
             // Its assistant was to answer it until now, so what it waits for is news: but for what a push
             // told of already, as its tag also comes and goes with the boards that have its question.
-            if let Some(b) = before
-                .as_mut()
-                .filter(|b| b.automated && s.info.handed_over)
-            {
+            // So is what it waits for since its assistant no longer looks after it: but for a question in its
+            // text, which that was told of, unless it was paused or stopped before it could answer.
+            let own_now =
+                before.as_ref().is_some_and(|b| b.assisted) && s.info.alerts_with.is_none();
+            if let Some(b) = before.as_mut().filter(|b| {
+                let theirs = (b.automated || own_now) && s.info.handed_over;
+                theirs || (own_now && !covers::read_in_text(&s.info))
+            }) {
                 (b.waiting, b.own, b.blocks) = (false, false, None);
                 b.board = b.board.take().filter(|a| a.told);
                 b.flags.clear();
@@ -457,6 +463,7 @@ impl Detector {
                 busy,
                 peer_turn,
                 automated: s.info.automated.is_some(),
+                assisted: s.info.alerts_with.is_some(),
                 flags,
                 blocks,
                 at: now,
@@ -464,6 +471,24 @@ impl Detector {
             self.known.insert(s.info.session_id.clone(), seen);
             // Followed all the same, so untagging one that waits is no news.
             if s.info.automated.is_some() {
+                continue;
+            }
+            let finished = matches!(s.info.state, SessionState::Done | SessionState::Failed)
+                && !busy
+                && before.is_some_and(|b| b.busy)
+                && !wakes_again(s)
+                // It would take the place of the push for its board.
+                && !on_board
+                // It would take the place of the flag's push on the phone.
+                && s.info.needs_you.as_ref().is_none_or(|f| f.ended)
+                // Sessions chatting would buzz the phone each exchange; only a turn a peer
+                // started stays quiet.
+                && !before.is_some_and(|b| b.peer_turn);
+            // The assistant's alert tells of all it waits for. Only the assistant itself says that it is done.
+            if let Some(with) = &s.info.alerts_with {
+                if known_machine && finished && with.session == s.info.session_id {
+                    out.push(transition(s, PushEvent::Finished));
+                }
                 continue;
             }
             if board_away {
@@ -512,18 +537,7 @@ impl Detector {
                 });
             } else if asks {
                 out.push(transition(s, PushEvent::NeedsInput));
-            } else if matches!(s.info.state, SessionState::Done | SessionState::Failed)
-                && !busy
-                && before.is_some_and(|b| b.busy)
-                && !wakes_again(s)
-                // It would take the place of the push for its board.
-                && !on_board
-                // It would take the place of the flag's push on the phone.
-                && s.info.needs_you.as_ref().is_none_or(|f| f.ended)
-                // Sessions chatting would buzz the phone each exchange; only a turn a peer
-                // started stays quiet.
-                && !before.is_some_and(|b| b.peer_turn)
-            {
+            } else if finished {
                 out.push(transition(s, PushEvent::Finished));
             }
         }
@@ -553,6 +567,14 @@ impl Detector {
                 k.told = true;
             }
         }
+    }
+
+    /// Whether a push told the owner of what session `session` asks now.
+    pub fn knows(&self, session: &str) -> bool {
+        self.known.get(session).is_some_and(|s| {
+            let board = s.board.as_ref().is_some_and(|b| b.live && b.told);
+            s.question.as_ref().map_or(board, |(_, told)| *told)
+        })
     }
 
     /// A push told the owner that session `session` asks them something. Counts for the question

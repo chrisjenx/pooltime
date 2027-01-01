@@ -76,6 +76,8 @@ import dev.pooltime.core.lists.Place
 import dev.pooltime.core.lists.Told
 import dev.pooltime.core.lists.Wanted
 import dev.pooltime.core.markdown.withoutMarks
+import dev.pooltime.core.notify.waitsFor
+import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.vm.AssistantUi
 import dev.pooltime.core.vm.AssistantViewModel
@@ -133,6 +135,8 @@ internal fun AssistantPage(ui: AssistantUi, onSelect: (String) -> Unit, onAbout:
                 HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant)
             }
         }
+        // Each in its session: a dialog or an approval is answered where the rest of it can be read.
+        items(ui.others, key = { "other:${it.sessionId}" }) { OtherRow(it, now) { onOpenSession(it.sessionId) } }
         if (l.unread > 0) item(key = "unread") { UnreadLine(l.unread, onOpenChat) }
         if (stages.isEmpty() && waiting.isEmpty() && over.isEmpty()) {
             item(key = "nothing") {
@@ -142,7 +146,7 @@ internal fun AssistantPage(ui: AssistantUi, onSelect: (String) -> Unit, onAbout:
         }
         item(key = "asked") {
             Text(
-                "What you asked for", Modifier.padding(horizontal = Spacing.edge).padding(top = if (ui.own.isEmpty()) Spacing.s else Spacing.l, bottom = Spacing.xs).semantics { heading() },
+                "What you asked for", Modifier.padding(horizontal = Spacing.edge).padding(top = if (ui.own.isEmpty() && ui.others.isEmpty()) Spacing.s else Spacing.l, bottom = Spacing.xs).semantics { heading() },
                 style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
             )
         }
@@ -181,6 +185,25 @@ private fun AskRow(item: BoardItem, now: Long, onClick: () -> Unit) {
                 item.answer?.why?.let { Text("Not sent: $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) }
             }
             Age(age(now, item.question?.at))
+        }
+        HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant)
+    }
+}
+
+/** What a session the assistant looks after waits for, which only its owner can settle there. */
+@Composable
+private fun OtherRow(s: FleetSession, now: Long, onClick: () -> Unit) {
+    val line = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
+    val asks = remember(s) { withoutMarks(waitsFor(s)) }
+    Column(Modifier.clickable(role = Role.Button, onClick = onClick)) {
+        Row(Modifier.padding(horizontal = Spacing.edge, vertical = 12.dp)) {
+            Box(Modifier.padding(top = ((line - 12.dp) / 2).coerceAtLeast(0.dp)).size(12.dp).clip(CircleShape).background(LocalStatusColors.current.needsInput))
+            Spacer(Modifier.width(Spacing.m))
+            Column(Modifier.weight(1f)) {
+                Text(asks, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text("Opens " + if (s.name.isBlank()) "its session" else "the session ${s.name}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Age(age(now, s.alertsWith?.since))
         }
         HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant)
     }
