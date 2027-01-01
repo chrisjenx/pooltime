@@ -922,11 +922,8 @@ async fn why_there_is_no_answer_is_said_in_plain_words() {
         let sent = sent.timeout(Duration::from_millis(300)).send().await;
         in_words(&sent.context("reach the fleet server").unwrap_err())
     };
-    // Bound, and never listened on: nothing else can take the port meanwhile.
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let port = closed.local_addr().unwrap().port();
-    assert_eq!(ask(port).await, "the fleet server can't be reached");
+    // Nothing can listen on port 0.
+    assert_eq!(ask(0).await, "the fleet server can't be reached");
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = silent.local_addr().unwrap().port();
     assert_eq!(ask(port).await, "the fleet server didn't answer in time");

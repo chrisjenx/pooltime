@@ -1096,6 +1096,12 @@ impl App {
         }
         self.keep_starting(Instant::now());
         self.flags_seen(Instant::now());
+        // The names to go back to are those the fleet has now.
+        for s in &self.snap.sessions {
+            if let Some(had) = self.pending.renamed.get_mut(&s.info.session_id) {
+                had.clone_from(&s.info.name);
+            }
+        }
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();

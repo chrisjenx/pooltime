@@ -2552,7 +2552,7 @@ mod tests {
             &HashSet::new(),
             |_| false,
         );
-        assert_eq!(names(&s, &e), ["# Pinned", "p", "# ", "q"]);
+        assert_eq!(names(&s, &e), ["# Pinned", "p", "# no project", "q"]);
     }
 
     #[test]

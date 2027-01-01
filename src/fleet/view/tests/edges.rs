@@ -398,3 +398,24 @@ fn ctrl_c_closes_the_move_picker() {
     assert!(a.move_pick.is_none());
     assert_eq!(status(&a, now), "");
 }
+
+#[test]
+fn a_name_goes_back_to_the_one_the_fleet_has() {
+    let (mut a, now) = (app(), Instant::now());
+    let id = "laptop-api refactor";
+    a.select(&RowId::session(id));
+    let mut listed = a.snap.clone();
+    for name in ["one", "two"] {
+        a.handle_key(ctrl('r'), now);
+        a.handle_key(ctrl('u'), now);
+        typed(&mut a, name, now);
+        a.handle_key(key(KeyCode::Enter), now);
+    }
+    // The fleet took the first and lists it, then refuses the second.
+    let s = &mut listed.sessions;
+    let s = s.iter_mut().find(|s| s.info.session_id == id).unwrap();
+    s.info.name = "one".into();
+    a.set_snapshot(listed);
+    a.change_failed(id);
+    assert!(names(&a).contains(&"one".to_owned()), "{:?}", names(&a));
+}

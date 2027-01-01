@@ -1947,7 +1947,9 @@ fn pump(
             }
         }
         out.top_due(now)?;
-        let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
+        // Not while an attach got back is still out of sight: those are dropped.
+        let sending = pasting.as_ref().is_some_and(PasteNote::sending);
+        let hold_keys = sending && !unlinked && !reattach;
         if fds[0].revents != 0 {
             let mut n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if let Some(top) = out.top.as_mut().filter(|_| n > 0) {
@@ -4624,14 +4626,16 @@ mod tests {
     fn a_lost_link_keeps_the_image_and_drops_the_keys_behind_it() {
         let dir = tempfile::tempdir().unwrap();
         let (go, got) = (dir.path().join("go"), dir.path().join("got"));
-        let back = dir.path().join("back");
+        let (back, show) = (dir.path().join("back"), dir.path().join("show"));
         let image = String::from_utf8(pasted_path("/tmp/x/a.png").to_vec()).unwrap();
         let r = rule(80);
         let script = format!(
             "stty raw -echo; echo READY; {go}; {lost}; {wait_back}; \
-             {is_back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
+             {is_back}; {wait_show}; \
+             printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
              head -c {n} > {got}; sleep 0.2",
             n = image.len() + 3,
+            wait_show = wait_for(&show),
             lost = mark_printf("lost;mini-1"),
             is_back = mark_printf("back"),
             go = wait_for(&go),
@@ -4665,9 +4669,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         std::fs::write(&go, "").unwrap();
         wait_until(|| text_of(&out).contains("reconnecting to mini-1…"));
-        tx.send(Ok("/tmp/x/a.png".into())).ok();
         std::fs::write(&back, "").unwrap();
+        wait_until(|| text_of(&out).contains("reattaching on mini-1"));
+        write_all_fd(input.w.as_raw_fd(), b"yes\r").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&show, "").unwrap();
         wait_until(|| text_of(&out).contains("NEW"));
+        tx.send(Ok("/tmp/x/a.png".into())).ok();
         write_all_fd(input.w.as_raw_fd(), b"abc").unwrap();
         assert_eq!(wait_for_file(&got), format!("{image}abc"));
         assert!(matches!(joined(h).unwrap(), End::Exited(_)));

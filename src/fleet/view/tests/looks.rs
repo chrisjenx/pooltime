@@ -149,7 +149,10 @@ fn one_of_a_thing_is_not_called_several() {
     };
     let text = with(1, share.clone());
     assert!(text.contains("1 worktree ("), "{text}");
-    assert!(text.contains("· 1 file "), "{text}");
+    assert!(
+        text.lines().any(|l| l.trim_end().ends_with("· 1 file")),
+        "{text}"
+    );
     let folders = ShareStatus {
         server: false,
         dir: "/share".into(),

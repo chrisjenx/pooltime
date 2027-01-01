@@ -321,7 +321,7 @@ fn idle_is_said_once() {
     named(&mut snap, "analytics spike").pinned = false;
     named(&mut snap, "price rounding").news = news(BUILD, false);
     a.set_snapshot(snap);
-    assert!(row(&a, "analytics spike", 120)[0].contains("  Idle · idle  "));
+    assert!(row(&a, "analytics spike", 120)[0].contains("  Idle  "));
     let folder = row(&a, "price rounding", 120).join("\n");
     let want = format!("Working · waiting on 1 background shell · {BUILD}");
     assert!(folder.contains(&want[..60]), "{folder}");
