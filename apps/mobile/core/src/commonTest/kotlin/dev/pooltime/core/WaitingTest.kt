@@ -465,7 +465,7 @@ class SessionLinkTest {
 
 class WaitingNotificationsTest {
     private fun s(id: String, state: SessionState) = FleetSession(machine = "mini-1", sessionId = id, name = "fix $id", state = state)
-    private fun live(vararg s: FleetSession) = dev.pooltime.core.repo.SessionsState(snapshot = Snapshot(sessions = s.toList()))
+    private fun live(vararg s: FleetSession) = dev.pooltime.core.repo.SessionsState(snapshot = Snapshot(sessions = s.toList(), serverCapabilities = listOf(dev.pooltime.core.proto.ServerCapability.APP_PRESENCE)))
 
     private class Recorder : dev.pooltime.core.notify.Notifier {
         val posted = mutableListOf<String>()
@@ -486,11 +486,11 @@ class WaitingNotificationsTest {
         }
     }
 
-    private fun kotlinx.coroutines.test.TestScope.setup(foreground: Boolean, on: Boolean = true): Triple<kotlinx.coroutines.flow.MutableStateFlow<dev.pooltime.core.repo.SessionsState>, kotlinx.coroutines.flow.MutableStateFlow<Boolean>, Pair<Recorder, dev.pooltime.core.notify.WaitingNotifications>> {
+    private fun kotlinx.coroutines.test.TestScope.setup(foreground: Boolean, on: Boolean = true, registered: Boolean = true): Triple<kotlinx.coroutines.flow.MutableStateFlow<dev.pooltime.core.repo.SessionsState>, kotlinx.coroutines.flow.MutableStateFlow<Boolean>, Pair<Recorder, dev.pooltime.core.notify.WaitingNotifications>> {
         val states = kotlinx.coroutines.flow.MutableStateFlow(dev.pooltime.core.repo.SessionsState())
         val fg = kotlinx.coroutines.flow.MutableStateFlow(foreground)
         val rec = Recorder()
-        val w = dev.pooltime.core.notify.WaitingNotifications(states, { on }, rec, backgroundScope, fg)
+        val w = dev.pooltime.core.notify.WaitingNotifications(states, { on }, rec, backgroundScope, fg) { registered }
         w.start()
         return Triple(states, fg, rec to w)
     }
@@ -533,6 +533,11 @@ class WaitingNotificationsTest {
         assertEquals("Has a plan for you to approve", says("approve ExitPlanMode"))
         assertEquals("Which colour? (Red · Blue)", says("answer: Which colour? (Red · Blue)"))
         assertEquals("Plug in the test phone", says(null) { it.copy(state = SessionState.Working, needsYou = dev.pooltime.core.proto.NeedsYou(what = "Plug in the test phone")) })
+        // What it stands at goes before its flag, and that before what it only wrote.
+        val flagged = { f: FleetSession -> f.copy(needsYou = dev.pooltime.core.proto.NeedsYou(what = "Plug in the test phone")) }
+        assertEquals("Wants to run a command (and 1 more)", says("approve Bash: ls") { flagged(it).copy(promptHooks = listOf("p1", "p2")) })
+        assertEquals("Which colour?", says("answer: Which colour?", flagged))
+        assertEquals("Plug in the test phone", says("Shall I go on?", flagged))
         assertEquals("2 questions", says(null) { it.copy(state = SessionState.Working, board = dev.pooltime.core.board.BoardInfo("shop", 2, "v2", "/home/user/board.json", live = true)) })
         assertEquals("Waits for your answer", says(null))
     }
@@ -559,6 +564,20 @@ class WaitingNotificationsTest {
             assertEquals(emptyList(), rec.cleared)
             next(rests, of(s("a", SessionState.Working), false), of(s("b", SessionState.Working), false))
             assertEquals(listOf("b"), rec.posted + cues)
+        }
+    }
+
+    /** Where no push comes, the app tells of it as of any other session. */
+    @Test
+    fun without_a_push_the_app_alerts_of_it_itself() = kotlinx.coroutines.test.runTest {
+        fun a(state: SessionState) = s("a", state).copy(alertsWith = dev.pooltime.core.proto.AlertsWith("shop", "lead", state == SessionState.Blocked))
+        for ((registered, able) in listOf(false to true, true to false, true to true)) {
+            val (states, _, rw) = setup(foreground = false, registered = registered)
+            for (state in listOf(SessionState.Working, SessionState.Blocked)) {
+                states.value = live(a(state)).let { if (able) it else it.copy(snapshot = it.snapshot!!.copy(serverCapabilities = emptyList())) }
+                testScheduler.runCurrent()
+            }
+            assertEquals(if (registered && able) emptyList() else listOf("a"), rw.first.posted, "$registered $able")
         }
     }
 

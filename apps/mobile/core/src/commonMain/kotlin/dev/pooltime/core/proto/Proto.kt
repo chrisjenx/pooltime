@@ -760,7 +760,10 @@ object ServerCapability {
     /** Keeps the assistants' lists (`/fleet/v1/lists`). */
     const val LISTS = "lists"
 
-    /** Takes that the app is open on its screen (`POST /fleet/v1/presence` with `app`); an older one takes it for a view. */
+    /**
+     * Pushes one alert for what waits at an assistant, and holds it while the app says that it is open on its screen
+     * (`POST /fleet/v1/presence` with `app`; an older one takes that for a view). Not from a server without push.
+     */
     const val APP_PRESENCE = "app_presence"
 
     /** Sets assistants up, and says what is missing for one (`/fleet/v1/assistants/check`). */

@@ -569,14 +569,6 @@ impl Detector {
         }
     }
 
-    /// Whether a push told the owner of what session `session` asks now.
-    pub fn knows(&self, session: &str) -> bool {
-        self.known.get(session).is_some_and(|s| {
-            let board = s.board.as_ref().is_some_and(|b| b.live && b.told);
-            s.question.as_ref().map_or(board, |(_, told)| *told)
-        })
-    }
-
     /// A push told the owner that session `session` asks them something. Counts for the question
     /// it asked them in the last snapshot: in doubt it is told of once more.
     pub fn told_question(&mut self, session: &str) {

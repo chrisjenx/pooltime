@@ -36,9 +36,9 @@ regexTarget = "secret"
 regexes = ['''^([a-z]+:|\$KEY:)?hunter2x$''']
 
 [[allowlists]]
-description = "A list test's made-up key: letters and digits in order"
+description = "The list and push tests' made-up keys: letters and digits in order"
 regexTarget = "secret"
-regexes = ['''^abcdefgh12345$''']
+regexes = ['''^(abcdefgh12345|abcdefghijklmnop1234)$''']
 
 [[allowlists]]
 description = "The secret-scanner tests' made-up values in the shape of an environment variable's name"

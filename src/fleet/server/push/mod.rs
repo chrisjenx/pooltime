@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use self::asks::{Alerts, Item, Pace};
+use self::asks::{Alerts, Item, Look, Pace};
 use self::fcm::{Fcm, Outcome};
 use self::gate::{Held, News, Still};
 use self::remind::{Reminders, Wait};
@@ -145,6 +145,11 @@ impl Push {
 
     pub fn active(&self) -> bool {
         self.sender.is_some()
+    }
+
+    /// Whether what sessions and assistants wait for is pushed.
+    pub fn tells_of_waits(&self) -> bool {
+        self.active() && self.cfg.events.contains(&PushEvent::NeedsInput)
     }
 }
 
@@ -697,6 +702,8 @@ pub struct Dispatcher {
     /// The sessions a push said ask their owner something, likewise
     /// ([`Detector::told_question`]).
     told_questions: Vec<String>,
+    /// The assistants' alerts that are still true ([`Alerts::standing`]), by the session whose notification each is.
+    standing: HashMap<String, String>,
     /// Devices owed a "clear the finished" (the owner came to a view): retried until it goes.
     owed_finished: HashSet<String>,
     /// Failed clears per (device token, session): given up after [`CLEAR_TRIES`].
@@ -744,6 +751,7 @@ impl Dispatcher {
             asked: HashSet::new(),
             told: Vec::new(),
             told_questions: Vec::new(),
+            standing: HashMap::new(),
             owed_finished: HashSet::new(),
             clear_failures: HashMap::new(),
         }
@@ -766,7 +774,7 @@ impl Dispatcher {
             .filter(|((_, id), kind)| {
                 (!known(id) && **kind != Shown::Asks)
                     || match kind {
-                        Shown::Asks => !waiting(id),
+                        Shown::Asks => !self.standing.contains_key(id.as_str()),
                         Shown::Waiting => live(id) && !waiting(id),
                         Shown::Flag => !flagged(id) && !self.asked.contains(id),
                         Shown::Finished | Shown::Other => false,
@@ -829,6 +837,15 @@ impl Dispatcher {
 
     /// Send `notice` to one device and handle the answer.
     pub async fn send(&mut self, auth: &FleetAuth, notice: &Notice, device: &PushToken) -> Outcome {
+        // It takes the place of an assistant's alert, so it says too what that said, and goes with it.
+        let alert = (notice.session.as_ref().filter(|_| !notice.clear))
+            .and_then(|id| self.standing.get(id));
+        let in_place = alert.is_some();
+        let both = alert.map(|a| Notice {
+            body: format!("{} · {a}", notice.body),
+            ..notice.clone()
+        });
+        let notice = both.as_ref().unwrap_or(notice);
         let outcome = self.fcm.send(&notice.message(device)).await;
         match &outcome {
             Outcome::Sent => {
@@ -845,6 +862,10 @@ impl Dispatcher {
                     }
                 }
                 match (&notice.session, notice.clear) {
+                    (Some(id), false) if in_place => {
+                        let key = (device.token.clone(), id.clone());
+                        self.shown.insert(key, Shown::Asks);
+                    }
                     // It stays, whatever becomes of the session or of a wait it took the place of.
                     (Some(id), false) if notice.event == NEWS => self.forget(&device.token, id),
                     (Some(id), false) => {
@@ -1024,8 +1045,10 @@ pub fn spawn(state: &Arc<FleetState>) {
                 let now = Instant::now();
                 let mut transitions = detector.next(&snap, now);
                 let open: Vec<OpenAt> = (lists.iter())
-                    .map(|a| OpenAt::of(a, &snap, &detector, now))
+                    .filter(|a| a.is_on())
+                    .map(|a| OpenAt::of(a, &snap, now))
                     .collect();
+                let look = Look::of(&snap, &lists);
                 // Its notification is of what is open there.
                 let asks = |id: &str| open.iter().any(|o| o.shown_as == id && !o.items.is_empty());
                 transitions.retain(|t| {
@@ -1044,6 +1067,14 @@ pub fn spawn(state: &Arc<FleetState>) {
                         held,
                         alerts,
                     } = &mut *sender;
+                    let at: Vec<_> = (open.iter())
+                        .map(|o| (o.list.head.id.as_str(), o.items.as_slice()))
+                        .collect();
+                    alerts.look(&look, &at, now);
+                    dispatcher.standing = alerts.standing();
+                    for id in alerts.told_of(&look) {
+                        detector.told_question(id);
+                    }
                     dispatcher.forget_answered(&needs);
                     dispatcher
                         .asked
@@ -1108,11 +1139,6 @@ pub fn spawn(state: &Arc<FleetState>) {
                         .iter()
                         .map(|s| s.info.session_id.as_str())
                         .collect();
-                    for o in &open {
-                        let there = |id: &str| live.contains(id);
-                        alerts.look(&o.list.head.id, &o.shown_as, &o.items, there, now);
-                    }
-                    alerts.only(&lists.iter().map(|a| a.head.id.as_str()).collect::<Vec<_>>());
                     let mut sounded = HashSet::new();
                     if !active && !held.is_empty() {
                         // With no cool-off a view's input says nothing.
@@ -1201,13 +1227,12 @@ pub fn spawn(state: &Arc<FleetState>) {
                             );
                         }
                     }
-                    let standing = alerts.standing();
-                    let needs = needs.with(&standing);
                     // Remove from the phones what no longer matters: a wait that ended, a
                     // session that is gone, and the finishes once the owner is at a view.
                     let gone = dispatcher.ended(&snap, &needs);
                     for id in dispatcher.told_questions.drain(..) {
                         detector.told_question(&id);
+                        alerts.told_itself(&look, &id);
                     }
                     for (id, what) in dispatcher.told.drain(..) {
                         detector.told(&id, &what);
@@ -1269,11 +1294,11 @@ struct OpenAt<'a> {
 }
 
 impl<'a> OpenAt<'a> {
-    fn of(list: &'a Asking, snap: &Snapshot, detector: &Detector, now: Instant) -> OpenAt<'a> {
+    fn of(list: &'a Asking, snap: &Snapshot, now: Instant) -> OpenAt<'a> {
         OpenAt {
             list,
             shown_as: list.goes_by(snap.sessions.iter().chain(&snap.offline_sessions)),
-            items: asks::items(list, snap, |id| detector.knows(id), now),
+            items: asks::items(list, snap, now),
         }
     }
 }
@@ -1331,6 +1356,8 @@ async fn tell_asks(
         let notice = asks::notice(o.list, &o.shown_as, &o.items, cfg.include_names, label);
         let tries = format!("asks {list}");
         let (mut left, mut sent) = (HashSet::new(), false);
+        // This is the alert itself.
+        let stood = dispatcher.standing.remove(&o.shown_as);
         for device in devices.iter().filter(|d| due || owed.contains(&d.token)) {
             if limiter.retry_waits(&device.token, &tries, now) {
                 left.insert(device.token.clone());
@@ -1370,7 +1397,7 @@ async fn tell_asks(
                 alerts.settled(list, token);
             }
         } else if sent {
-            alerts.told(list, &o.shown_as, left, now);
+            alerts.told(list, &o.shown_as, &o.items, left, now);
             // Nor does one alert again by itself, should its assistant no longer speak for it.
             for (id, flag) in (o.items.iter()).filter_map(|i| Some((i.session.as_ref()?, &i.flag)))
             {
@@ -1382,7 +1409,11 @@ async fn tell_asks(
         if sent {
             held.news_behind_wait(&o.shown_as, now);
         }
+        dispatcher
+            .standing
+            .extend(stood.map(|s| (o.shown_as.clone(), s)));
     }
+    dispatcher.standing = alerts.standing();
     tally
 }
 
@@ -1872,12 +1903,8 @@ impl<'a> Needs<'a> {
             if s.info.automated.is_some() {
                 continue;
             }
-            if let Some(with) = &s.info.alerts_with {
+            if s.info.alerts_with.is_some() {
                 needs.spoken_for.insert(&s.info.session_id);
-                // Its notification is the alert for all that is open there.
-                if with.session == s.info.session_id {
-                    continue;
-                }
             }
             if !watch::needs_owner(s) {
                 continue;
@@ -1888,12 +1915,6 @@ impl<'a> Needs<'a> {
             }
         }
         needs
-    }
-
-    /// With the assistants `ids`, whose alert is still true.
-    fn with(mut self, ids: &'a HashSet<String>) -> Needs<'a> {
-        self.owner.extend(ids.iter().map(String::as_str));
-        self
     }
 
     /// With the sessions `ids` counted as waiting too.

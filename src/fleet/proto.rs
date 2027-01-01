@@ -2034,8 +2034,8 @@ pub mod server_capability {
     pub const REPLY_AFTER: &str = "reply_after";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
-    /// Has the phone app say that it is open on its screen (`POST /fleet/v1/presence` with `app`): only
-    /// assistants' alerts wait for that. An older server takes it for a view, and holds back all.
+    /// Pushes one alert for what waits at an assistant, and has the phone app say that it is open on its
+    /// screen (`POST /fleet/v1/presence` with `app`): only those alerts wait for that. Not without push. An older server takes it for a view, and holds back all.
     pub const APP_PRESENCE: &str = "app_presence";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
     pub const UPLOADS: &str = "uploads";

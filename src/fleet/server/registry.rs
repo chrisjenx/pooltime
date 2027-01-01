@@ -936,11 +936,18 @@ impl Registry {
         info.automated = tag.filter(|_| !is_theirs).cloned();
         info.handed_over = is_theirs || (for_owner && self.let_go.contains(&info.session_id));
         info.alerts_with = self.alerts.get(&info.session_id).cloned();
-        let settles = covers::only_for_owner(info);
+        // What the assistant itself only wrote is its owner's to answer.
+        let itself = |a: &AlertsWith| a.session == info.session_id;
+        let settles = covers::only_for_owner(info)
+            || (for_owner && info.alerts_with.as_ref().is_some_and(itself));
+        // What it stands at comes before its flag, and that before what it only wrote.
+        let since = match covers::asks(info) && !covers::read_in_text(info) {
+            true => self.asking.get(&info.session_id).and_then(|a| a.at),
+            false => info.needs_you.as_ref().map(|f| f.since),
+        };
         if let Some(a) = info.alerts_with.as_mut().filter(|_| settles) {
             a.waits = true;
-            let asked = || self.asking.get(&info.session_id).and_then(|a| a.at);
-            a.since = info.needs_you.as_ref().map(|f| f.since).or_else(asked);
+            a.since = since;
         }
         info.job = self.jobs.get(&info.session_id).cloned();
         let told = self.news.get(&info.session_id);

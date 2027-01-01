@@ -7,7 +7,7 @@ use super::super::{moved, news, presence, PushPrefs};
 use super::*;
 use crate::config::ListsCfg;
 use crate::fleet::list::{Running, Whole};
-use crate::fleet::proto::{Automated, MachineReport, SessionState, SessionStatus};
+use crate::fleet::proto::{Automated, MachineReport, SessionInfo, SessionState, SessionStatus};
 use crate::fleet::server::auth::FleetAuth;
 use crate::fleet::server::lists::Head;
 use crate::fleet::server::{FleetState, Settings};
@@ -405,10 +405,21 @@ async fn without_its_assistant_a_session_alerts_itself_and_never_twice() {
         let alert = (LEAD, "1 question for you");
         let expect = match told {
             false => pushes(&[own]),
-            true => pushes(&[alert, (LEAD, "clear")]),
+            true => pushes(&[alert]),
         };
         let all = rig.all(expect.len()).await;
         assert_eq!(all, expect, "{how}, told: {told}");
+        // Whoever told of it, that goes once it is settled.
+        let gone = expect[0].0.clone();
+        let mut works = vec![working("cards")];
+        if how == "stopped" {
+            let mut lead = session(LEAD, SessionState::Stopped);
+            lead.status = None;
+            works.push(lead);
+        }
+        rig.report(works);
+        let all = rig.all(2).await;
+        assert_eq!(all[1..], [(gone, "clear".into())], "{how}, told: {told}");
     };
     // Each waits for time to pass, so all at once.
     let cases = [
@@ -419,6 +430,7 @@ async fn without_its_assistant_a_session_alerts_itself_and_never_twice() {
         ("stopped", false),
         ("stopped", true),
         ("closed", false),
+        ("closed", true),
     ];
     futures_util::future::join_all(cases.map(case)).await;
 }
@@ -613,17 +625,21 @@ fn an_alert_is_due_when_it_settled() {
         between: s(300),
     };
     let item = |n: u64| Item {
-        key: key(&format!("Q{n}"), None, ""),
+        keys: vec![Key::asked("l", &format!("Q{n}"))],
         session: None,
         flag: None,
         says: None,
-        told: false,
     };
     let mut a = Alerts::default();
     let mut all = Vec::new();
     let mut at = |a: &mut Alerts, n: Option<u64>, t: u64| {
         all.extend(n.map(item));
-        a.look("l", LEAD, &all, |_| false, t0 + s(t));
+        let look = Look {
+            sessions: HashMap::new(),
+            away: HashSet::new(),
+            asked: all.iter().map(|i: &Item| i.keys[0].of.clone()).collect(),
+        };
+        a.look(&look, &[("l", all.as_slice())], t0 + s(t));
         a.due("l", pace, t0 + s(t))
     };
     assert!(!at(&mut a, Some(1), 0));
@@ -631,9 +647,223 @@ fn an_alert_is_due_when_it_settled() {
     assert!(!at(&mut a, Some(3), 100));
     assert!(!at(&mut a, Some(4), 150));
     assert!(at(&mut a, Some(5), 180), "long enough");
-    a.told("l", LEAD, HashSet::new(), t0 + s(180));
+    let told: Vec<Item> = (1..=5).map(item).collect();
+    a.told("l", LEAD, &told, HashSet::new(), t0 + s(180));
     assert!(!at(&mut a, None, 400), "nothing new");
     assert!(!at(&mut a, Some(6), 410));
     assert!(!at(&mut a, None, 475), "too soon after the last alert");
     assert!(at(&mut a, None, 480));
+}
+
+/// A machine that isn't heard for a moment, an assistant that is stopped or paused and back: what the alert
+/// told of is still open, so it stays, and is not told again.
+#[tokio::test]
+async fn an_alert_stays_while_nobody_knows_that_it_is_settled() {
+    let case = |how: &'static str| async move {
+        let rig = Rig::new().await;
+        rig.request(1, "cards", None);
+        rig.start(vec![]).await;
+        let elsewhere = |ago: u64| {
+            let report = MachineReport {
+                machine: "mini-2".into(),
+                sessions: vec![at_dialog("cards", "t1")],
+                ..MachineReport::default()
+            };
+            let at = Instant::now() - Duration::from_secs(ago);
+            rig.state.registry().report("mini-2", report, at);
+            rig.state.bump();
+        };
+        let lead = |stopped: bool| {
+            let mut lead = session(LEAD, SessionState::Done);
+            if stopped {
+                (lead.state, lead.status) = (SessionState::Stopped, None);
+            }
+            rig.report(vec![lead]);
+        };
+        match how {
+            "paused" => rig.asks(1, "Build the card like this?"),
+            _ => elsewhere(0),
+        }
+        let alert = pushes(&[(LEAD, "1 question for you")]);
+        assert_eq!(rig.all(1).await, alert, "{how}");
+        match how {
+            "offline" => elsewhere(20),
+            "stopped" => lead(true),
+            _ => rig.run(Running::Paused),
+        }
+        quiet().await;
+        assert_eq!(rig.sent(), alert, "{how}");
+        match how {
+            "offline" => elsewhere(0),
+            "stopped" => lead(false),
+            _ => rig.run(Running::On),
+        }
+        quiet().await;
+        assert_eq!(rig.sent(), alert, "{how}, and back");
+    };
+    futures_util::future::join_all(["offline", "stopped", "paused"].map(case)).await;
+}
+
+/// Answered while it is paused, or turned off for good: its questions are over.
+#[tokio::test]
+async fn an_alert_goes_when_its_question_is_over_without_its_assistant() {
+    let case = |off: bool| async move {
+        let rig = Rig::new().await;
+        rig.start(vec![]).await;
+        rig.asks(1, "Build the card like this?");
+        rig.all(1).await;
+        match off {
+            true => rig.run(Running::Off),
+            false => {
+                rig.run(Running::Paused);
+                rig.answered(1);
+            }
+        }
+        let all = pushes(&[(LEAD, "1 question for you"), (LEAD, "clear")]);
+        assert_eq!(rig.all(2).await, all, "off: {off}");
+    };
+    futures_util::future::join_all([false, true].map(case)).await;
+}
+
+/// The assistant's news and a move of it take the alert's place, so they say what it said, and go with it.
+#[tokio::test]
+async fn what_covers_an_alert_says_it_too() {
+    let case = |is_move: bool| async move {
+        let rig = Rig::new().await;
+        rig.start(vec![]).await;
+        rig.asks(1, "Build the card like this?");
+        rig.all(1).await;
+        let said = match is_move {
+            true => {
+                let rec = serde_json::from_value(json!({
+                    "id": "m1", "session_id": LEAD, "from": "mini-1", "to": "mini-2", "state": "done",
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                }));
+                moved(&rig.state, &rec.unwrap()).await;
+                "A session · 1 question for you"
+            }
+            false => {
+                news(&rig.state, LEAD, "The build is green").await;
+                "A session has news for you · 1 question for you"
+            }
+        };
+        let first = (LEAD, "1 question for you");
+        let all = [first, (LEAD, said), (LEAD, "clear")];
+        assert_eq!(rig.all(2).await, pushes(&all[..2]));
+        rig.answered(1);
+        assert_eq!(rig.all(3).await, pushes(&all));
+        // Without an alert they are as ever.
+        news(&rig.state, LEAD, "The build is red").await;
+        assert_eq!(rig.all(4).await[3].1, "A session has news for you");
+    };
+    futures_util::future::join_all([false, true].map(case)).await;
+}
+
+/// Whoever told of it, and whoever would tell of it after a restart of the server.
+#[tokio::test]
+async fn a_dialog_is_told_of_once_also_across_a_restart() {
+    let case = |itself: bool| async move {
+        let rig = Rig::new().await;
+        if !itself {
+            rig.request(1, "cards", None);
+        }
+        rig.start(vec![working("cards")]).await;
+        rig.report(vec![at_dialog("cards", "t1")]);
+        let who = if itself { "cards" } else { LEAD };
+        assert_eq!(rig.all(1).await[0].0, who);
+        let dir = rig.dir.clone();
+        let again = rig.restarted();
+        drop(rig);
+        again.start(vec![at_dialog("cards", "t1")]).await;
+        match itself {
+            true => again.request(1, "cards", None),
+            false => {
+                again.run(Running::Paused);
+                crate::fleet::server::routes::setup::note_paused(&again.state).await;
+            }
+        }
+        quiet().await;
+        assert_eq!(
+            again.sent().len(),
+            1,
+            "itself: {itself}: {:?}",
+            again.sent()
+        );
+        drop(again);
+        drop(dir);
+    };
+    futures_util::future::join_all([false, true].map(case)).await;
+}
+
+/// Two prompts in the same words are two things, also side by side and right after one another.
+#[tokio::test]
+async fn the_next_prompt_in_the_same_words_alerts() {
+    let case = |beside: bool| async move {
+        let rig = Rig::new().await;
+        rig.request(1, "cards", None);
+        rig.start(vec![working("cards")]).await;
+        let at = |ids: &[&str]| SessionInfo {
+            prompt_hooks: ids.iter().map(|s| s.to_string()).collect(),
+            ..at_prompt("cards")
+        };
+        rig.report(vec![at(&["p1"])]);
+        rig.all(1).await;
+        rig.report(vec![match beside {
+            true => at(&["p1", "p2"]),
+            false => at(&["p2"]),
+        }]);
+        let all = rig.all(2).await;
+        let second = all.iter().filter(|(_, b)| b != "clear").nth(1);
+        let said = if beside {
+            "2 questions for you"
+        } else {
+            "1 question for you"
+        };
+        assert_eq!(second, Some(&(LEAD.into(), said.into())), "{all:?}");
+    };
+    futures_util::future::join_all([false, true].map(case)).await;
+}
+
+/// A flag and a question on its board are one thing to go to, and the alert stays until both are settled.
+#[tokio::test]
+async fn an_alert_of_a_flag_and_a_board_goes_with_the_last_of_them() {
+    let rig = Rig::new().await;
+    rig.request(1, "cards", None);
+    rig.start(vec![working("cards")]).await;
+    let board = |waiting| SessionInfo {
+        board: Some(crate::fleet::proto::SessionBoard {
+            live: true,
+            waiting,
+            ..Default::default()
+        }),
+        ..working("cards")
+    };
+    rig.state
+        .raise_flag("cards", "Plug in your iPhone", false)
+        .unwrap();
+    rig.report(vec![board(1)]);
+    let alert = (LEAD, "1 question for you");
+    assert_eq!(rig.all(1).await, pushes(&[alert]));
+    rig.state.settle_flag("cards").unwrap();
+    rig.report(vec![board(1)]);
+    quiet().await;
+    assert_eq!(rig.sent(), pushes(&[alert]));
+    rig.report(vec![board(0)]);
+    assert_eq!(rig.all(2).await, pushes(&[alert, (LEAD, "clear")]));
+}
+
+/// What the assistant told of by itself before its list was on stays, and is not told again.
+#[tokio::test]
+async fn what_the_assistant_told_itself_stays_once_its_list_is_on() {
+    let rig = Rig::new().await;
+    rig.run(Running::Off);
+    rig.start(vec![]).await;
+    rig.report(vec![at_dialog(LEAD, "t1")]);
+    let own = (LEAD, "A session needs your input");
+    assert_eq!(rig.all(1).await, pushes(&[own]));
+    rig.run(Running::On);
+    quiet().await;
+    assert_eq!(rig.sent(), pushes(&[own]));
+    rig.report(vec![]);
+    assert_eq!(rig.all(2).await, pushes(&[own, (LEAD, "clear")]));
 }

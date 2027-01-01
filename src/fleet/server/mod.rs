@@ -648,7 +648,10 @@ impl FleetState {
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
-        registry.advertise(crate::fleet::proto::server_capability::APP_PRESENCE);
+        let push = push::Push::from_cfg(&settings.push).keep_in(settings.fleet_db.as_deref());
+        if push.tells_of_waits() {
+            registry.advertise(crate::fleet::proto::server_capability::APP_PRESENCE);
+        }
         let state = Arc::new(FleetState {
             rollout: Mutex::new(rollout),
             started: Instant::now(),
@@ -660,7 +663,7 @@ impl FleetState {
             auth,
             pool,
             uploads,
-            push: push::Push::from_cfg(&settings.push).keep_in(settings.fleet_db.as_deref()),
+            push,
             presence: Default::default(),
             registry: Mutex::new(registry),
             removals: Mutex::new(removals),

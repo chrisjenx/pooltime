@@ -132,7 +132,7 @@ class AssistantPart internal constructor(
     /** The picture open in the viewer. */
     var viewing by viewing
 
-    val waiting: Int get() = ui.own.size
+    val waiting: Int get() = ui.own.size + ui.others.size
 
     /** A question has the screen, or its side of it. */
     val asking: Boolean get() = ui.asking

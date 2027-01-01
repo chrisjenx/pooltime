@@ -10,6 +10,7 @@ import dev.pooltime.core.prompt.wantsTo
 import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.NeedsYou
+import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
@@ -131,6 +132,9 @@ private const val BOARD_AWAY_MS = 5 * 60_000L
  * question before.
  */
 class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
+    /** Whether the server pushes an assistant's alert to this device: then what that tells of alerts nobody here. */
+    var pushed = true
+
     /** The questions on a session's board: one wait, however many join. Kept while the board is away (stale or gone), to know them again. */
     private class Asked(
         /** When the first one came, where that was seen, until a flag shared the alert for it. */
@@ -185,7 +189,7 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
         for (s in snap.sessions) {
             val was = before?.get(s.sessionId)
             // What one waits for that an assistant looks after, the assistant's alert tells of (the server's push).
-            val alerts = s.automated == null && s.alertsWith == null
+            val alerts = s.automated == null && (s.alertsWith == null || !pushed)
             val had = was?.board
             val open = questionsOf(s)
             val onBoard = boardAsks(s) > 0
@@ -239,7 +243,7 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
             if (s.sessionId in now) continue
             val was = before?.get(s.sessionId)?.takeIf { at - it.at < FORGET_AFTER_MS }
             now[s.sessionId] = Wait(
-                false, flagsOf(s, before?.get(s.sessionId)), was?.flagUp, s.automated == null && s.alertsWith == null, was?.board,
+                false, flagsOf(s, before?.get(s.sessionId)), was?.flagUp, s.automated == null && (s.alertsWith == null || !pushed), was?.board,
                 open = questionsOf(s) > 0, told = was?.told, at = was?.at ?: at,
             )
         }
@@ -303,7 +307,7 @@ class NewsWatcher {
     }
 }
 
-private fun nameOf(s: FleetSession) = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
+fun nameOf(s: FleetSession) = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
 
 /**
  * The alert for [s]: what its new [flag] asks for (as the server's push says it), else its question,
@@ -340,10 +344,15 @@ fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null, boa
 /** What [s] waits for, in a line that says it without the session's name; of a permission prompt only what kind of thing it is to do. */
 fun waitsFor(s: FleetSession): String {
     val tool = s.needs?.let(::toolOf)
+    val needs = s.needs?.trim().orEmpty().takeIf { asks(s) }.orEmpty()
+    val asked = needs.removePrefix("answer:").trim().ifEmpty { null }
+    // As the server tells of it: what it stands at before its flag, and that before what it only wrote.
+    val atDialog = asks(s) && (s.dialog != null || s.dialogHook != null || s.dialogs || needs.startsWith("answer:"))
     return when {
-        atPrompt(s) -> tool?.let { "Wants to ${straight(wantsTo(it))}" } ?: "Asks for your permission"
+        atPrompt(s) -> (tool?.let { "Wants to ${straight(wantsTo(it))}" } ?: "Asks for your permission") + if (s.promptHooks.size > 1) " (and ${s.promptHooks.size - 1} more)" else ""
         asks(s) && tool.orEmpty().contains("plan", ignoreCase = true) -> "Has a plan for you to approve"
-        else -> s.needsYou?.what ?: s.needs?.takeIf { asks(s) }?.trim()?.removePrefix("answer:")?.trim()?.ifEmpty { null } ?: boardLine(s) ?: "Waits for your answer"
+        atDialog && asked != null -> asked
+        else -> s.needsYou?.what ?: boardLine(s) ?: asked ?: "Waits for your answer"
     }
 }
 
@@ -382,13 +391,16 @@ class WaitingNotifications(
     private val notifier: Notifier,
     private val scope: CoroutineScope,
     private val foreground: StateFlow<Boolean> = AppForeground.visible,
+    /** Whether the server has this device to push to. */
+    private val registered: () -> Boolean = { true },
 ) {
     constructor(
         sessions: dev.pooltime.core.repo.SessionsRepository,
         settings: dev.pooltime.core.repo.SettingsRepository,
         notifier: Notifier,
         scope: CoroutineScope,
-    ) : this(sessions.state, { settings.settings.value.let { it.notifications && it.notify.needsInput } }, notifier, scope)
+        registered: () -> Boolean,
+    ) : this(sessions.state, { settings.settings.value.let { it.notifications && it.notify.needsInput } }, notifier, scope, registered = registered)
 
     private val watcher = WaitingWatcher()
     private val newsWatcher = NewsWatcher()
@@ -427,6 +439,8 @@ class WaitingNotifications(
                     is Signal.Foreground -> if (sig.on) sweep = true
                     is Signal.Fresh -> {
                         val snap = sig.snapshot
+                        val pushed = ServerCapability.APP_PRESENCE in snap.serverCapabilities && registered()
+                        watcher.pushed = pushed
                         val (started, ended) = watcher.next(snap)
                         val news = newsWatcher.next(snap)
                         val spokenFor = spokenFor(snap)

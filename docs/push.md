@@ -245,12 +245,17 @@ notification of the assistant's session, so a tap opens the assistant's page.
   for nothing. What the assistant proposes to change about how it works, and its scripts, don't alert either.
 - **Each thing once.** An alert goes `min_interval` (1 minute) after the last question came, so several close together are one; at most
   three times that after the first. Two alerts are at least `idle_after` apart. There is no reminder. Answering some of them leaves it as it
-  is; once all it told of is settled it is removed. What was told of outlasts a restart of the server (`fleet.db` keeps which questions, never
-  their words).
+  is; once all it told of is settled it is removed. While a session's machine is offline nobody knows, so it stays. What was told of, by an alert or
+  by a session itself, outlasts a restart of the server (`fleet.db` keeps which questions, never their words).
+- **News and moves of the assistant's own session** take its place, as they share its notification. They say what is open too (*The build is
+  green · 1 question for you*), and go with it once that is settled.
 - **It waits while you look**, as [any push](#while-you-are-at-a-view-quiet), and also while the phone app is open on its screen and for
-  `idle_after` after you leave it. An app that was killed or is offline counts as left. Pushes of other sessions don't wait for the app.
+  `idle_after` after you leave it. An app that was killed or is offline counts as left. Pushes of other sessions don't wait for the app. While it is open, what those sessions
+  wait for shows on the assistant's page, without a banner.
+- **Without push** (no `[fleet.push]`, no `needs_input` in its `events`, or an app that isn't registered) there is no such alert, and the app alerts of these
+  sessions as of any other while it runs.
 - **Paused, turned off, stopped** or with its machine away for 10 minutes, the assistant speaks for nobody: its sessions push what they still
-  ask themselves, but not what its alert told of already. Only one that is tagged automated, which never pushes, stays among the questions
+  ask themselves, but not what its alert told of already: that alert stays until it is settled. Only one that is tagged automated, which never pushes, stays among the questions
   while the list is on.
 
 ## One notification per session

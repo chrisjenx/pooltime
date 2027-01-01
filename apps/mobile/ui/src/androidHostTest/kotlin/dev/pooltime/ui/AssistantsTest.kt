@@ -370,6 +370,22 @@ class AssistantsTest {
         rule.onAllNodesWithText("cart cards").fetchSemanticsNodes().isNotEmpty().let(::assertTrue)
     }
 
+    /** Nothing of its own is open: the page says all the same that something waits, and of many sessions it shows a few. */
+    @Test
+    fun manySessionsThatWaitAreFoldedAndCount() {
+        server.lists["shop"] = list("shop", emptyMap(), shopWants)
+        val waits = (1..5).map { n -> snapshot.sessions.first { it.sessionId == "cards" }.copy(sessionId = "w$n", name = if (n == 1) "" else "cards $n", project = "acme/shop", state = SessionState.Blocked, needs = "answer: Colour $n?", alertsWith = AlertsWith("shop", "shop-1", waits = true, since = ago(hour - n * minute))) }
+        server.snapshot = snapshot.copy(sessions = snapshot.sessions + waits)
+        show(ThemeMode.Dark)
+        open("shop")
+        shown("Colour 1?")
+        rule.onNodeWithText("Opens the session acme/shop").assertIsDisplayed()
+        rule.onNodeWithText("Colour 4?").assertDoesNotExist()
+        shot("others-many-dark")
+        rule.onNodeWithText("2 more sessions wait").performClick()
+        shown("Colour 5?")
+    }
+
     @Test
     fun theChatIsATapAway() {
         show()

@@ -907,7 +907,13 @@ async fn a_pause_that_crosses_the_yes_holds_it() {
     let shown = rig.list(&id).await["setup"]["page"].clone();
     rig.mini.lock().unwrap().takes = Duration::from_millis(200);
     let pause = async {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // While its machine is at what the yes asks of it.
+        for _ in 0..1000 {
+            if rig.list(&id).await["running"] == "on" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         rig.turn(&id, "paused").await
     };
     let (yes, pause) = tokio::join!(rig.yes(&id, &shown), pause);

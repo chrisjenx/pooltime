@@ -54,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -76,6 +77,7 @@ import dev.pooltime.core.lists.Place
 import dev.pooltime.core.lists.Told
 import dev.pooltime.core.lists.Wanted
 import dev.pooltime.core.markdown.withoutMarks
+import dev.pooltime.core.notify.nameOf
 import dev.pooltime.core.notify.waitsFor
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.sessions.age
@@ -123,6 +125,7 @@ internal fun AssistantPage(ui: AssistantUi, onSelect: (String) -> Unit, onAbout:
     var open by rememberSaveable { mutableStateOf<String?>(null) }
     var unstarted by rememberSaveable { mutableStateOf(false) }
     var done by rememberSaveable { mutableStateOf(false) }
+    var others by rememberSaveable { mutableStateOf(false) }
     val stages = remember(l) { stages(l) }
     val waiting = remember(l) { l.at(Place.NotStarted).sortedBy { it.since } }
     val over = remember(l) { l.at(Place.Done).sortedByDescending { it.since } }
@@ -136,7 +139,13 @@ internal fun AssistantPage(ui: AssistantUi, onSelect: (String) -> Unit, onAbout:
             }
         }
         // Each in its session: a dialog or an approval is answered where the rest of it can be read.
-        items(ui.others, key = { "other:${it.sessionId}" }) { OtherRow(it, now) { onOpenSession(it.sessionId) } }
+        items(if (others) ui.others else ui.others.take(ASKS_SHOWN), key = { "other:${it.sessionId}" }) { OtherRow(it, now) { onOpenSession(it.sessionId) } }
+        (ui.others.size - ASKS_SHOWN).let { more ->
+            if (more > 0 && !others) item(key = "more others") {
+                Link(if (more == 1) "1 more session waits" else "$more more sessions wait", LocalStatusColors.current.needsInput, Modifier.padding(start = 24.dp), Icons.Default.KeyboardArrowDown) { others = true }
+                HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
         if (l.unread > 0) item(key = "unread") { UnreadLine(l.unread, onOpenChat) }
         if (stages.isEmpty() && waiting.isEmpty() && over.isEmpty()) {
             item(key = "nothing") {
@@ -201,7 +210,7 @@ private fun OtherRow(s: FleetSession, now: Long, onClick: () -> Unit) {
             Spacer(Modifier.width(Spacing.m))
             Column(Modifier.weight(1f)) {
                 Text(asks, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                Text("Opens " + if (s.name.isBlank()) "its session" else "the session ${s.name}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Opens the session ${nameOf(s)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Age(age(now, s.alertsWith?.since))
         }
@@ -255,10 +264,10 @@ private fun Parts(name: String, of: List<Wanted>) {
 }
 
 @Composable
-private fun Link(text: String, color: Color, modifier: Modifier = Modifier, onClick: () -> Unit) =
+private fun Link(text: String, color: Color, modifier: Modifier = Modifier, icon: ImageVector = Icons.Default.KeyboardArrowRight, onClick: () -> Unit) =
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp).then(modifier).padding(horizontal = Spacing.edge, vertical = Spacing.s), verticalAlignment = Alignment.CenterVertically) {
         Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = color)
-        Icon(Icons.Default.KeyboardArrowRight, null, Modifier.size(20.dp), tint = color)
+        Icon(icon, null, Modifier.size(20.dp), tint = color)
     }
 
 /** What isn't under way, counted until it is opened. */

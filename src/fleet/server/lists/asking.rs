@@ -13,7 +13,7 @@ use crate::fleet::proto::{AlertsWith, FleetSession, SessionInfo};
 use crate::fleet::server::{covers, FleetState};
 use crate::util::now_ms;
 
-/// A list that is on, with its assistant.
+/// A list that is on or paused, with its assistant.
 #[derive(Clone)]
 pub struct Asking {
     pub head: Head,
@@ -21,6 +21,11 @@ pub struct Asking {
 }
 
 impl Asking {
+    /// Whether it is on: a paused one tells its owner nothing.
+    pub fn is_on(&self) -> bool {
+        self.whole.about.running == Running::On
+    }
+
     /// The id its assistant's session had when the list got it.
     pub fn assistant(&self) -> &str {
         self.whole.about.assistant.as_deref().unwrap_or_default()
@@ -70,7 +75,9 @@ pub(in crate::fleet::server) async fn see(state: &FleetState) -> Arc<Vec<Asking>
             return Ok(None);
         }
         let on = (heads.into_iter())
-            .filter(|(_, a)| a.running == Running::On && a.assistant.is_some())
+            .filter(|(_, a)| {
+                matches!(a.running, Running::On | Running::Paused) && a.assistant.is_some()
+            })
             // One that this build can't read hides no other.
             .filter_map(|(h, _)| l.read(&h.id).ok())
             .map(|(head, whole)| Asking { head, whole });
@@ -95,7 +102,7 @@ pub(in crate::fleet::server) async fn see(state: &FleetState) -> Arc<Vec<Asking>
             now_ms(),
         );
         // Those of a list that is not on any more.
-        let gone = reg.alerts_of(|list| !all.iter().any(|a| a.head.id == list));
+        let gone = reg.alerts_of(|list| !all.iter().any(|a| a.is_on() && a.head.id == list));
         let_go.extend(gone.into_iter().filter(|id| !alerts.contains_key(id)));
         let asking: HashSet<&str> = (snap.sessions.iter().chain(&snap.offline_sessions))
             .filter(|s| covers::asks(&s.info))
@@ -121,7 +128,7 @@ fn sorted<'a>(
     now: u64,
 ) -> (HashMap<String, AlertsWith>, HashSet<String>) {
     let (mut alerts, mut let_go) = (HashMap::new(), HashSet::new());
-    for a in all {
+    for a in all.iter().filter(|a| a.is_on()) {
         let me = sessions.clone().find(|s| a.is_its(&s.info));
         let works = me.is_some_and(|s| {
             let gone = |at: u64| now.saturating_sub(at) >= AWAY_FOR_GOOD;
