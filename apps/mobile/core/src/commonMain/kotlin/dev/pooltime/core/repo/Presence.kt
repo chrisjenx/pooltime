@@ -1,11 +1,13 @@
 package dev.pooltime.core.repo
 
 import dev.pooltime.core.board.Boards
+import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.outbox.Outbox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -29,6 +31,7 @@ class Presence(
     private val boards: Boards,
     private val scope: CoroutineScope,
     private val extra: ExtraTime? = null,
+    private val lists: ListAnswers? = null,
 ) {
     private var leaving: Job? = null
 
@@ -40,14 +43,18 @@ class Presence(
 
     /** The app is out of sight. [returning]: only to be shown again at once (a turned phone), so what can still be taken back stays. */
     fun left(returning: Boolean = false) {
-        if (!returning) boards.answers.sendNow()
+        if (!returning) {
+            boards.answers.sendNow()
+            lists?.sendNow()
+        }
         leaving?.cancel()
         leaving = null
-        if (!outbox.going()) return sessions.stop()
+        fun going() = outbox.going() || lists?.going() == true
+        if (!going()) return sessions.stop()
         // Before anything else: the system may stop the app as soon as this returns.
         val done = extra?.ask() ?: {}
         leaving = scope.launch {
-            withTimeoutOrNull(LINGER_MS) { combine(outbox.messages, sessions.state) { _, _ -> outbox.going() }.first { !it } }
+            withTimeoutOrNull(LINGER_MS) { combine(outbox.messages, sessions.state, lists?.state ?: flowOf(null)) { _, _, _ -> going() }.first { !it } }
             sessions.stop()
         }.also { it.invokeOnCompletion { done() } }
     }

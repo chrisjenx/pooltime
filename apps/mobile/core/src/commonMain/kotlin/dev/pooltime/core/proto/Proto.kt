@@ -9,6 +9,7 @@ import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /** Wire types of the fleet server (`src/fleet/proto.rs`), JSON snake_case. Only what a view reads. */
 const val PROTOCOL_VERSION: Int = 1
@@ -740,6 +741,9 @@ object ServerCapability {
 
     /** Has views allow or deny a session's permission prompt ([Capability.PROMPT_ANSWERS]). */
     const val PROMPT_ANSWERS = Capability.PROMPT_ANSWERS
+
+    /** Keeps the assistants' lists (`/fleet/v1/lists`). */
+    const val LISTS = "lists"
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
@@ -758,6 +762,18 @@ data class CommandResult(
     @SerialName("model_change") val modelChange: String? = null,
     val peek: Peek? = null,
 )
+
+/** An answer to a question on an assistant's list (`routes::lists::Answers`). */
+@Serializable
+data class ListAnswerRequest(val shown: JsonObject, val picked: Int? = null, val words: String? = null)
+
+/** Something its owner says to an assistant (`routes::lists::Say`). */
+@Serializable
+data class ListMessageRequest(val text: String, @SerialName("send_id") val sendId: String)
+
+/** What a change of a list answers: where the list is with it. */
+@Serializable
+data class ListChanged(val rev: Long = 0)
 
 /** What a session shows right now, as far as this app asks for it (`types::Peek`). */
 @Serializable
