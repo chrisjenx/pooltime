@@ -303,6 +303,7 @@ class KeptMessagesTest {
         rule.onNode(hasSetTextAction()).assertTextContains("Yes, until spring")
         rule.onNodeWithContentDescription("Send").performClick()
         rule.onNodeWithText("Send as the answer").performClick()
+        shown("Your answer")
         until("the answer sent") { server.sent.isNotEmpty() }
         assertTrue("${server.sent}", "\"dialog\":\"unwritten:2\"" in server.sent.single())
     }
