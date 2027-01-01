@@ -196,8 +196,6 @@ impl Waiter {
         let mut waited = Duration::ZERO;
         let mut failures = 0;
         let mut before: Option<Vec<Check>> = None;
-        // Why the last look failed, if it did.
-        let mut trouble: Option<String> = None;
         // What `gh pr checks` didn't take for the end, and when it said so.
         let mut not_yet: Option<(Vec<Check>, Duration)> = None;
         // The commit without checks, and since when.
@@ -205,6 +203,8 @@ impl Waiter {
         loop {
             let began = Instant::now();
             let mut pause = EVERY;
+            // Why this look failed, if it did.
+            let trouble;
             match look(&self.gh, &self.what) {
                 Err(why) => {
                     failures += 1;
