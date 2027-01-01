@@ -254,7 +254,10 @@ async fn in_the_view(rig: &Rig) {
     seen(&mut v, "yes");
     v.keys(b"\r");
     v.shows("shop assistant").await;
-    v.shows("What it decides").await;
+    // What it may decide is on a page of its own.
+    v.shows("It is on.").await;
+    v.keys(b"\x18");
+    v.shows("What it may decide by itself").await;
     seen(&mut v, "approved");
 }
 

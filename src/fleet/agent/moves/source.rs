@@ -637,8 +637,11 @@ async fn wind_down(
         .ok()
         .flatten()
     };
+    // Since when nothing but Claude Code's word is missing, and after which answer.
+    let mut unsaid: Option<(tokio::time::Instant, Answer)> = None;
     loop {
         tokio::time::sleep(ctx.timing.poll).await;
+        let before = unsaid.take();
         if look().await.is_some() {
             if let Ok((row, _)) = prof.cli.session_row(sid).await {
                 // These after the listing, so that neither is older than the idle process there.
@@ -646,6 +649,15 @@ async fn wind_down(
                 if let Some(answer) = look().await {
                     if turn_over(&row, job.as_ref(), answer.ended) {
                         return Ok(answer.text);
+                    }
+                    if only_unsaid(&row, job.as_ref(), answer.ended) {
+                        let since = before.filter(|(_, a)| *a == answer).map(|(at, _)| at);
+                        let since = since.unwrap_or_else(tokio::time::Instant::now);
+                        if since.elapsed() >= ctx.timing.unsaid {
+                            tracing::info!(move_id = %rec.id, "the session has been idle since its handover, though Claude Code's file of it doesn't say so");
+                            return Ok(answer.text);
+                        }
+                        unsaid = Some((since, answer));
                     }
                 }
             }
@@ -657,6 +669,23 @@ async fn wind_down(
             );
         }
     }
+}
+
+/// Whether the session, which [`turn_over`] has still at work after its handover, only lacks Claude Code's
+/// own word that it isn't. After each turn Claude Code asks the model what to call the session, and only
+/// then writes to the job's file that the turn is over. With no answer for 60 s, such as from a pool with
+/// nothing left, its process goes idle and the file says `active` until the next turn, and `queued` where a
+/// command that ended had begun this one (docs/spikes.md). A message that waits is in its conversation.
+/// While a turn, a shell, a subagent or a hook of it runs, that process is not idle. What the file names as
+/// running is believed.
+fn only_unsaid(row: &SessionInfo, job: Option<&JobState>, ended: bool) -> bool {
+    let named = |j: &JobState| {
+        j.in_flight.as_ref().is_none_or(InFlight::works) || !j.shells.is_empty() || j.others_run
+    };
+    ended
+        && row.status == Some(SessionStatus::Idle)
+        && matches!(row.state, SessionState::Working | SessionState::Blocked)
+        && job.is_some_and(|j| j.tempo.is_some() && !named(j))
 }
 
 /// Whether the session's turn is over, after its handover, and nothing it started still runs:
