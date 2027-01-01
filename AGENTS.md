@@ -7,6 +7,21 @@ follow [docs/remote-access.md](docs/remote-access.md#for-coding-agents).)
 pooltime is a Rust daemon + CLI that pools Claude Max and ChatGPT/Codex subscription accounts behind
 one local Anthropic-compatible endpoint for Claude Code. It replaces the pool in bro-cli.
 
+## Set up a checkout
+
+Once in every new clone (its worktrees share it), before the first commit; never `--global`:
+
+```sh
+git config --local user.name "<name>"
+git config --local user.email "<address>"
+git config --local user.useConfigOnly true    # git refuses to commit rather than make up an address
+```
+
+Without them git makes up an address from the login and the machine's name, and each commit publishes it. The
+maintainer's sessions take name and address from the maintainer's newest squash merge on `main`
+(`git log origin/main --committer=noreply@github.com -9 --format='%an <%ae> %s'`; not a bot's or a contributor's).
+Contributors use their own address, or GitHub's `noreply` one (GitHub, Settings → Emails).
+
 ## Build and test
 
 ```sh
@@ -36,7 +51,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test <module>::                         # what the change touches; CI runs the whole suite
 scripts/check-docs.sh                         # doc blocks tagged `sh run`, subcommands, links and anchors, config keys
-scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines
+scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines, no made-up author
 ```
 
 When you change proxy, streaming, routing or account-state behaviour and have a copy of the bro-cli
@@ -95,8 +110,10 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
   security or privacy problem, something untrue. The rest goes into an issue and holds nothing up.
 - **Merge as soon as checks and reviews are good** and the owner has looked where they must ("UI changes", step 5).
   If only checks are left, a background command may wait and merge: only the reviewed commit
-  (`gh pr merge N --squash --match-head-commit <sha> --subject "<title> (#N)"`), and only when every expected check passed, none missing or
+  (`gh pr merge N --squash --match-head-commit <sha> --subject "<title> (#N)" --body "<what it does>"`), and only when every expected check passed, none missing or
   cancelled: `all checks` of CI, and the other workflows' checks. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
+  Always write `--subject` and `--body` yourself: GitHub's default text lists the authors of the branch's commits, with
+  their addresses, as co-authors.
 - Take `main` in only for a conflict or a change yours depends on.
 
 ### Leak check (this repository is public)
@@ -117,6 +134,10 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
   Locally the terms come from `~/.config/pooltime/private-terms` (or `$PRIVATE_TERMS`); run
   `scripts/check-private-info.sh --staged` before committing, `--base origin/main` for a branch,
   `--all` for the whole tree.
+  It also checks who commits are by (`author`), and never prints an address. `--staged` refuses when git has no
+  configured address; any configured one passes. In CI, a pull request from this repository may only have commits with
+  GitHub's addresses or the project's (the authors of the squash merges on `main`, bots aside); forks are not checked.
+  If it refuses a commit there, set up the checkout (above) and make the commits again on a new branch.
 
 A placeholder that is fine everywhere goes in `.private-info-allow` (`allow <check> <glob>`, or
 `skip <check> <path-glob>` for files a check does not apply to). For a single line, end it with
@@ -372,7 +393,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   `crates/pooltime-release-sign`, so its release job can't sign and fails. Don't push version
   tags by hand.
 - Repository settings it relies on: Actions may create pull requests (Settings → Actions → General).
-  Merge with the PR title as the squash subject (`gh pr merge N --squash --subject "<title> (#N)"`);
+  Merge with the PR title as the squash subject and a body of your own (`gh pr merge N --squash --subject "<title> (#N)" --body "..."`);
   GitHub's own default may take a one-commit PR's commit message instead.
 
 ## Docs

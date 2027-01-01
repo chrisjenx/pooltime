@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tests for scripts/check-private-info.sh: every pattern in private-info/bad.txt is reported with
 # its category, nothing in private-info/good.txt is, private terms are reported by number only,
-# and the diff modes look at added lines only. Offline; works in temp dirs only.
+# the diff modes look at added lines only, and who commits are by is checked without ever printing
+# an address. Offline; works in temp dirs only.
 #
 # Usage: scripts/tests/check-private-info-test.sh
 set -eu
@@ -19,6 +20,11 @@ POOLTIME_PRIVATE_TERMS_FILE=$work/no-terms
 PRIVATE_TERMS=
 GITHUB_ACTIONS=
 export POOLTIME_PRIVATE_TERMS_FILE PRIVATE_TERMS GITHUB_ACTIONS
+# Nor their git identity.
+GIT_CONFIG_GLOBAL=/dev/null
+GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
+unset EMAIL CHECK_AUTHORS GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
 failures=0
 fail() {
@@ -130,6 +136,116 @@ diff -u ../want ../out >&2 || fail "--base: findings differ"
 status=0
 "$check" --base HEAD --allow-file "$allow" >../out 2>../err || status=$?
 [ "$status" = 0 ] || fail "--base HEAD: exit $status, want 0"
+cd ..
+
+# 7. Who commits are by. `expect NAME STATUS COMMAND...` runs it and wants that exit status, and no
+#    address in the output, whatever it is.
+expect() {
+    name=$1 want=$2
+    shift 2
+    status=0
+    "$@" >"$work/out" 2>"$work/err" || status=$?
+    [ "$status" = "$want" ] || {
+        cat "$work/out" "$work/err" >&2
+        fail "$name: exit $status, want $want"
+    }
+    if grep -q '@' "$work/out" "$work/err"; then
+        fail "$name: an address was printed"
+    fi
+}
+says() {
+    grep -q -e "$1" "$work/out" "$work/err" || fail "$name: does not say '$1'"
+}
+# staged [VAR=VALUE...]; through env, as sh may keep what is set in front of a function.
+staged() { env "$@" "$check" --staged --allow-file "$allow"; }
+authors() { CHECK_AUTHORS=true "$check" --base "$1" --allow-file "$allow"; }
+# commit SUBJECT AUTHOR AUTHOR-ADDRESS [COMMITTER-ADDRESS]
+commit() {
+    GIT_AUTHOR_NAME=$2 GIT_AUTHOR_EMAIL=$3 GIT_COMMITTER_NAME=$2 GIT_COMMITTER_EMAIL=${4:-$3} \
+        git -c commit.gpgsign=false commit -q --allow-empty -m "$1"
+}
+
+# 7a. --staged: the next commit needs an address that was given to git; any will do.
+git init -q authors
+cd authors
+expect 'no identity' 1 staged
+says 'next commit: git has no configured author address (author)'
+says 'next commit: git has no configured committer address (author)'
+says 'Set up a checkout'
+git config user.name Someone
+expect 'name only, address made up' 1 staged
+git config user.useConfigOnly true
+expect 'name only, useConfigOnly' 1 staged
+expect 'EMAIL that useConfigOnly refuses' 1 staged EMAIL=someone@contributor.example
+git config user.useConfigOnly false
+expect 'EMAIL' 0 staged EMAIL=someone@contributor.example
+git config user.email ''
+expect 'empty address' 1 staged
+git config --unset user.email
+expect 'author only' 1 staged GIT_AUTHOR_EMAIL=someone@contributor.example
+says 'no configured committer address'
+expect 'addresses from the environment' 0 staged GIT_AUTHOR_EMAIL=someone@contributor.example \
+    GIT_COMMITTER_EMAIL=someone@contributor.example
+git config user.email someone@contributor.example
+git config user.useConfigOnly true
+expect "a contributor's own address" 0 staged
+
+# 7b. --base with CHECK_AUTHORS: GitHub's addresses and the project's. The project's are the
+#     authors of squash merges, not of whatever else main holds.
+commit 'made on a machine' Old old@machine.local
+commit 'pushed, looks merged (#1)' Old other@machine.local
+commit 'feat: one (#2)' Owner owner@project.example noreply@github.com
+commit 'web edit' Else else@elsewhere.example noreply@github.com
+commit 'chore: release (#3)' 'robot[bot]' robot@bots.example noreply@github.com
+commit 'feat: outside help (#4)' Helper helper@contributor.example noreply@github.com
+commit 'chore: release (#5)' 'robot[bot]' '1+robot[bot]@users.noreply.github.com' noreply@github.com
+main=$(git rev-parse HEAD)
+try() { # NAME STATUS AUTHOR-ADDRESS [COMMITTER-ADDRESS]
+    git checkout -q --detach "$main"
+    commit 'work' Someone "$3" "${4:-$3}"
+    expect "$1" "$2" authors "$main"
+}
+try "the project's address, after an outside contribution" 0 owner@project.example
+try "the project's address, other case" 0 Owner@Project.example
+try "GitHub's noreply address" 0 1+someone@users.noreply.github.com
+try "a bot's commit" 0 '1+robot[bot]@users.noreply.github.com' noreply@github.com
+try 'an edit on the website' 0 owner@project.example noreply@github.com
+try 'a made-up author' 1 login@machine.local owner@project.example
+says "^commit $(git rev-parse --short HEAD): author address is neither"
+if grep -q 'committer address' "$work/out"; then fail 'a made-up author: committer reported too'; fi
+try 'a made-up committer' 1 owner@project.example login@machine.local
+says "^commit $(git rev-parse --short HEAD): committer address is neither"
+try 'an address from an old commit on main' 1 old@machine.local
+try 'an address from a pushed commit that looks merged' 1 other@machine.local
+try 'an address from a commit that is no squash merge' 1 else@elsewhere.example
+try "a bot's address outside GitHub" 1 robot@bots.example
+GITHUB_ACTIONS=true
+try 'in CI' 1 login@machine.local
+GITHUB_ACTIONS=
+says '^::error::commit '
+expect 'without CHECK_AUTHORS (forks, locally)' 0 "$check" --base "$main" --allow-file "$allow"
+commit 'a good one on top' Someone owner@project.example
+expect 'a made-up one further down' 1 authors "$main"
+expect 'nothing new' 0 authors HEAD
+
+# 7c. Without the merges on main the project's address is unknown: say so, don't guess.
+git checkout -q --detach "$main"
+commit 'feat: two (#6)' Owner owner@project.example noreply@github.com
+commit 'work' Someone owner@project.example
+git branch -f work
+cd ..
+git clone -q --depth 1 --branch work "file://$work/authors" shallow
+cd shallow
+expect 'shallow clone without the base' 2 authors "$main"
+cd ..
+git init -q unrelated
+cd unrelated
+commit 'first' Someone someone@contributor.example
+commit 'second' Someone someone@contributor.example
+expect 'no history of main' 2 authors HEAD~1
+says 'fetch all of main'
+commit 'third' Someone 1+someone@users.noreply.github.com
+expect "no history of main, GitHub's address" 0 authors HEAD~1
 cd ..
 
 if [ "$failures" -gt 0 ]; then
