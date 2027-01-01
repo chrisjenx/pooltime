@@ -48,8 +48,9 @@ cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on Linux (arm64 and
-x86_64). macOS runs clippy, the docs check and the tests, for a pull request only some of them (next
-section).
+x86_64). macOS runs the docs check and the tests, for a pull request only some of them (next
+section). `all checks` is the last job of a pull request and green only when every other job of that
+workflow did its part.
 
 ### macOS in CI
 
@@ -64,11 +65,15 @@ can find something:
 - Changes that can't matter on macOS (docs, the phone app, a release's version bump) run the Rust
   checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
   macOS too.
-- For a pull request, macOS leaves out the tests of parts that are the same on every system (the
+- For a pull request, **Linux compiles the macOS tests and Macs only run them**
+  (`.github/workflows/tests.yml`): compiling takes 10 GB and GitHub's Macs have 7. The Rust compiler is the same;
+  the C code of dependencies and the linking go through `scripts/cross-macos/cc`. Clippy for macOS runs on Linux too.
+  So after an update of a dependency with C code, or a call to a system function or framework that is new here, look at
+  the macOS check on `main`: that one compiles and links everything on a Mac, as the release does.
+- For a pull request, macOS leaves out the doc tests and the tests of parts that are the same on every system (the
   view's screens, push and the API translation, among others); Linux runs them. The
-  list is `profile.ci-macos` in `.config/nextest.toml`. Clippy leaves out the test code there. On
-  `main`, macOS runs every test and lints everything, so what only macOS shows in those parts comes
-  up there, before the release.
+  list is `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so what only macOS shows in
+  those parts comes up there, before the release.
 - On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
   the newer one tests both. Before merging the release pull request, see that the macOS check of the
   newest commit on `main` that has one is green (a release or docs commit has none), and that the
@@ -90,7 +95,7 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
 - **Merge as soon as checks and reviews are good** and the owner has looked where they must ("UI changes", step 5).
   If only checks are left, a background command may wait and merge: only the reviewed commit
   (`gh pr merge N --squash --match-head-commit <sha> --subject "<title> (#N)"`), and only when every expected check passed, none missing or
-  cancelled. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
+  cancelled: `all checks` of CI, and the other workflows' checks. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
 - Take `main` in only for a conflict or a change yours depends on.
 
 ### Leak check (this repository is public)
