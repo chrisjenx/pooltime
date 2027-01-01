@@ -89,7 +89,7 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
   security or privacy problem, something untrue. The rest goes into an issue and holds nothing up.
 - **Merge as soon as checks and reviews are good** and the owner has looked where they must ("UI changes", step 5).
   If only checks are left, a background command may wait and merge: only the reviewed commit
-  (`gh pr merge --squash --match-head-commit <sha>`), and only when every expected check passed, none missing or
+  (`gh pr merge N --squash --match-head-commit <sha> --subject "<title> (#N)"`), and only when every expected check passed, none missing or
   cancelled. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
 - Take `main` in only for a conflict or a change yours depends on.
 
