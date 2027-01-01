@@ -16,6 +16,9 @@ const DAY: i64 = 86_400;
 const MIB: i64 = 1024 * 1024;
 /// Journal requests deleted per step while enforcing the size cap.
 const SIZE_BATCH: i64 = 100;
+/// Sent alerts are kept at least this long, however short the journal: they are what keeps an alert
+/// that still holds (a login expiring in days) from being sent again.
+const ALERTS_MIN_DAYS: i64 = 30;
 /// `VACUUM` once more than this fraction of pages is on the freelist.
 const VACUUM_FREE_FRACTION: f64 = 0.10;
 
@@ -108,7 +111,8 @@ fn prune_journal(
     rep.journal_requests_by_age =
         tx.execute("DELETE FROM journal_requests WHERE ts < ?1", [cutoff])? as u64;
     rep.timeline = tx.execute("DELETE FROM timeline WHERE ts < ?1", [cutoff])? as u64;
-    rep.alerts_sent = tx.execute("DELETE FROM alerts_sent WHERE ts < ?1", [cutoff])? as u64;
+    let alerts_cutoff = now - i64::from(cfg.journal_days).max(ALERTS_MIN_DAYS) * DAY;
+    rep.alerts_sent = tx.execute("DELETE FROM alerts_sent WHERE ts < ?1", [alerts_cutoff])? as u64;
     tx.commit()?;
 
     // Row ceiling: drop everything older than the newest `journal_max_requests` rows (0 = no
@@ -152,8 +156,9 @@ fn prune_journal(
         rep.journal_attempts += attempts as u64;
         rep.journal_requests_by_size += requests as u64;
     }
-    // A working directory.s project label lives as long as the journal holds one of its requests.
-    rep.cwd_projects = super::projects::prune_orphans(conn)? as u64;
+    // A working directory's project label lives as long as the journal holds one of its requests. A
+    // request is in the journal only once it ended, its label from its start: new ones stay.
+    rep.cwd_projects = super::projects::prune_orphans(conn, now - DAY)? as u64;
     Ok(())
 }
 
@@ -334,6 +339,32 @@ mod tests {
         assert_eq!(count(&store, "SELECT count(*) FROM journal_attempts"), 1);
         assert_eq!(count(&store, "SELECT count(*) FROM timeline"), 1);
         assert_eq!(count(&store, "SELECT count(*) FROM alerts_sent"), 1);
+    }
+
+    /// An alert is not sent again while its row is there: a short journal must not repeat it.
+    #[tokio::test]
+    async fn a_short_journal_keeps_what_was_alerted() {
+        let (_d, store) = open();
+        store
+            .exec(|c| {
+                insert_request(c, "r", NOW - 2 * DAY, "m");
+                c.execute(
+                    "INSERT INTO alerts_sent(key, ts) VALUES ('a:expiring_3d:1', ?1)",
+                    [NOW - 2 * DAY],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for journal_days in [1, 0] {
+            let cfg = RetentionCfg {
+                journal_days,
+                ..Default::default()
+            };
+            prune(&store, &cfg, now()).await.unwrap();
+            assert_eq!(count(&store, "SELECT count(*) FROM journal_requests"), 0);
+            assert_eq!(count(&store, "SELECT count(*) FROM alerts_sent"), 1);
+        }
     }
 
     #[tokio::test]

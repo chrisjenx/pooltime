@@ -591,6 +591,38 @@ async fn every_transition_emits_event_and_timeline_row() {
     }
 }
 
+/// An account without credentials needed a login before the restart too: no new transition, whose
+/// time would make the alert a new one.
+#[tokio::test]
+async fn a_restart_does_not_repeat_that_an_account_needs_a_login() {
+    let f = fixture();
+    let a = id("a");
+    f.book.reevaluate(&a, false, t(0));
+    f.book.flush().await.unwrap();
+    assert_eq!(timeline_rows(&f.store).len(), 1);
+
+    // Nor one where state was saved too, and in between it has one.
+    for restart in 1..3 {
+        let book = StateBook::load_at(f.store.clone(), t(100 * restart)).unwrap();
+        let now = t(100 * restart + 1);
+        let status = book.reevaluate(&a, false, now);
+        assert_eq!(status, AccountStatus::NeedsLogin);
+        book.record_usage_check_error(&a, now, "timeout");
+        book.flush().await.unwrap();
+        assert_eq!(timeline_rows(&f.store).len(), 1, "restart {restart}");
+    }
+
+    // Signed in while the pool was down: that is a change.
+    let book = StateBook::load_at(f.store.clone(), t(1000)).unwrap();
+    assert_eq!(book.reevaluate(&a, true, t(1001)), AccountStatus::Ready);
+    book.flush().await.unwrap();
+    assert_eq!(timeline_rows(&f.store).len(), 2);
+    let book = StateBook::load_at(f.store.clone(), t(2000)).unwrap();
+    book.reevaluate(&a, true, t(2001));
+    book.flush().await.unwrap();
+    assert_eq!(timeline_rows(&f.store).len(), 2);
+}
+
 #[tokio::test]
 async fn state_survives_restart() {
     let dir = tempfile::tempdir().unwrap();

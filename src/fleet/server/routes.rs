@@ -776,8 +776,11 @@ async fn report(
 
 /// An agent's long poll. One that sends `ack` gets acked delivery (see the registry); one that
 /// doesn't (older) gets each command once. The answer's [`ACKS_HEADER`] tells the agent which.
+/// A server that handed over to a newer one answers at once: its exit would cut the wait, and the
+/// agent's next poll reaches the new one.
 async fn poll_commands(
     State(state): State<Shared>,
+    closing: Option<axum::Extension<super::Closing>>,
     headers: HeaderMap,
     Query(q): Query<CommandPoll>,
 ) -> Result<Response, ApiError> {
@@ -789,6 +792,8 @@ async fn poll_commands(
     let deadline = Instant::now() + Duration::from_secs(q.wait.min(60));
     // Each slice counts as a heartbeat, so a long wait never makes the machine look stale.
     let slice = (state.settings.stale_after / 3).max(Duration::from_millis(10));
+    let mut closing = closing.map(|axum::Extension(c)| c);
+    let mut closed = false;
     loop {
         let notify = state
             .registry()
@@ -800,7 +805,7 @@ async fn poll_commands(
             state.registry().take_commands(&p.name)
         };
         let left = deadline.saturating_duration_since(Instant::now());
-        if !cmds.is_empty() || left.is_zero() {
+        if !cmds.is_empty() || left.is_zero() || closed {
             let mut resp = Json(cmds).into_response();
             if acks.is_some() {
                 resp.headers_mut()
@@ -808,7 +813,15 @@ async fn poll_commands(
             }
             return Ok(resp);
         }
-        let _ = tokio::time::timeout(left.min(slice), notify.notified()).await;
+        tokio::select! {
+            _ = tokio::time::timeout(left.min(slice), notify.notified()) => {}
+            () = async {
+                match closing.as_mut() {
+                    Some(c) => c.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => closed = true,
+        }
     }
 }
 

@@ -1839,6 +1839,18 @@ pub async fn serve(
 }
 
 /// [`serve`]; once the task is dropped, the requests still open are cut when `ended` turns true.
+/// On every request: resolves once this server takes no more connections (a newer generation has
+/// the port), for the requests that only wait.
+#[derive(Clone)]
+pub(super) struct Closing(watch::Receiver<()>);
+
+impl Closing {
+    pub(super) async fn wait(&mut self) {
+        // Only ever an error: the sender is never used, only dropped.
+        while self.0.changed().await.is_ok() {}
+    }
+}
+
 async fn serve_until_ended(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
@@ -1851,6 +1863,7 @@ async fn serve_until_ended(
     // machine's next inference call opens a connection to the server that serves now rather
     // than reaching this one's pool on an old HTTP/2 connection.
     let (_open, closing) = watch::channel(());
+    let router = router.layer(axum::Extension(Closing(closing.clone())));
     loop {
         // Transient errors (ECONNABORTED, EMFILE) must not end the loop and take the server down.
         let tcp = match listener.accept().await {
@@ -2057,6 +2070,61 @@ mod tests {
         assert_eq!(got.into_data().as_ref(), b"still");
         drop((view, agent));
         assert_eq!(lingering.await.unwrap(), 0);
+    }
+
+    /// A pool generation that handed off and exits once drained: its exit would cut the command
+    /// polls that wait, which a proxy in front answers with an error.
+    #[tokio::test]
+    async fn a_server_that_hands_over_ends_the_command_polls_that_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = FleetCfg {
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            ..Default::default()
+        };
+        let hosted = Hosted::open(dir.path(), &cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(hosted.clone().serve_on(listener));
+        let pem = std::fs::read_to_string(dir.path().join("tls/cert.pem")).unwrap();
+        let token = hosted.auth.issue_internal("m:test", Role::Machine).unwrap();
+        let client = tls::pinned_client(&pem).unwrap();
+        let ask = |req: reqwest::RequestBuilder| {
+            req.header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+            )
+            .bearer_auth(&token)
+            .send()
+        };
+        let report = crate::fleet::proto::MachineReport {
+            machine: "m:test".into(),
+            ..Default::default()
+        };
+        ask(client
+            .post(format!("https://{addr}/fleet/v1/report"))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&report).unwrap()))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        let commands = format!("https://{addr}/fleet/v1/commands?wait=60&ack=");
+        let mut poll = std::pin::pin!(ask(client.get(commands)));
+        let early = tokio::time::timeout(Duration::from_millis(500), poll.as_mut()).await;
+        assert!(early.is_err(), "a poll waits for a command");
+
+        serving.abort();
+        let _ = serving.await;
+        let answer = tokio::time::timeout(Duration::from_secs(30), poll)
+            .await
+            .expect("the poll ends with the handover, not with its own time")
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+        assert!(answer
+            .headers()
+            .contains_key(crate::fleet::proto::ACKS_HEADER));
+        assert_eq!(answer.text().await.unwrap(), "[]");
     }
 
     fn machine(state: &FleetState, caps: &[&str]) {

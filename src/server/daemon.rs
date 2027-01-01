@@ -400,15 +400,15 @@ fn spawn_tasks(
             app.state.clone(),
             store.clone(),
         ),
-        spawn_every("retention prune", RETENTION_EVERY, move || {
-            let (store, cfg) = (store.clone(), retention_cfg.clone());
-            async move {
-                // Local time: usage-history buckets follow the local ISO weeks of the burn report.
-                let now = OffsetDateTime::now_utc();
-                let now = now.to_offset(crate::analytics::local_offset(now));
-                match prune(&store, &cfg, now).await {
-                    Ok(r) => tracing::debug!(report = ?r, "retention prune finished"),
-                    Err(e) => tracing::warn!(error = %e, "retention prune failed"),
+        spawn_every("retention prune", RETENTION_EVERY, {
+            let app = app.clone();
+            move || {
+                let (app, store, cfg) = (app.clone(), store.clone(), retention_cfg.clone());
+                async move {
+                    // Local time: usage-history buckets follow the local ISO weeks of the burn report.
+                    let now = OffsetDateTime::now_utc();
+                    let now = now.to_offset(crate::analytics::local_offset(now));
+                    retain(&store, &app.projects, &cfg, now).await;
                 }
             }
         }),
@@ -568,6 +568,25 @@ async fn serve_supervised(
         let stays = kind == StopKind::Handoff && outcome != Outcome::Forced;
         (outcome, stays.then_some(ctl))
     })
+}
+
+/// One retention run. Directories whose project label went with their last request are forgotten
+/// by `projects` too, or their next requests would count as `unknown` until a restart.
+async fn retain(
+    store: &Store,
+    projects: &crate::analytics::attribution::ProjectCache,
+    cfg: &crate::config::RetentionCfg,
+    now: OffsetDateTime,
+) {
+    match prune(store, cfg, now).await {
+        Ok(r) => {
+            if r.cwd_projects > 0 {
+                projects.clear();
+            }
+            tracing::debug!(report = ?r, "retention prune finished");
+        }
+        Err(e) => tracing::warn!(error = %e, "retention prune failed"),
+    }
 }
 
 /// The account state book, with the configured counter window and access-denied cooldown.
@@ -784,6 +803,44 @@ mod tests {
         assert!(current.exists(), "the file being written was deleted");
         assert!(!task.is_finished());
         task.abort();
+    }
+
+    /// A directory used again after its last request left the journal: its label was pruned, and
+    /// its usage counted as `unknown` until a restart.
+    #[tokio::test]
+    async fn a_directory_whose_label_was_pruned_gets_it_back_with_its_next_request() {
+        use crate::store::projects::projects;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("pooltime.db")).unwrap());
+        let cache = crate::analytics::attribution::ProjectCache::default();
+        let now = OffsetDateTime::now_utc();
+        let labelled = |hash: String| {
+            let store = store.clone();
+            async move {
+                for _ in 0..500 {
+                    if store.read(projects).unwrap().contains_key(&hash) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        let cwd = "/nonexistent-pooltime-test/src/acme";
+        let long_ago = (now - time::Duration::days(40)).unix_timestamp();
+        let hash = cache.observe(&store, cwd, long_ago).unwrap();
+        assert!(labelled(hash.clone()).await);
+        // Marked as mapped right after its write lands: flush that before the prune.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        retain(&store, &cache, &Default::default(), now).await;
+        assert!(store.read(projects).unwrap().is_empty());
+        cache.observe(&store, cwd, now.unix_timestamp());
+        assert!(labelled(hash.clone()).await, "labelled again");
+
+        // A request still running is not in the journal yet: its new directory keeps its label.
+        retain(&store, &cache, &Default::default(), now).await;
+        assert!(store.read(projects).unwrap().contains_key(&hash));
     }
 
     #[test]
