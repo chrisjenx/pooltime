@@ -217,7 +217,7 @@ fn a_dialog_is_read_when_it_opens_and_answered_with_what_was_shown() {
     // It came up only now.
     p.quick(KeyCode::Char('2'));
     p.quick(KeyCode::Enter);
-    assert_eq!(p.says(), "not sent: enter again");
+    p.has("not sent: enter again");
     p.key(KeyCode::Char('2'));
     assert!(p.says().starts_with("enter to answer: Green"));
     p.quick(KeyCode::Enter);
@@ -347,7 +347,7 @@ fn a_dialog_with_several_questions_goes_step_by_step_with_one_reply() {
     // An `enter` that was meant for the one before.
     p.quick(KeyCode::Char('3'));
     p.quick(KeyCode::Enter);
-    assert_eq!(p.says(), "not sent: enter again");
+    p.has("not sent: enter again");
     p.key(KeyCode::Enter);
     p.has("? How long?   question 3 of 3");
     p.key(KeyCode::Char('3'));
@@ -405,7 +405,7 @@ fn another_dialog_of_the_same_session_is_another_question() {
     let since = p.now + Duration::from_secs(1);
     p.app.lists.page.as_mut().unwrap().moved = Some(since);
     assert_eq!(p.quick(KeyCode::Enter), Action::None);
-    assert_eq!(p.says(), "not sent: enter again");
+    p.has("not sent: enter again");
     assert!(p.app.lists.held.is_empty());
     // An answer that is held when the dialog changes still names the first.
     let mut f = able();
@@ -985,10 +985,7 @@ fn words_for_a_session_stay_its_own_while_it_takes_no_answer() {
     p.has("4 ✎ blue but not the dark one");
     p.has("Its session takes no answer from here right now: → opens it.");
     assert_eq!(p.key(KeyCode::Enter), Action::None);
-    assert_eq!(
-        p.says(),
-        "not sent: its session takes no answer from here right now"
-    );
+    p.has("not sent: its session takes no answer from here right now");
     p.key(KeyCode::Up);
     assert_eq!(p.key(KeyCode::Enter), Action::None);
     p.has("4 ✎ blue but not the dark one");

@@ -1,7 +1,7 @@
-//! What the assistant decides by itself, as the page shows it: a change of it in a frame of its own,
-//! what it decided since the owner was last here, and all of it behind "What it decides".
+//! What the assistant decides by itself, as the list shows it: a change of it in a frame of its own, and
+//! what it decided since the owner was last here. All of it is on the assistant's own page (`itself`).
 
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -10,22 +10,16 @@ use super::super::super::news::cut;
 use super::super::super::ui::{grey, AMBER, RED};
 use super::super::levels::{self, Went};
 use super::super::{data, script, Fold, Held, HeldState, Key, Open, Spot};
-use super::{bold, ends, fit, green, on_day, scripts, width, Builder, Part, LOW, NARROW};
-use crate::fleet::list::levels::{Area, Change, Decision, Level, Moved, Mover, Said, What, MONTH};
+use super::{bold, ends, fit, green, scripts, width, Builder, LOW, NARROW};
+use crate::fleet::list::levels::{Area, Change, Decision, Level, Moved, Mover, Said, What};
 
 /// The columns of a level's name with its sign, and of an area's.
 pub(super) const LEVEL: usize = 20;
 pub(super) const AREA: usize = 17;
-/// The rows of an area's decisions before the rest is one line.
-const LATEST: usize = 2;
 
 /// What can't be chosen yet.
 fn faint() -> Style {
     Style::new().fg(super::DARK_GREY)
-}
-
-fn white() -> Style {
-    Style::new().fg(Color::White)
 }
 
 /// `●●○ ask about some`
@@ -45,7 +39,7 @@ pub(super) fn fill(mut spans: Vec<Span<'static>>, to: usize) -> Vec<Span<'static
 }
 
 /// What a change is called.
-fn name(c: &Change) -> String {
+pub(super) fn name(c: &Change) -> String {
     match &c.what {
         What::Rule { area, .. } => format!("{}, a new rule", area.name()),
         What::Level { area, .. } => area.name().to_owned(),
@@ -543,7 +537,7 @@ impl Builder<'_> {
         );
         if self.unfolded(Fold::Decided) {
             for (n, d) in its {
-                self.decision(*n, d, None);
+                self.decision(*n, d);
             }
         }
     }
@@ -589,16 +583,15 @@ impl Builder<'_> {
         format!("by {}", all.join(", "))
     }
 
-    /// Something it decided; under its own `area` that need not be said.
-    fn decision(&mut self, n: u64, d: &Decision, area: Option<Area>) {
+    /// Something it decided, with what it went by.
+    fn decision(&mut self, n: u64, d: &Decision) {
         let spot = Spot::Decision(n);
-        let indent = if area.is_some() { 5 } else { 3 };
+        let indent = 3;
         let cost = d.cost.as_ref().map_or(String::new(), |c| format!(", {c}"));
-        let says = match (d.undone_at, area) {
-            (Some(_), _) => "you undid it".to_owned(),
-            (None, Some(_)) => cost.trim_start_matches(", ").to_owned(),
-            (None, None) if d.areas.keys().all(|a| *a == Area::Cleanup) => plain(&d.why),
-            (None, None) => format!("{}, {}{cost}", plain(&d.why), self.by(d)),
+        let says = match d.undone_at {
+            Some(_) => "you undid it".to_owned(),
+            None if d.areas.keys().all(|a| *a == Area::Cleanup) => plain(&d.why),
+            None => format!("{}, {}{cost}", plain(&d.why), self.by(d)),
         };
         let what = plain(&d.what);
         let right = self.who("", d.gone_at);
@@ -612,9 +605,8 @@ impl Builder<'_> {
         let short = Span::styled(short, self.style(&spot, Style::new()));
         let left = fill(vec![self.lead(&spot, indent - 3, indent), short], col);
         let open = self.page.open == Some(Open::Decision(n));
-        let more = !whole && area.is_none();
         // Open, it stands under the row, all of it.
-        let beside = if open && more {
+        let beside = if open && !whole {
             String::new()
         } else {
             says.clone()
@@ -625,19 +617,18 @@ impl Builder<'_> {
             return;
         }
         let deep = indent + 2;
-        if area.is_some() {
-            if cut_off {
-                self.text(&what, deep, Style::new(), Some(spot.clone()));
-            }
-            let why = format!("Why: {}", plain(&d.why));
-            self.text(&why, deep, grey(), Some(spot));
-        } else if more {
+        if !whole {
             let all = match cut_off {
                 true => format!("{what}: {says}"),
                 false => says,
             };
             self.text(&all, deep, grey(), Some(spot));
         }
+        self.about_decision(n, d, deep);
+    }
+
+    /// What can be done about an open decision.
+    pub(super) fn about_decision(&mut self, n: u64, d: &Decision, deep: usize) {
         if self.page.undoing == Some(n) {
             return self.undoing(n, d, deep);
         }
@@ -678,204 +669,7 @@ impl Builder<'_> {
         self.deed_at(Spot::UndoNo(n), "2 Keep it".into(), "", indent);
     }
 
-    // All of it.
-
-    /// The line that leads there.
-    pub(super) fn leads_there(&mut self, picks: &str) {
-        self.begins();
-        let spot = Spot::Decides;
-        let mut line = self.sign(&spot, "▸", grey());
-        let rules = self.read.whole.rules_of(None).count();
-        let rules = match rules {
-            0 => String::new(),
-            1 => ", 1 rule".into(),
-            n => format!(", {n} rules"),
-        };
-        line.push(Span::styled("What it decides", self.style(&spot, grey())));
-        let more = format!("   {} areas{rules}{picks}", self.read.offered.len());
-        line.push(Span::styled(more, grey()));
-        self.push(Line::from(fit(line, self.width)), Some(spot));
-    }
-
-    pub(super) fn all_it_decides(&mut self) {
-        self.part = Part::Decides;
-        self.heading(Line::styled("What it decides", bold()));
-        self.gap();
-        let open = self.page.behind.as_ref().and_then(|b| b.area);
-        for a in Area::ALL {
-            if self.read.offered.contains_key(&a) {
-                self.area(a, open == Some(a));
-            }
-        }
-        self.gap();
-        let never = self.read.whole.changes.iter().filter(|(_, c)| {
-            let v = c.verdict.as_ref();
-            v.is_some_and(|v| v.said == Said::Never) && levels::here(c)
-        });
-        let never: Vec<String> = never
-            .map(|(_, c)| match &c.what {
-                What::Level { area, to, .. } => format!("{}: {}", area.name(), to.name()),
-                What::Rule { area, text, .. } => format!("{}: {}", area.name(), plain(text)),
-                What::Stages { .. } | What::Check { .. } => name(c),
-            })
-            .collect();
-        if !never.is_empty() {
-            let (n, all) = (never.len(), never.join(", "));
-            self.fold(Fold::Never, "Not to be suggested again", Some(n), &all);
-            if self.unfolded(Fold::Never) {
-                for t in &never {
-                    self.text(t, 5, Style::new(), None);
-                }
-            }
-            self.gap();
-        }
-        let text = "When two of these apply, the stricter one counts.";
-        self.text(text, 3, grey(), None);
-    }
-
-    fn area(&mut self, a: Area, open: bool) {
-        self.begins();
-        let spot = Spot::Area(a);
-        let l = &self.read.whole;
-        let is = l.level(a);
-        if open {
-            self.gap();
-        }
-        let sign = if open { "▾" } else { " " };
-        let mut left = self.sign(&spot, sign, Style::new());
-        let style = if open { bold() } else { Style::new() };
-        left.push(Span::styled(a.name(), self.style(&spot, style)));
-        let left = fill(left, 3 + AREA);
-        let left = [left, fill(level(is), LEVEL)].concat();
-        let brief = match l.limit().filter(|_| a == Area::Money) {
-            Some(most) => format!("up to {most} in 30 days, {} spent", l.spent(self.at)),
-            None => self
-                .read
-                .does(a, is)
-                .map_or(String::new(), |o| plain(&o.brief)),
-        };
-        let since = l.moved(a).map(|m| {
-            let day = data::day(m.at, self.at, None);
-            match m.by {
-                Mover::Yes => format!(" · your yes {}", on_day(m.at, self.at)),
-                _ => format!(" · since {day}"),
-            }
-        });
-        let brief = format!("{brief}{}", since.unwrap_or_default());
-        let its = data::decided(self.read, self.at.saturating_sub(MONTH), Some(a));
-        let brief = if self.width < NARROW {
-            String::new()
-        } else {
-            brief
-        };
-        let brief = Span::styled(brief, grey());
-        let left = [left, vec![brief]].concat();
-        let count = vec![Span::styled(its.len().to_string(), grey())];
-        self.push(ends(left, count, self.width), Some(spot));
-        if open {
-            self.gap();
-            self.within(a, &its);
-            self.gap();
-        }
-    }
-
-    /// An open area: what can be done about it, its rules, and what was decided.
-    fn within(&mut self, a: Area, its: &[(u64, &Decision)]) {
-        if self.page.open == Some(Open::Levels(a)) {
-            self.levels(a);
-            self.gap();
-        } else {
-            self.deed(Spot::Levels(a), "Change the level…".into(), "");
-        }
-        let spot = Spot::HowTo(a);
-        let style = self.style(&spot, Style::new());
-        let lead = vec![self.lead(&spot, 3, 5)];
-        let typed = self.page.words.rules.get(&a);
-        self.typed(
-            lead,
-            typed,
-            "Tell the assistant how to decide here",
-            style,
-            spot,
-        );
-        self.gap();
-        let rules: Vec<_> = self.read.whole.rules_of(Some(a)).collect();
-        for (n, r) in rules {
-            let spot = Spot::Rule(n);
-            let on = on_day(r.since, self.at);
-            let whose = match r.change {
-                Some(_) => format!("your yes {on}"),
-                None => format!("your words, {}", on.trim_start_matches("on ")),
-            };
-            let used = its.iter().filter(|(_, d)| d.rule == Some(n)).count();
-            let used = if used > 0 {
-                used.to_string()
-            } else {
-                String::new()
-            };
-            let right = vec![Span::styled(used, grey())];
-            let text = format!("Rule: {}", plain(&r.text));
-            let col = (self.width / 2).max(5 + text.width() + 3);
-            let text = Span::styled(text, self.style(&spot, Style::new()));
-            let left = vec![self.lead(&spot, 3, 5), text];
-            let one = col + whose.width() + width(&right) + 2 <= self.width;
-            let left = match one {
-                true => [fill(left, col), vec![Span::styled(whose.clone(), grey())]].concat(),
-                false => left,
-            };
-            if width(&left) + width(&right) + 2 <= self.width {
-                self.push(ends(left, right, self.width), Some(spot.clone()));
-            } else {
-                self.text(
-                    &format!("Rule: {}", plain(&r.text)),
-                    5,
-                    Style::new(),
-                    Some(spot.clone()),
-                );
-            }
-            if !one {
-                self.text(&whose, 7, grey(), Some(spot));
-            }
-            if self.page.open == Some(Open::Rule(n)) {
-                self.deed_at(Spot::EndRule(n), "Remove this rule".into(), "", 7);
-            }
-        }
-        self.gap();
-        let fold = Fold::More(a);
-        let all = self.unfolded(fold) || its.len() <= LATEST + 1;
-        let first = if all { its.len() } else { LATEST };
-        for (n, d) in &its[..first] {
-            self.decision(*n, d, Some(a));
-        }
-        if !all {
-            let rest = &its[first..];
-            let undone = rest.iter().filter(|(_, d)| d.undone_at.is_some()).count();
-            let undone = match undone {
-                0 => String::new(),
-                n => format!(", {n} of them undone by you"),
-            };
-            let label = format!("▸ {} more{undone}", rest.len());
-            self.deed(Spot::Fold(fold), label, "");
-        }
-    }
-
-    /// The levels of an area, with what each lets the assistant do.
-    fn levels(&mut self, a: Area) {
-        let offered = self.read.offered.get(&a).map_or(&[][..], |o| o);
-        for (i, o) in offered.iter().enumerate() {
-            self.one_level(a, i + 1, o);
-            if (a, o.level) == (Area::Money, Level::All) {
-                let indent = if self.width >= NARROW { 7 + LEVEL } else { 7 };
-                let lead = vec![Span::raw(" ".repeat(indent)), Span::raw("✎ ")];
-                let typed = Some(&self.page.words.limit);
-                let hint = match self.read.whole.limit() {
-                    Some(most) => format!("now {most}: type another limit"),
-                    None => "type the limit, such as 50 €".to_owned(),
-                };
-                self.typed(lead, typed, &hint, grey(), Spot::Level(a, o.level));
-            }
-        }
-    }
+    // A level.
 
     /// Level `n` of an area, with what it lets the assistant do.
     pub(super) fn one_level(&mut self, a: Area, n: usize, o: &data::Offered) {
@@ -887,7 +681,7 @@ impl Builder<'_> {
         };
         let number = Span::styled(number, self.style(&spot, Style::new()));
         let lead = [vec![self.lead(&spot, 3, 5), number], level(o.level)].concat();
-        let style = if self.on(&spot) { white() } else { grey() };
+        let style = super::itself::lit_text(self.on(&spot));
         let (lead, indent) = match self.width >= NARROW {
             true => (fill(lead, 7 + LEVEL), 7 + LEVEL),
             false => {
@@ -895,7 +689,16 @@ impl Builder<'_> {
                 (vec![Span::raw(" ".repeat(7))], 7)
             }
         };
-        let text = wrap(&plain(&o.does), self.width.saturating_sub(indent + 1));
+        let room = self.width.saturating_sub(indent + 1);
+        let does = plain(&o.does);
+        // On its own page each sentence has its line: what it does, and what it still asks.
+        let text: Vec<String> = match self.page.behind.is_some() {
+            true => does
+                .split_inclusive(". ")
+                .flat_map(|t| wrap(t, room))
+                .collect(),
+            false => wrap(&does, room),
+        };
         for (i, t) in text.into_iter().enumerate() {
             let lead = match i {
                 0 => lead.clone(),

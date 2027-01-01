@@ -11,12 +11,13 @@ use super::super::input::Input;
 use super::super::model::plain;
 use super::super::ui::input_room;
 use super::levels::SAYS;
+use super::rows::{first_of_more, Builder, NoTurn};
 use super::{
-    asked, attach, data, pictures, put_back, Asks, Digit, Do, Fold, HeldState, Key, Open, Page,
-    Said, Spot, TOO_SOON,
+    asked, attach, data, pictures, put_back, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open,
+    Page, Read, Said, Spot, TOO_SOON,
 };
 use crate::fleet::list::levels::{Area, Level};
-use crate::fleet::list::MAX_TEXT;
+use crate::fleet::list::{Running, MAX_TEXT};
 use crate::fleet::prompt::MAX_WORDS;
 use crate::util::now_ms;
 
@@ -280,15 +281,21 @@ impl Page {
                 };
                 with(vec![who.into(), answers(n)])
             }
-            Spot::Way(s)
-                if self
-                    .behind
-                    .as_ref()
-                    .is_some_and(|b| b.step.as_ref() == Some(s)) =>
-            {
-                vec!["↓ for what you can do".into(), chat]
+            Spot::Way(s) => {
+                let step = self.behind.as_ref().and_then(|b| b.step.as_ref());
+                let says = match step == Some(s) {
+                    true => "↓ for what you can do",
+                    false => "enter to see what you can do",
+                };
+                vec![says.into(), chat]
             }
-            Spot::Way(_) => vec!["enter to see what you can do".into(), chat],
+            Spot::Steps => vec![
+                say(
+                    "to change these steps, tell the assistant",
+                    "to change them, tell it",
+                ),
+                chat,
+            ],
             Spot::ReadWay(_) => vec!["enter to read it".into(), chat],
             Spot::EndWay(_) => vec!["enter to take it back".into(), chat],
             Spot::Question(k) if app.said_yes(k) => vec!["↓ enter to take it back".into(), chat],
@@ -299,13 +306,87 @@ impl Page {
             }
             Spot::Read(..) => vec!["↓ for the rest of it".into(), chat],
             Spot::Back(_) => vec!["enter to take it back".into(), chat],
-            Spot::Levels(_) => vec![say("enter to see the levels", "enter: levels"), chat],
             Spot::Level(a, l) => {
-                let is = self.read.as_ref().is_some_and(|r| r.whole.level(*a) == *l);
-                vec![match is {
-                    true => "enter to leave it as it is".to_owned(),
-                    false => format!("enter to set it to “{}”", l.name()),
-                }]
+                let read = self.read.as_ref();
+                let n = read.and_then(|r| r.offered.get(a)).map_or(0, Vec::len);
+                let is = read.is_some_and(|r| r.whole.level(*a) == *l);
+                // There a number is the limit.
+                let moves = match a {
+                    Area::Money => "↑↓ move".to_owned(),
+                    _ => format!("↑↓ or 1–{n} move"),
+                };
+                match (is, self.what_now(*a, *l)) {
+                    (true, _) => vec![moves, "enter sets the one at ❯".into()],
+                    (false, Some(t)) if !short => {
+                        vec![format!("enter sets it: from now on {t}")]
+                    }
+                    (false, _) => vec![format!("enter sets it to “{}”", l.name())],
+                }
+            }
+            Spot::Area(a) => {
+                let open = self.behind.as_ref().is_some_and(|b| b.area == Some(*a));
+                let offered = self.read.as_ref().and_then(|r| r.offered.get(a));
+                let n = match offered.map_or(0, Vec::len) {
+                    2 => "two",
+                    _ => "three",
+                };
+                match (open, short) {
+                    (true, _) => vec!["↓ for its levels".into(), "enter closes it".into(), chat],
+                    (false, true) => {
+                        vec![format!("↑↓ · enter: an area's {n} levels"), chat]
+                    }
+                    (false, false) => vec![
+                        "↑↓ to choose".into(),
+                        format!("enter on an area shows its {n} levels"),
+                        "opt+↑↓ next part".into(),
+                        chat,
+                    ],
+                }
+            }
+            Spot::Assistant => vec![
+                say(
+                    "enter opens the assistant's settings and sessions",
+                    "enter opens it",
+                ),
+                say("opt+↑ the part before", "opt+↑ part before"),
+                chat,
+            ],
+            Spot::Turn => {
+                let paused =
+                    (self.read.as_ref()).is_some_and(|r| r.whole.about.running == Running::Paused);
+                let says = match paused {
+                    true => say(
+                        "enter to let it go on or turn it off: it says first what that does",
+                        "enter: let it go on, turn it off",
+                    ),
+                    false => say(
+                        "enter to pause it or turn it off: it says first what that does",
+                        "enter: pause it, turn it off",
+                    ),
+                };
+                vec![says, chat]
+            }
+            Spot::Fold(f) if self.behind.is_some() => {
+                let says = match self.unfolded.contains(f) {
+                    true => "enter closes it",
+                    false => "enter opens it",
+                };
+                vec![says.into(), say("opt+↑↓ next part", "opt+↑↓ part"), chat]
+            }
+            Spot::Session(id) => {
+                let name = self.read.as_ref().and_then(|r| {
+                    let s = data::session(app, id)?;
+                    Some(r.short(&s.info.name))
+                });
+                let name = name.unwrap_or_default();
+                vec![
+                    say(
+                        &format!("→ or enter opens the session {name}"),
+                        "→ or enter opens it",
+                    ),
+                    say("opt+↑ the part before", "opt+↑ part before"),
+                    chat,
+                ]
             }
             Spot::EndRule(_) => vec!["enter to remove it".into(), chat],
             Spot::Undo(_) => vec![
@@ -330,7 +411,7 @@ impl Page {
             Spot::Request(n) if self.open == Some(Open::Request(*n)) => {
                 with(vec!["↓ for what you can do".into()])
             }
-            Spot::On(..) | Spot::Session(_) => vec!["enter to open the session".into(), chat],
+            Spot::On(..) => vec!["enter to open the session".into(), chat],
             Spot::Link(..) => vec!["enter to open it in your browser".into(), chat],
             Spot::Drop(_) => vec![
                 say("enter to see what that does", "enter: what that does"),
@@ -351,11 +432,7 @@ impl Page {
             | Spot::Fold(_)
             | Spot::Tell(_)
             | Spot::Decision(_)
-            | Spot::Decides
-            | Spot::Ways
-            | Spot::Area(_)
             | Spot::Rule(_)
-            | Spot::Turn
             | Spot::HowTo(_) => {
                 vec!["↑↓ to choose, enter to open".into(), chat]
             }
@@ -363,35 +440,75 @@ impl Page {
     }
 
     /// What `esc` does now, and the same in fewer words.
-    pub fn esc_says(&self) -> (&'static str, &'static str) {
+    pub fn esc_says(&self) -> (String, String) {
+        let (long, short) = self.back_says();
+        match self.typed() {
+            None => (long, short),
+            // In text `←` moves the cursor.
+            Some(_) => (
+                long.trim_start_matches("← or ").to_owned(),
+                short.trim_start_matches("← ").to_owned(),
+            ),
+        }
+    }
+
+    fn back_says(&self) -> (String, String) {
+        let say = |long: &str, short: &str| (long.to_owned(), short.to_owned());
         let typed = self.typed().is_some();
         match self.typing() {
-            Typing::Find => return ("esc ends finding", "esc ends"),
-            Typing::Own(_) if self.lifted.is_some() => return ("esc puts it back", "esc: back"),
+            Typing::Find => return say("esc ends finding", "esc ends"),
+            Typing::Own(_) if self.lifted.is_some() => return say("esc puts it back", "esc: back"),
             Typing::Own(_) | Typing::Tell(_) | Typing::Rule(_) | Typing::Limit if typed => {
-                return ("esc keeps it for later", "esc keeps it")
+                return say("esc keeps it for later", "esc keeps it")
             }
             _ => {}
         }
         match &self.open {
-            _ if self.dropping.is_some() => ("esc keeps it", "esc keeps it"),
-            _ if self.undoing.is_some() => ("esc keeps it", "esc keeps it"),
-            Some(Open::Question(Key::Change(_))) => ("esc closes it", "esc closes"),
-            Some(Open::Question(_)) => ("esc closes the question", "esc closes"),
-            Some(Open::Request(_)) => ("esc closes the request", "esc closes"),
-            Some(Open::Decision(_) | Open::Levels(_) | Open::Rule(_)) => {
-                ("esc closes it", "esc closes")
+            _ if self.dropping.is_some() => say("esc keeps it", "esc keeps it"),
+            _ if self.undoing.is_some() => say("esc keeps it", "esc keeps it"),
+            Some(Open::Question(Key::Change(_))) => say("esc closes it", "esc closes"),
+            Some(Open::Question(_)) => say("esc closes the question", "esc closes"),
+            Some(Open::Request(_)) => say("esc closes the request", "esc closes"),
+            Some(Open::Levels(a)) if self.sets(*a) => say("← or esc closes it", "esc closes"),
+            Some(Open::Levels(a)) if matches!(self.at, Spot::Level(..)) => (
+                format!("esc changes nothing: {}", self.stays(*a)),
+                "esc changes nothing".into(),
+            ),
+            // The cursor is in something else by now.
+            Some(Open::Levels(a)) if !self.in_open_area(*a) => {
+                say(&format!("← or esc closes {}", a.name()), "esc closes")
             }
-            None if typed && self.esc.is_some() => ("esc again to clear", "esc: clear"),
-            None if typed => ("esc twice to clear", "esc twice: clear"),
-            None => match self.behind.as_ref().map(|b| b.area) {
-                Some(Some(_)) => ("esc closes the area", "esc closes"),
-                Some(None) if self.behind.as_ref().is_some_and(|b| b.step.is_some()) => {
-                    ("esc closes the step", "esc closes")
+            Some(Open::Decision(_) | Open::Levels(_) | Open::Rule(_)) => {
+                say("← or esc closes it", "esc closes")
+            }
+            None if typed && self.esc.is_some() => say("esc again to clear", "esc: clear"),
+            None if typed => say("esc twice to clear", "esc twice: clear"),
+            None => match &self.behind {
+                Some(Behind { step: Some(s), .. }) => match &self.at {
+                    Spot::Way(at) | Spot::ReadWay(at) | Spot::EndWay(at) if at == s => {
+                        say("← or esc closes it", "esc closes")
+                    }
+                    _ => say(&format!("← or esc closes “{}”", plain(s)), "esc closes"),
+                },
+                Some(_) => {
+                    let title = self.read.as_ref().map(Read::title).unwrap_or_default();
+                    let of = match title.to_lowercase().contains("assistant") {
+                        true => title,
+                        false => format!("{title} assistant"),
+                    };
+                    (format!("← or esc: back to {of}"), "← esc: back".into())
                 }
-                Some(None) => ("esc back to the list", "esc: back"),
-                None => ("esc back to your sessions", "esc: back"),
+                None => say("← or esc: back to your sessions", "← esc: sessions"),
             },
+        }
+    }
+
+    fn in_open_area(&self, a: Area) -> bool {
+        match &self.at {
+            Spot::Area(x) | Spot::HowTo(x) | Spot::Level(x, _) => *x == a,
+            Spot::Fold(Fold::More(x)) => *x == a,
+            Spot::Decision(_) | Spot::Undo(_) | Spot::Again(..) => true,
+            _ => false,
         }
     }
 
@@ -573,24 +690,18 @@ impl Page {
     }
 
     /// Finding ends where it began.
-    fn found_nothing(&mut self) {
+    pub(super) fn found_nothing(&mut self) {
         self.find = None;
         let from = std::mem::replace(&mut self.found_from, Spot::Nowhere);
         // What it was in may be over, or closed.
-        self.at = match super::draw::open_of(&from) {
-            Some(o) if self.open.as_ref() != Some(&o) => match o {
-                Open::Question(k) => Spot::Question(k),
-                Open::Request(n) => Spot::Request(n),
-                Open::Decision(n) => Spot::Decision(n),
-                Open::Levels(_) | Open::Rule(_) => Spot::Nowhere,
-            },
-            _ => from,
-        };
+        self.at = self.still(from);
     }
 
     pub(super) fn toggle(&mut self, f: Fold) {
         if !self.unfolded.remove(&f) {
             self.unfolded.insert(f);
+            self.view.unfolds.set(true);
+            self.view.loose.set(false);
         }
     }
 }
@@ -839,7 +950,14 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('x') if ctrl => self.page_turn(now),
+            KeyCode::Char('x') if ctrl => match p.behind.is_some() {
+                // There it is the box that its first line opens.
+                true => self.page_turn(now),
+                false => {
+                    p.digit = None;
+                    p.open_itself();
+                }
+            },
             KeyCode::Char('p') if ctrl => {
                 let of = p.open_question().cloned().and_then(|k| p.in_browser(&k));
                 match of {
@@ -1012,19 +1130,21 @@ impl App {
         match p.open.take() {
             Some(Open::Question(k)) => p.at = Spot::Question(k),
             Some(Open::Request(n)) => p.at = Spot::Request(n),
-            Some(Open::Decision(n)) => p.at = Spot::Decision(n),
-            Some(Open::Levels(a)) => p.at = Spot::Levels(a),
-            Some(Open::Rule(n)) => p.at = Spot::Rule(n),
+            Some(Open::Decision(n)) => {
+                p.at = Spot::Decision(n);
+                p.in_area();
+            }
+            Some(Open::Levels(_)) => p.fold_area(matches!(p.at, Spot::Level(..)), now),
+            Some(Open::Rule(n)) => {
+                p.at = Spot::Rule(n);
+                p.in_area();
+            }
             None if p.writes() => match twice {
                 true => p.words.field.clear(),
                 false => p.esc = Some(now),
             },
-            None => match p.behind.as_mut().map(|b| b.area.take()) {
-                Some(Some(a)) => p.at = Spot::Area(a),
-                Some(None) if p.behind.as_ref().is_some_and(|b| b.step.is_some()) => {
-                    let step = p.behind.as_mut().and_then(|b| b.step.take());
-                    p.at = step.map_or(Spot::Nowhere, Spot::Way);
-                }
+            None => match p.behind.as_mut().map(|b| b.step.take()) {
+                Some(Some(step)) => p.at = Spot::Way(step),
                 Some(None) => {
                     p.leave_behind();
                     self.page_sync();
@@ -1141,7 +1261,16 @@ impl App {
     /// The box that pauses the assistant or turns it off.
     fn page_turn(&mut self, now: Instant) {
         let list = self.page().list.clone();
-        self.ask_to_turn_list(&list, now);
+        if !self.ask_to_turn_list(&list, now) {
+            let text = match self.page_read().map_or(NoTurn::NotHere, NoTurn::of) {
+                NoTurn::Off => "it is off already",
+                NoTurn::OldServer => "to pause it here, the fleet server has to be updated first",
+                NoTurn::NotHere => {
+                    "it was not set up here: to stop it, stop its session in your session list"
+                }
+            };
+            self.page().note(text, now);
+        }
     }
 
     /// What `enter` does where the cursor is.
@@ -1149,6 +1278,7 @@ impl App {
         let at = self.page().at.clone();
         match at.clone() {
             Spot::Nowhere => self.page().step(0),
+            Spot::Steps => {}
             Spot::Question(key) => self.enter_question(key, now),
             Spot::Pictures(Key::Asked(n)) => return self.see(n, now),
             Spot::Pictures(key @ Key::Dialog(..)) => return self.see_waiting(&key, now),
@@ -1221,7 +1351,6 @@ impl App {
             Spot::Script(_)
             | Spot::Wrote(_)
             | Spot::New(_)
-            | Spot::Ways
             | Spot::Way(_)
             | Spot::ReadWay(_)
             | Spot::EndWay(_) => return self.do_script(at, now),
@@ -1231,9 +1360,8 @@ impl App {
             | Spot::UndoYes(_)
             | Spot::UndoNo(_)
             | Spot::Again(..)
-            | Spot::Decides
+            | Spot::Assistant
             | Spot::Area(_)
-            | Spot::Levels(_)
             | Spot::Level(..)
             | Spot::HowTo(_)
             | Spot::Rule(_)
@@ -1251,6 +1379,25 @@ impl App {
                 if let Some(k) = first {
                     p.at = Spot::Question(k);
                 }
+            }
+            Spot::Fold(Fold::Sessions) => {
+                let first = (self.lists.page.as_ref())
+                    .zip(self.page_read())
+                    .and_then(|(p, r)| {
+                        Builder::new(self, p, r, (0, 0, 0), now, r.now).first_session()
+                    });
+                let p = self.page();
+                p.toggle(Fold::Sessions);
+                // Its row gives way to them.
+                p.at = first.unwrap_or(Spot::Nowhere);
+            }
+            Spot::Fold(Fold::More(a)) => {
+                // Its row gives way to them.
+                let read = self.page_read();
+                let first = read.and_then(|r| first_of_more(r, a));
+                let p = self.page();
+                p.toggle(Fold::More(a));
+                p.at = first.map_or(Spot::Area(a), Spot::Decision);
             }
             Spot::Fold(f) => self.page().toggle(f),
             Spot::Request(n) => self.enter_request(n),
@@ -1276,6 +1423,11 @@ impl App {
             }
             Spot::DropYes(n) => {
                 let p = self.page();
+                if p.dropping != Some(n) {
+                    // Nothing on the screen asked it.
+                    p.at = Spot::Drop(n);
+                    return Action::None;
+                }
                 if within(p.came_up, now, TOO_SOON) {
                     p.note("not dropped: enter again", now);
                     return Action::None;

@@ -23,7 +23,7 @@ pub(super) mod tests;
 mod web;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -131,6 +131,8 @@ pub enum Fold {
     More(Area),
     /// What isn't to be suggested again.
     Never,
+    /// The owner's rules.
+    Rules,
     /// Who wrote a script that wants a yes.
     Wrote,
     Waits,
@@ -138,6 +140,8 @@ pub enum Fold {
     Done,
     Found,
     Sessions,
+    /// Those of the project that aren't the assistant's.
+    Beside,
 }
 
 /// Something the cursor can stand on.
@@ -180,16 +184,15 @@ pub enum Spot {
     Script(u64),
     Wrote(u64),
     New(u64),
-    /// The way to how work gets done here, and there a step with a script: to read or to take back.
-    Ways,
+    /// The way to the assistant's own page.
+    Assistant,
+    /// How work gets done here, and a step of it with a script: to read or to take back.
+    Steps,
     Way(String),
     ReadWay(String),
     EndWay(String),
-    /// The way to all that it decides.
-    Decides,
+    /// An area of what it may decide, and one of its levels. The one for money takes a limit, typed there.
     Area(Area),
-    /// Change the level of an area, and one to choose. The one for money takes a limit, typed there.
-    Levels(Area),
     Level(Area, Level),
     /// Tell the assistant how to decide in an area.
     HowTo(Area),
@@ -212,15 +215,15 @@ enum Open {
     Rule(u64),
 }
 
-/// The page behind "What it decides", or behind "How work gets done here".
+/// The assistant's own page, in the place of its list.
 #[derive(Debug)]
 struct Behind {
-    ways: bool,
-    /// The area that is open there, or the step.
+    /// The area that is open there, and the step.
     area: Option<Area>,
     step: Option<String>,
-    /// What was open on the page before, and how far that was scrolled.
+    /// What was open on the list, where the cursor was, and how far it was scrolled.
     open: Option<Open>,
+    at: Spot,
     top: usize,
 }
 
@@ -419,10 +422,12 @@ struct Page {
     /// The changes that waited while it was open: one that is over stays too.
     changes: Vec<u64>,
     scripts: script::Scripts,
-    /// "What it decides" is shown in its place, or how work gets done.
+    /// The assistant's own page is shown in its place.
     behind: Option<Behind>,
     /// The level that the open levels were shown from.
     level_was: Level,
+    /// The level that they set, until the list says that it is so.
+    setting: BTreeMap<Area, levels::Setting>,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
     /// How reading the dialogs goes that aren't read yet.
@@ -441,8 +446,8 @@ struct Page {
     pinned: RefCell<Option<Vec<(u64, data::Place)>>>,
     /// How it goes with the page of a set-up, while that is what is shown.
     setup: setup::State,
-    /// "What it decides" opens once the list is there.
-    to_decides: bool,
+    /// The assistant's own page opens once the list is there.
+    to_itself: bool,
     view: View,
 }
 
@@ -480,6 +485,8 @@ struct View {
     drawn: RefCell<Option<(u64, serde_json::Value)>>,
     /// A row of it had no room for all that it says.
     cut: Cell<bool>,
+    /// Something was unfolded: as much of it comes into view as has room.
+    unfolds: Cell<bool>,
 }
 
 impl Page {
@@ -512,6 +519,7 @@ impl Page {
             scripts: script::Scripts::default(),
             behind: None,
             level_was: Level::Ask,
+            setting: BTreeMap::new(),
             undoing: None,
             reading: HashMap::new(),
             titles: HashMap::new(),
@@ -522,7 +530,7 @@ impl Page {
             dropping: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
-            to_decides: false,
+            to_itself: false,
             view: View::default(),
         }
     }
@@ -593,6 +601,12 @@ impl Page {
         };
         of(&mut self.at);
         of(&mut self.found_from);
+        if let Some((open, at)) = self.behind_mut() {
+            of(at);
+            if *open == Some(Open::Question(was.clone())) {
+                *open = Some(Open::Question(key.clone()));
+            }
+        }
         if let Some(d) = &mut self.digit {
             of(&mut d.was);
         }
@@ -708,19 +722,15 @@ impl App {
         self.fix_selection();
     }
 
-    /// Open "What it decides" of list `id`, on its page.
-    pub(super) fn open_decides(&mut self, id: String, now: Instant) {
+    /// Open the assistant's own page of list `id`.
+    pub(super) fn open_decides(&mut self, id: String) {
         if !self.lists.page.as_ref().is_some_and(|p| p.list == id) {
             self.open_list(id);
         }
         let p = self.page();
-        match (&p.read, &p.behind) {
-            (None, _) => p.to_decides = true,
-            (Some(_), b) if b.as_ref().is_some_and(|b| !b.ways) => {}
-            (Some(_), _) => {
-                p.leave_behind();
-                self.do_levels(Spot::Decides, now);
-            }
+        match p.read {
+            None => p.to_itself = true,
+            Some(_) => p.open_itself(),
         }
     }
 
@@ -899,12 +909,16 @@ impl App {
                 let begins = self.setup_came(was.as_ref(), now);
                 self.page_sync();
                 if begins {
+                    // A question that opens is not to be hidden behind it.
+                    self.page().leave_behind();
                     self.page_begin(now);
                 }
                 let p = self.lists.page.as_mut().expect("it is open");
-                if std::mem::take(&mut p.to_decides) {
-                    self.do_levels(Spot::Decides, now);
+                // One that is being set up has no such page yet.
+                if std::mem::take(&mut p.to_itself) && p.setting_up().is_none() {
+                    p.open_itself();
                 }
+                p.is_set(now);
             }
         }
     }
@@ -937,6 +951,14 @@ impl App {
             if p.open_question() == Some(&was) {
                 p.open = Some(Open::Question(key.clone()));
                 p.came_up = Some(Instant::now());
+            }
+            if let Some((open, at)) = p.behind_mut() {
+                if *open == Some(Open::Question(was.clone())) {
+                    *open = Some(Open::Question(key.clone()));
+                }
+                if *at == Spot::Question(was.clone()) {
+                    *at = Spot::Question(key.clone());
+                }
             }
             if p.at == Spot::Question(was) {
                 p.at = Spot::Question(key);
@@ -994,7 +1016,7 @@ impl App {
             p.close_question();
         }
         if let Some(key) = p.elsewhere.take().map(Open::Question) {
-            // It doesn't come back open from behind "What it decides".
+            // It doesn't come back open from behind the assistant's own page.
             if let Some(b) = p.behind.as_mut().filter(|b| b.open.as_ref() == Some(&key)) {
                 b.open = None;
             }
@@ -1028,6 +1050,9 @@ impl App {
 
     /// The questions that the owner has dealt with leave the page, each after its row said so for a while.
     pub(super) fn answers_leave(&mut self, now: Instant) {
+        if let Some(p) = &mut self.lists.page {
+            p.setting.retain(|_, s| s.flies(now));
+        }
         let Some(p) = &self.lists.page else {
             return;
         };
@@ -1482,11 +1507,21 @@ impl App {
         }
     }
 
+    /// Something that they set was not taken; `area`: whose level it was.
+    pub(super) fn not_set(&mut self, area: Option<Area>, why: String, now: Instant) {
+        if let (Some(a), Some(p)) = (area, &mut self.lists.page) {
+            p.setting.remove(&a);
+        }
+        self.page_told(Some(why), now);
+    }
+
     /// What came of something else that was asked for: nothing is said of what went well.
     pub(super) fn page_told(&mut self, why: Option<String>, now: Instant) {
         self.lists_changed();
         match (why, &mut self.lists.page) {
-            (Some(why), Some(p)) => p.words.failed = Some(why),
+            (Some(why), Some(p)) => {
+                p.words.failed = Some(why);
+            }
             (Some(why), None) => self.set_status(why, true, now),
             (None, _) => {}
         }

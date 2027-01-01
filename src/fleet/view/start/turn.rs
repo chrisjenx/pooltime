@@ -154,12 +154,12 @@ impl App {
     }
 
     /// What was approved, to change it.
-    pub(super) fn open_set_up(&mut self, now: Instant) {
+    pub(super) fn open_set_up(&mut self) {
         let screen = self.start.screen.take();
         let Some(Show::Turn(what)) = screen.map(|s| s.show) else {
             return;
         };
-        self.open_decides(what.list, now);
+        self.open_decides(what.list);
     }
 
     /// The server's answer: why its machine hasn't done so yet, if it hasn't; or why it isn't so, none when

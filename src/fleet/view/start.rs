@@ -692,7 +692,7 @@ impl App {
             Choice::OtherMachine => self.show_over(Screen::new(Show::Machines, now)),
             Choice::Keep => self.close_start(now),
             Choice::Turn(to) => self.turn(to, now),
-            Choice::SetUp => self.open_set_up(now),
+            Choice::SetUp => self.open_set_up(),
             Choice::Repo(p) => {
                 // `esc` goes back to the repositories.
                 s.back = None;
