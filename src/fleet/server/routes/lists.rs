@@ -164,9 +164,13 @@ pub(super) async fn all(
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
     let all = with(&state, |l| l.all()).await?;
-    let one = |(head, about)| {
+    let now = now_ms();
+    let one = |(head, about): (Head, About)| {
         let mut v = json!(head);
         v["about"] = about_shown(&about);
+        if let Some(setup) = setup::in_short(&state, &head, &about, now) {
+            v["setup"] = setup;
+        }
         v
     };
     let lists: Vec<Value> = all.into_iter().map(one).collect();

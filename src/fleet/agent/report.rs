@@ -118,6 +118,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::LIST_CHECKS,
         capability::SCRIPT_READS,
         capability::ASSISTANTS,
+        capability::ASSISTANT_CHECK,
     ]
     .map(String::from)
     .to_vec();

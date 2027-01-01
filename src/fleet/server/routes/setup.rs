@@ -6,6 +6,8 @@
 //! something ([`crate::fleet::claude::read_only`]), and this server refuses it all but these tools as long
 //! as its list isn't `on` ([`refused`]).
 
+pub(super) mod check;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -24,9 +26,11 @@ use super::{words, ApiError, Shared, StartOrigin, StartRequest, CLONE_WAIT};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::claude::read_only::HEADER;
 use crate::fleet::list::levels::{Area, Level};
-use crate::fleet::list::setup::{seen_sessions, Chosen, GoesOn, NewPage, Setup};
+use crate::fleet::list::setup::{seen_sessions, Chosen, GoesOn, Looked, NewPage, Setup};
 use crate::fleet::list::{About, Running, Who, Whole};
-use crate::fleet::proto::{Command, CommandResult, FleetSession, MachineLocation, Scan, ScanItem};
+use crate::fleet::proto::{
+    Command, CommandResult, FleetSession, MachineLocation, Prepare, Scan, ScanItem,
+};
 use crate::fleet::server::lists::{Head, ListError, Speaker};
 use crate::fleet::server::placement::{parse_target, Target, Work};
 use crate::fleet::server::registry::EnqueueError;
@@ -339,8 +343,15 @@ async fn look(state: &Shared, a: &Assistant, profile: &str, now: u64) -> Value {
         profile: profile.to_owned(),
     };
     let wait = state.settings.command_wait;
+    let mut looked = Looked {
+        at: now,
+        ..Looked::default()
+    };
     match state.call(&a.session.machine, command, wait).await {
-        Ok(CommandResult { scan: Some(s), .. }) => out.push_str(&github(&s, now)),
+        Ok(CommandResult { scan: Some(s), .. }) => {
+            out.push_str(&github(&s, now));
+            (looked.github, looked.issues, looked.pulls) = (true, s.issues_all, s.pulls_all);
+        }
         r => {
             let why = r.ok().and_then(|r| r.error).unwrap_or_default();
             let _ = writeln!(
@@ -358,9 +369,12 @@ async fn look(state: &Shared, a: &Assistant, profile: &str, now: u64) -> Value {
     let sessions = state.snapshot().sessions.into_iter().filter(of);
     let rows: Vec<String> = sessions.take(30).map(|s| row(&s, now)).collect();
     let _ = write!(out, "\nSessions of the project: {}", rows.len());
+    looked.sessions = rows.len() as u64;
     for r in rows {
         let _ = write!(out, "\n- {r}");
     }
+    // So that its owner sees how far it is, which is no reason to keep this from it.
+    note(state, &a.list, "looked", |s, _| s.looked = Some(looked)).await;
     text(out, false)
 }
 
@@ -461,6 +475,9 @@ pub(super) fn shown(state: &Shared, head: &Head, list: &Whole, now: u64) -> Opti
     if let Some(why) = why {
         v["why"] = json!(why);
     }
+    if let Some(l) = &s.looked {
+        v["looked"] = json!(l);
+    }
     if let Some(page) = list.page() {
         v["page"] = page;
     }
@@ -471,6 +488,13 @@ pub(super) fn shown(state: &Shared, head: &Head, list: &Whole, now: u64) -> Opti
         v["waits"] = json!(waits.why);
     }
     Some(v)
+}
+
+/// The same in short, for the list of lists.
+pub(super) fn in_short(state: &Shared, head: &Head, about: &About, now: u64) -> Option<Value> {
+    let s = about.setup.as_ref()?;
+    let (is, why) = how_it_is(state, head, about, s, now);
+    Some(json!({ "state": is, "started_at": s.started_at, "why": why }))
 }
 
 fn how_it_is(
@@ -528,6 +552,9 @@ pub(super) struct Start {
     /// Once more, for one that is being set up: its session goes.
     #[serde(default)]
     again: bool,
+    /// What the check said that a start does first on its machine, as its owner had it before them.
+    #[serde(default)]
+    prepare: Option<Prepare>,
 }
 
 /// What becomes of the list when the session doesn't start.
@@ -750,6 +777,7 @@ async fn start_reader(
         profile: Some(req.profile.clone()),
         work: Some(Work::Light),
         read_only: true,
+        prepare: req.prepare.clone(),
         ..StartRequest::default()
     };
     let out = match super::start_session(state, start, StartOrigin::View).await {

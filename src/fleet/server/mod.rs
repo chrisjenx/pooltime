@@ -618,6 +618,7 @@ impl FleetState {
         });
         if lists.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::LISTS);
+            registry.advertise(crate::fleet::proto::server_capability::ASSISTANT_CHECK);
         }
         let update_policy = update::PolicyFile::new(settings.update_dir.clone());
         let versions = update::VersionBook::open(settings.update_dir.as_deref());

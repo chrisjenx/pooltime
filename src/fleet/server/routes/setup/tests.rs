@@ -23,6 +23,8 @@ struct Mini {
     takes: Duration,
     /// It is switched off.
     away: bool,
+    /// What it has of what an assistant needs.
+    found: crate::fleet::proto::SetupFound,
 }
 
 impl Mini {
@@ -55,6 +57,7 @@ impl Mini {
                 }
             }
             Command::Remove { session_id } => self.sessions.retain(|s| s.session_id != session_id),
+            Command::SetupCheck { .. } => done.setup = Some(self.found.clone()),
             Command::Scan { .. } => {
                 done.scan = Some(Scan {
                     branch: "main".into(),
@@ -113,6 +116,7 @@ fn report(s: &FleetState, machine: &str, at: MachineLocation, sessions: Vec<Sess
     let caps = [
         "dispatch",
         "assistants",
+        "assistant_check",
         "peers_inbound",
         "peers_starts",
         "remove",
@@ -824,4 +828,173 @@ async fn a_list_that_is_shut_can_be_deleted() {
     let at = format!("/lists/{id}");
     assert_ne!(rig.view("GET", &at, json!({})).await.0, 200);
     assert_eq!(rig.view("DELETE", &at, json!({})).await.0, 204);
+}
+
+/// What there is before a start, and what is missing for it, each in its own words.
+#[tokio::test]
+async fn what_is_missing_is_said_before_the_start() {
+    use crate::fleet::proto::{Github, SetupFound};
+    let rig = Rig::new().await;
+    let check = async |more: Value| {
+        let mut body = json!({"project": "Acme/Shop"});
+        for (k, v) in more.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        rig.view("POST", "/assistants/check", body).await
+    };
+    let whats = |v: &Value| -> Vec<(String, bool)> {
+        let all = v["missing"].as_array().unwrap().iter();
+        all.map(|m| (m["what"].as_str().unwrap().into(), m["stops"] == true))
+            .collect()
+    };
+    let all_there = SetupFound {
+        reaches: true,
+        plugin: true,
+        github: Github::Seen,
+        untrusted: None,
+    };
+    rig.mini.lock().unwrap().found = all_there.clone();
+    let (code, v) = check(json!({})).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(
+        (&v["machine"], &v["profile"]),
+        (&json!("mini"), &json!("claude"))
+    );
+    assert_eq!(v["says"], "online, has the repository");
+    assert_eq!((whats(&v), &v["prepare"]), (vec![], &Value::Null));
+    assert_eq!(v["before"], Value::Null);
+    let (_, v) = check(json!({"project": "acme/blog"})).await;
+    assert_eq!(v["says"], "online, gets the repository from GitHub first");
+
+    for (found, what) in [
+        (
+            SetupFound {
+                reaches: false,
+                ..all_there.clone()
+            },
+            ("address", true),
+        ),
+        (
+            SetupFound {
+                github: Github::SignedOut,
+                ..all_there.clone()
+            },
+            ("github", false),
+        ),
+        (
+            SetupFound {
+                github: Github::NotSeen,
+                ..all_there.clone()
+            },
+            ("github", false),
+        ),
+        (
+            SetupFound {
+                plugin: false,
+                ..all_there.clone()
+            },
+            ("plugin", false),
+        ),
+        (
+            SetupFound {
+                untrusted: Some("~/git/shop".into()),
+                ..all_there.clone()
+            },
+            ("trust", false),
+        ),
+    ] {
+        rig.mini.lock().unwrap().found = found;
+        let (_, v) = check(json!({})).await;
+        assert_eq!(whats(&v), [(what.0.to_owned(), what.1)], "{v}");
+    }
+    assert!(!rig
+        .seen()
+        .iter()
+        .any(|c| !matches!(c, Command::SetupCheck { .. })));
+    // Without a copy, the machine can't get one either.
+    rig.mini.lock().unwrap().found = SetupFound {
+        github: Github::SignedOut,
+        ..all_there
+    };
+    let (_, v) = check(json!({"project": "acme/blog"})).await;
+    assert_eq!(whats(&v), [("github".to_owned(), true)]);
+
+    // What was shown goes with the start, and only to a machine that knows it.
+    let prepare = json!({"trust": "~/git/shop", "plugin": true});
+    let (code, v) = rig
+        .begin(json!({"machine": "mini", "prepare": prepare}))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    let went = rig.seen().into_iter().rev().find_map(|c| match c {
+        Command::Dispatch { prepare, .. } => prepare,
+        _ => None,
+    });
+    assert_eq!(json!(went), prepare);
+    // One that is being read shows in the list of lists, and how far it is.
+    let (_, all) = rig.view("GET", "/lists", json!({})).await;
+    assert_eq!(all["lists"][0]["setup"]["state"], "reading");
+    let (id, s) = (v["id"].as_str().unwrap(), v["session"].as_str().unwrap());
+    assert_eq!(rig.list(id).await["setup"]["looked"], Value::Null);
+    rig.tool(s, true, LOOK, json!({})).await.unwrap();
+    let looked = rig.list(id).await["setup"]["looked"].clone();
+    assert_eq!(
+        (&looked["github"], &looked["sessions"]),
+        (&json!(true), &json!(1))
+    );
+
+    // No session may ask, nor start one.
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/fleet/v1/assistants/check");
+    let (code, _) = rig
+        .send(req, &rig.machine, json!({"project": "acme/shop"}))
+        .await;
+    assert_eq!(code, 403);
+}
+
+#[tokio::test]
+async fn why_no_machine_can_run_it_is_told_apart() {
+    let rig = Rig::new().await;
+    rig.agent.abort();
+    let was = rig.state.registry().report_of("mini").unwrap().clone();
+    let what = async |project: &str, profile: Option<&str>| {
+        let mut body = json!({ "project": project });
+        if let Some(p) = profile {
+            body["profile"] = json!(p);
+        }
+        let (code, v) = rig.view("POST", "/assistants/check", body).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["missing"][0]["todo"].is_string(), "{v}");
+        v["missing"][0]["what"].as_str().unwrap().to_owned()
+    };
+    let set = |change: &dyn Fn(&mut MachineReport)| {
+        let mut r = was.clone();
+        change(&mut r);
+        rig.state.registry().report("mini", r, Instant::now());
+    };
+    assert_eq!(what("acme/shop", Some("other")).await, "profile");
+    set(&|r| r.capabilities.retain(|c| c != "clone"));
+    assert_eq!(what("acme/blog", None).await, "no_copy");
+    set(&|r| r.capabilities.retain(|c| c != "assistant_check"));
+    assert_eq!(what("acme/shop", None).await, "too_old");
+    set(&|r| r.capabilities.retain(|c| c != "peers_inbound"));
+    assert_eq!(what("acme/shop", None).await, "no_mac");
+    set(&|r| r.location = Some(MachineLocation::Local));
+    assert_eq!(what("acme/shop", None).await, "no_machine");
+
+    let rig = Rig::whose_machines_are_missed_after(Duration::from_millis(200)).await;
+    rig.mini.lock().unwrap().away = true;
+    let body = json!({"project": "acme/shop"});
+    for _ in 0..500 {
+        let (_, v) = rig.view("POST", "/assistants/check", body.clone()).await;
+        if v["missing"][0]["what"] == "offline" {
+            assert!(v["missing"][0]["says"]
+                .as_str()
+                .unwrap()
+                .starts_with("mini is offline"));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("it is not said to be offline");
 }

@@ -235,6 +235,7 @@ pub fn router(state: Shared) -> Router {
             get(lists::read).post(lists::set).delete(lists::delete),
         )
         .route("/fleet/v1/assistants", post(setup::start))
+        .route("/fleet/v1/assistants/check", post(setup::check::check))
         .route("/fleet/v1/lists/{id}/setup/approve", post(setup::approve))
         .route("/fleet/v1/lists/{id}/setup/wrong", post(setup::wrong))
         .route("/fleet/v1/lists/{id}/messages", post(lists::say))
@@ -1075,6 +1076,9 @@ pub(crate) struct StartRequest {
     /// It gets no tool that runs or changes anything. The server's own to say ([`setup`]).
     #[serde(skip)]
     pub(crate) read_only: bool,
+    /// What its owner was told that the start does first.
+    #[serde(skip)]
+    pub(crate) prepare: Option<crate::fleet::proto::Prepare>,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -1181,6 +1185,9 @@ pub(crate) async fn start_session(
         // It is told its news as another session's message is.
         needs.extend([capability::ASSISTANTS, capability::PEERS_INBOUND]);
     }
+    if req.prepare.is_some() {
+        needs.push(capability::ASSISTANT_CHECK);
+    }
     let wanted_profile = req.profile.clone().unwrap_or_default();
     let target = match super::placement::parse_target(req.machine.as_deref()) {
         super::placement::Target::Auto if origin == (StartOrigin::Fleet { automated: true }) => {
@@ -1266,6 +1273,7 @@ pub(crate) async fn start_session(
                     .clone()
                     .filter(|e| !e.trim().is_empty() && e != "default"),
                 read_only: req.read_only,
+                prepare: req.prepare.clone(),
             };
             let (id, rx) = reg
                 .enqueue_placed(&placed, command, now)

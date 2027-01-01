@@ -3048,8 +3048,25 @@ async fn install_missing_plugins(
 
 /// pooltime's own plugin, whose hooks and skills go with this agent. Claude Code updates only
 /// its own marketplaces' plugins by itself.
-const OWN_PLUGIN: &str = "pooltime@pooltime";
+pub(super) const OWN_PLUGIN: &str = "pooltime@pooltime";
+/// Where its marketplace is.
+const OWN_MARKETPLACE: &str = "chrisjenx/pooltime";
 const OWN_PLUGIN_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Add [`OWN_PLUGIN`] to the profile of `cli`, as its owner was told. Without it a question of a session
+/// can only be answered in that session.
+async fn add_own_plugin(cli: &ClaudeCli) {
+    for args in [
+        &["plugin", "marketplace", "add", OWN_MARKETPLACE][..],
+        &["plugin", "install", OWN_PLUGIN, "--scope", "user"],
+    ] {
+        if let Err(e) = cli.run(args, None).await {
+            tracing::warn!("adding plugin {OWN_PLUGIN}: {e:#}");
+            return;
+        }
+    }
+    tracing::info!("added plugin {OWN_PLUGIN}");
+}
 
 /// Bring [`OWN_PLUGIN`] up to date where it is installed for the user: when the agent starts (so
 /// after each update of pooltime too) and daily, or hourly while that fails. Sessions started
@@ -4328,6 +4345,7 @@ async fn handle(
             folder,
             effort,
             read_only,
+            prepare,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -4436,6 +4454,10 @@ async fn handle(
                 true => Some(read_only_flags(cfg, &p.id)?),
                 false => None,
             };
+            if let Some(folder) = prepare.as_ref().and_then(|p| p.trust.as_deref()) {
+                let home = crate::config::home_dir().unwrap_or_default();
+                super::setup::trust(&dir, folder, &p.dir, &home, &state, &p.id)?;
+            }
             let d = p
                 .cli
                 .dispatch_as(
@@ -4454,6 +4476,11 @@ async fn handle(
             }
             // Commands for it route here before a listing shows it.
             profiles.record(&d.session_id, &p.id);
+            if prepare.as_ref().is_some_and(|p| p.plugin) {
+                // It only reads for now, which takes no plugin: nothing waits for it.
+                let cli = p.cli.clone();
+                tokio::spawn(async move { add_own_plugin(&cli).await });
+            }
             let session = d.session.map(|mut s| {
                 s.profile = Some(p.id.clone());
                 s.profile_label = Some(p.label.clone());
@@ -4700,6 +4727,31 @@ async fn handle(
             };
             cli.set_read_only(session_id, only, say.as_deref()).await?;
             Ok(done(session_id))
+        }
+        Command::SetupCheck {
+            repo,
+            project,
+            profile,
+        } => {
+            let p = (profiles.get(profile))
+                .ok_or_else(|| anyhow!("profile {profile} isn't served on {}", cfg.machine))?;
+            let dir = cfg.all_repos().get(repo).map(PathBuf::from);
+            if !repo.is_empty() && !dir.as_ref().is_some_and(|d| d.is_dir()) {
+                bail!("repo {repo} is not on {}", cfg.machine);
+            }
+            let (profile, project) = (p.dir.clone(), project.clone());
+            let (state, reaches) = (state_dir(cfg), claude_reaches_server(cfg));
+            let look = move || {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let gh = Path::new("gh");
+                super::setup::look(dir.as_deref(), &project, &profile, &home, &state, gh)
+            };
+            let found = tokio::task::spawn_blocking(look).await?;
+            Ok(CommandResult {
+                ok: true,
+                setup: Some(crate::fleet::proto::SetupFound { reaches, ..found }),
+                ..Default::default()
+            })
         }
         Command::Scan { project, profile } => {
             let dir = profiles.get(profile).map(|p| p.dir.clone());
@@ -4987,6 +5039,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::ListFiles { .. }
         | Command::Pulls { .. }
         | Command::Scan { .. }
+        | Command::SetupCheck { .. }
         | Command::RunCheck { .. }
         | Command::ReadScript { .. }
         | Command::OpenTunnel { .. }
@@ -5042,6 +5095,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::ListFiles { .. }
         | Command::Pulls { .. }
         | Command::Scan { .. }
+        | Command::SetupCheck { .. }
         | Command::RunCheck { .. }
         | Command::ReadScript { .. }
         | Command::OpenTunnel { .. }
@@ -5067,6 +5121,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::ListFiles { .. }
             | Command::Pulls { .. }
             | Command::Scan { .. }
+            | Command::SetupCheck { .. }
             | Command::ReadScript { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
@@ -5106,6 +5161,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Respawn { .. } => "respawn",
         Command::ReadOnly { .. } => "read_only",
         Command::Scan { .. } => "scan",
+        Command::SetupCheck { .. } => "setup_check",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
         Command::Peek { .. } => "peek",
@@ -5158,6 +5214,7 @@ fn target_of(command: &Command) -> &str {
         Command::ListFiles { dir, .. } => dir,
         Command::Pulls { project, .. }
         | Command::Scan { project, .. }
+        | Command::SetupCheck { project, .. }
         | Command::RunCheck { project, .. } => project,
         Command::ReadScript { run, .. } => run,
         Command::FetchUpload { upload_id, .. } => upload_id,
@@ -6071,6 +6128,7 @@ esac
                 folder: false,
                 effort: None,
                 read_only: false,
+                prepare: None,
             }
         }
 

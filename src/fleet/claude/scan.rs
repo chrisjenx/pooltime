@@ -6,10 +6,10 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::peek::redact;
-use super::pr_status::{ask_gh, failure_reason, NOT_SEEN};
+use super::pr_status::{ask_gh, failure_reason, NOT_SEEN, NOT_SIGNED_IN, NO_GH};
 use super::pulls::{checks, repository};
 use super::state::parse_iso_ms;
-use crate::fleet::proto::{hides, valid_github_project, Scan, ScanItem, ScanRelease};
+use crate::fleet::proto::{hides, valid_github_project, Github, Scan, ScanItem, ScanRelease};
 use crate::secrets::Secret;
 
 /// Characters of a title, and of the start of an open one's text.
@@ -134,6 +134,28 @@ pub fn ask(gh: &Path, project: &str, signin: Option<&Secret>) -> Result<Scan, St
     }
     let q = format!("query={}", query(project));
     ask_gh(gh, &["api", "graphql", "-f", &q], signin, read)
+}
+
+/// Whether `gh` here can see `project`, for what is said before an assistant is started. Blocking.
+pub fn sees(gh: &Path, project: &str, signin: Option<&Secret>) -> Github {
+    if !valid_github_project(project) {
+        return Github::NotSeen;
+    }
+    let q = format!("query=query{{{}{{id}}}}", repository(project));
+    let read = |out: &str, err: &str| {
+        let v: Value = serde_json::from_str(out).unwrap_or(Value::Null);
+        match &v["data"] {
+            d if d["repository"].is_object() => Ok(()),
+            d if d.is_object() => Err(NOT_SEEN.into()),
+            _ => Err(failure_reason(&format!("{out}\n{err}"))),
+        }
+    };
+    match ask_gh(gh, &["api", "graphql", "-f", &q], signin, read) {
+        Ok(()) => Github::Seen,
+        Err(why) if why == NOT_SIGNED_IN || why == NO_GH => Github::SignedOut,
+        Err(why) if why == NOT_SEEN => Github::NotSeen,
+        Err(_) => Github::Unknown,
+    }
 }
 
 #[cfg(test)]
