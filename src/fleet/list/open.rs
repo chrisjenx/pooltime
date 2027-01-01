@@ -8,7 +8,6 @@ use crate::fleet::proto::{FleetSession, SessionInfo};
 use crate::fleet::server::covers;
 use crate::fleet::server::push::watch::needs_input;
 use crate::fleet::view::allow::{at_a_plan, at_a_prompt, only_there};
-use crate::fleet::view::model::row_age;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -42,6 +41,7 @@ pub struct Open {
     pub stands_itself: bool,
     /// What it asks, in a line.
     pub text: String,
+    /// Since when it waits, where that is known: nothing says it of a dialog or a prompt. Those are last.
     pub at: Option<u64>,
 }
 
@@ -175,7 +175,7 @@ impl Whole {
             request: None,
             session: Some(id.clone()),
             stands_itself: !assistant && (s.automated.is_none() || s.pinned),
-            at: row_age(s),
+            at: s.needs_you.as_ref().filter(|_| !asks).map(|f| f.since),
         };
         keys.into_iter().map(of).collect()
     }
@@ -317,6 +317,8 @@ mod tests {
         let open = l.open("p", "x/shop", &all);
         let itself: Vec<bool> = open.iter().map(|o| o.stands_itself).collect();
         assert_eq!(itself, [false, false, false, true, false]);
+        // Nobody knows since when: not since the session is there.
+        assert!(open.iter().all(|o| o.at.is_none()));
         // Pinned, it isn't folded away.
         let mut pinned = session("pinned", "x/shop");
         pinned.info.pinned = true;

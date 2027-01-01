@@ -48,7 +48,7 @@ pub struct Waits {
     pub changes: u64,
     /// What the first one is.
     pub first: String,
-    /// Since when the oldest of them waits.
+    /// Since when the oldest of them waits, where that is known.
     pub since: Option<u64>,
 }
 

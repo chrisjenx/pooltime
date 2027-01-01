@@ -973,11 +973,16 @@ impl App {
         all
     }
 
-    /// Whether the assistant `s` waits for its owner. One that is paused waits for nothing but to go on.
-    fn assistant_waits(&self, s: &FleetSession) -> bool {
-        let h = self.list_of(s);
-        let paused = h.is_some_and(|h| h.running == Running::Paused);
-        !paused && (h.is_some_and(|h| h.waits()) || needs_owner(&s.info))
+    /// Whether the assistant `s` waits for its owner, by what its row says. One that is paused waits for
+    /// nothing but to go on, and with its machine offline only what of its list is open can be done.
+    pub(super) fn assistant_waits(&self, s: &FleetSession) -> bool {
+        let Some(h) = self.list_of(s).filter(|h| h.running != Running::Paused) else {
+            return false;
+        };
+        match s.offline_since {
+            Some(_) => h.waits() && !h.is_ready(),
+            None => h.waits() || needs_owner(&s.info),
+        }
     }
 
     /// Every list row the cursor can rest on (headers too), with the section it belongs to.

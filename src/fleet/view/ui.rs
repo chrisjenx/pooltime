@@ -102,11 +102,7 @@ pub(super) fn tone_color(tone: PrTone) -> Color {
 
 /// The session counts in `width` columns: those at the end that have no room are left out.
 fn counts_line(app: &App, width: usize) -> Vec<Span<'static>> {
-    let c = super::model::counts_for(&app.snap, &app.profile, |s| {
-        // The row of one that is offline says only what of its list waits.
-        let says = |h: &super::page::Head| s.offline_since.is_none() || !h.is_ready();
-        app.list_of(s).is_some_and(|h| h.waits() && says(h))
-    });
+    let c = super::model::counts_for(&app.snap, &app.profile, |s| app.assistant_waits(s));
     let mut parts = vec![format!("{} awaiting input", c.blocked)];
     if c.news > 0 {
         parts.push(format!("{} news", c.news));
@@ -418,11 +414,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     if cols.pr > 0 {
         spans.extend(pr_span(&s.info.prs, cols.pr));
     }
-    // Of what the row says: how long that waits.
-    let asks = app.list_of(s).map(|h| &h.asks);
-    let asked = asks
-        .filter(|w| its.is_some() && w.any())
-        .and_then(|w| w.since);
+    let asked = its.as_ref().and_then(|i| i.since);
     let since = asked.or_else(|| row_age(&s.info));
     spans.push(Span::styled(
         format!("  {:>w$}", age(now_ms, since), w = AGE_WIDTH),
@@ -457,6 +449,8 @@ struct Its {
     lead: String,
     style: Style,
     rest: String,
+    /// Since when what it says waits.
+    since: Option<u64>,
 }
 
 impl Its {
@@ -469,11 +463,15 @@ impl Its {
 
     fn lead(lead: impl Into<String>, style: Style, rest: impl Into<String>) -> Its {
         Its {
-            sign: None,
             lead: lead.into(),
             style,
             rest: rest.into(),
+            ..Its::default()
         }
+    }
+
+    fn since(self, since: Option<u64>) -> Its {
+        Its { since, ..self }
     }
 
     fn sign(self, sign: char, style: Style) -> Its {
@@ -526,21 +524,24 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
         Running::Off if away => None,
         Running::Off => Some(Its::rest("turned off")),
         Running::Paused => {
-            let says = match &h.asks {
+            let its = match &h.asks {
                 _ if away => {
                     let local = app.local_machine();
                     let why = super::model::offline_words(&s.machine, &app.snap, local);
-                    format!("paused · {why}")
+                    Its::rest(format!("paused · {why}"))
                 }
-                asks if asks.any() => waits_for("paused · ", asks, room),
-                _ => app.sessions_say(h).unwrap_or_default(),
+                asks if asks.any() => {
+                    Its::rest(waits_for("paused · ", asks, room)).since(asks.since)
+                }
+                _ => Its::rest(app.sessions_say(h).unwrap_or_default()),
             };
-            Some(Its::rest(says).sign('‖', grey()))
+            Some(its.sign('‖', grey()))
         }
         Running::On if away => {
             let why = super::model::offline_words(&s.machine, &app.snap, app.local_machine());
             let its = match h.asks.any() {
-                true => Its::lead(waits_for(&format!("{why}. "), &h.asks, room), amber, ""),
+                true => Its::lead(waits_for(&format!("{why}. "), &h.asks, room), amber, "")
+                    .since(h.asks.since),
                 false => Its::lead(format!("{why}."), amber, " Waits for it"),
             };
             Some(its.sign('!', amber))
@@ -554,6 +555,7 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
             if let Some(flag) = &s.info.needs_you {
                 let what = super::model::plain(&flag.what);
                 asks.first = format!("{}{what}", super::model::NEEDS_YOU);
+                asks.since = Some(asks.since.map_or(flag.since, |t| t.min(flag.since)));
             }
             // It works on none of the answers.
             let over = match s.info.state {
@@ -561,7 +563,8 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
                 SessionState::Stopped => "stopped · ",
                 _ => "",
             };
-            Some(Its::lead(waits_for(over, &asks, room), amber, "").sign('✻', amber))
+            let its = Its::lead(waits_for(over, &asks, room), amber, "").since(asks.since);
+            Some(its.sign('✻', amber))
         }
         Running::On if super::model::needs_owner(&s.info) => None,
         // It answers to nothing any more, whatever its sessions do.
