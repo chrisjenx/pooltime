@@ -413,8 +413,8 @@ pub struct Lists {
     /// Until then nothing is asked for: the last answer was none.
     again: Option<Instant>,
     left: Option<Left>,
-    /// The dialogs that are over for the owner, as long as the fleet's list still has them.
-    given: HashSet<String>,
+    /// What is over for the owner, as long as the fleet's list still has it.
+    given: HashSet<Key>,
     /// The sessions that were answered here just now.
     just: HashMap<String, (Instant, Option<String>)>,
     /// The answers to prompts on their way, by the prompt's id.
@@ -444,8 +444,8 @@ struct Digit {
 struct Words {
     field: Input,
     own: HashMap<Key, Input>,
-    /// The dialogs that were read, by their id, with what was picked in each.
-    asks: HashMap<String, Asks>,
+    /// What was read of what sessions ask, with what was picked in each.
+    asks: HashMap<Key, Asks>,
     tell: HashMap<u64, Input>,
     /// Rules for an area, and the most that may be spent.
     rules: HashMap<Area, Input>,
@@ -512,10 +512,10 @@ struct Page {
     setting: BTreeMap<Area, levels::Setting>,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
-    /// How reading the dialogs goes that aren't read yet.
-    reading: HashMap<String, asked::Reading>,
-    /// What each prompt that was read wants, by its id.
-    titles: HashMap<String, String>,
+    /// How reading what sessions ask goes, where that isn't read yet.
+    reading: HashMap<Key, asked::Reading>,
+    /// What each that was read asks, in a line.
+    titles: HashMap<Key, String>,
     /// What became of the dialogs and prompts answered here: whether it is the owner's answer, and it.
     told: HashMap<Key, (bool, String)>,
     /// What was copied last, and when.
@@ -672,10 +672,7 @@ impl Page {
     }
 
     fn asks(&self, key: &Key) -> Option<&Asks> {
-        match key {
-            Key::Dialog(_, id) => self.words.asks.get(id),
-            _ => None,
-        }
+        self.words.asks.get(key)
     }
 
     /// What the cursor picks under the prompt `key`.
@@ -740,10 +737,7 @@ impl Page {
     }
 
     fn asks_mut(&mut self, key: &Key) -> Option<&mut Asks> {
-        match key {
-            Key::Dialog(_, id) => self.words.asks.get_mut(id),
-            _ => None,
-        }
+        self.words.asks.get_mut(key)
     }
 
     /// What opens the question `key` in the browser, to answer it there. A permission prompt never does.
@@ -777,7 +771,7 @@ impl App {
     /// Nothing of the page's is open or on its way.
     pub(super) fn page_settled(&self) -> bool {
         let l = &self.lists;
-        let open = |id: &str| self.dialog_listed(id);
+        let open = |k: &Key| self.still_listed(k);
         let words = l.words.values().any(|w| !w.none(open));
         l.page.is_none() && l.held.is_empty() && l.left.is_none() && !words
     }
@@ -1142,11 +1136,8 @@ impl App {
             }
         }
         // Those whose row went with the page they were on.
-        let gone = |id: &&String| {
-            let row = |r: &Row| matches!(&r.key, Key::Dialog(_, d) if d == *id);
-            !p.rows.iter().any(row) && !self.dialog_listed(id)
-        };
-        let gone: Vec<String> = p.words.asks.keys().filter(gone).cloned().collect();
+        let gone = |k: &&Key| !p.rows.iter().any(|r| r.key == **k) && !self.still_listed(k);
+        let gone: Vec<Key> = p.words.asks.keys().filter(gone).cloned().collect();
         // Of another question only once that is in nobody's way.
         let quiet = p.words.field.is_empty() && (p.open_question().is_none() || closes.is_some());
         let now = |k: &Key| closes.as_ref() == Some(k) || p.elsewhere.as_ref() == Some(k);
@@ -1155,11 +1146,9 @@ impl App {
         lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
         let p = self.lists.page.as_mut().expect("it is open");
         let mut left = Vec::new();
-        for id in gone {
-            let of = |k: &&Key| matches!(k, Key::Dialog(_, d) if *d == id);
-            let key = p.words.own.keys().find(of).cloned();
-            let own = key.and_then(|k| p.words.own.remove(&k)).map(|i| i.text);
-            left.push(all_of(p.words.asks.remove(&id), own));
+        for key in gone {
+            let own = p.words.own.remove(&key).map(|i| i.text);
+            left.push(all_of(p.words.asks.remove(&key), own));
         }
         if closes.is_some() {
             p.close_question();
@@ -1172,11 +1161,7 @@ impl App {
         }
         for key in lost.iter().rev() {
             let own = p.words.own.remove(key).map(|i| i.text);
-            let asks = match key {
-                Key::Dialog(_, id) => p.words.asks.remove(id),
-                _ => None,
-            };
-            left.push(all_of(asks, own));
+            left.push(all_of(p.words.asks.remove(key), own));
         }
         left.retain(|t| !t.is_empty());
         for text in &left {
@@ -1786,19 +1771,17 @@ impl Words {
         if let Some(own) = self.own.remove(was) {
             self.own.insert(key.clone(), own);
         }
-        if let (Key::Dialog(_, old), Key::Dialog(_, id)) = (was, key) {
-            if let Some(asks) = self.asks.remove(old) {
-                self.asks.insert(id.clone(), asks);
-            }
+        if let Some(asks) = self.asks.remove(was) {
+            self.asks.insert(key.clone(), asks);
         }
     }
 
     /// Nothing is written there, nor on its way.
-    fn none(&self, open: impl Fn(&str) -> bool) -> bool {
+    fn none(&self, open: impl Fn(&Key) -> bool) -> bool {
         let rules = self.rules.values().chain([&self.limit]);
         let mut all = self.own.values().chain(self.tell.values()).chain(rules);
         // What was only picked in a dialog that is over is of no use any more.
-        let kept = |(id, a): (&String, &Asks)| match open(id) {
+        let kept = |(key, a): (&Key, &Asks)| match open(key) {
             true => a.begun_any(),
             false => !a.written(false).is_empty(),
         };

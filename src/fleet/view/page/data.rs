@@ -351,8 +351,8 @@ pub fn asks(read: Option<&Read>, s: &FleetSession) -> bool {
 
 /// What a session wants to know, in a line.
 fn wants(app: &App, read: &Read, s: &FleetSession, key: &Key) -> String {
-    if let Key::Prompt(_, id) = key {
-        let known = app.lists.page.as_ref().and_then(|p| p.titles.get(id));
+    if let Key::Prompt(..) = key {
+        let known = app.lists.page.as_ref().and_then(|p| p.titles.get(key));
         let unread = || format!("{} wants your permission", read.short(&s.info.name));
         return known.cloned().unwrap_or_else(unread);
     }

@@ -447,7 +447,7 @@ impl App {
             Key::Asked(_) | Key::Change(_) => false,
             Key::Prompt(_, id) => self.ask_waits(s, id),
             Key::Dialog(_, id) => {
-                let given = self.lists.given.contains(id) || self.held(key).is_some();
+                let given = self.lists.given.contains(key) || self.held(key).is_some();
                 let just = self.just_answered(s).and_then(|j| j.as_ref());
                 let same = just.is_some_and(|first| asks_first(s, first));
                 !given && !same && Self::dialog_of(s) == Some(id)
@@ -483,12 +483,15 @@ impl App {
     /// Keep what is known of the dialogs with the fleet's list: whether they still take an answer, and
     /// what the open one asks where the list has that.
     pub(super) fn dialogs_sync(&mut self) {
-        let listed = |id: &String| {
-            let mut all = self.snap.sessions.iter();
-            all.any(|s| Self::dialog_of(s) == Some(id) || s.info.dialog.as_ref() == Some(id))
+        let listed = |k: &Key| match k {
+            Key::Dialog(_, id) => {
+                let mut all = self.snap.sessions.iter();
+                all.any(|s| Self::dialog_of(s) == Some(id) || s.info.dialog.as_ref() == Some(id))
+            }
+            _ => false,
         };
-        let given = self.lists.given.iter().filter(|d| listed(d));
-        let given: HashSet<String> = given.cloned().collect();
+        let given = self.lists.given.iter().filter(|k| listed(k));
+        let given: HashSet<Key> = given.cloned().collect();
         let open = self.lists.page.as_ref().and_then(|p| p.open_question());
         let open = open.filter(|k| self.dialog_here(k)).cloned();
         let known = open.and_then(|k| {
@@ -497,33 +500,29 @@ impl App {
             let q = q.filter(|q| !q.questions.is_empty())?;
             match &k {
                 Key::Dialog(s, id) if *id == q.tool_use_id => {
-                    Some((id.clone(), Asks::new(s, q.questions, true)))
+                    Some((k.clone(), Asks::new(s, q.questions, true)))
                 }
                 _ => None,
             }
         });
         let words = self.lists.page.as_ref().map(|p| &p.words);
         let asks = words.into_iter().flat_map(|w| w.asks.keys());
-        let here = |id: &String| {
-            let mut all = self.snap.sessions.iter();
-            all.any(|s| self.dialog_takes(s, id))
-        };
-        let here: Vec<(String, bool)> = asks.map(|id| (id.clone(), here(id))).collect();
+        let here: Vec<(Key, bool)> = asks.map(|k| (k.clone(), self.dialog_here(k))).collect();
         self.lists.given = given;
         let Some(p) = &mut self.lists.page else {
             return;
         };
-        for (id, here) in here {
-            if let Some(a) = p.words.asks.get_mut(&id) {
+        for (key, here) in here {
+            if let Some(a) = p.words.asks.get_mut(&key) {
                 a.here = here;
             }
         }
-        if let Some((id, asks)) = known.filter(|(id, _)| !p.words.asks.contains_key(id)) {
+        if let Some((key, asks)) = known.filter(|(k, _)| !p.words.asks.contains_key(k)) {
             // Its choices came up only now.
-            if matches!(p.open_question(), Some(Key::Dialog(_, open)) if *open == id) {
+            if p.open_question() == Some(&key) {
                 p.came_up = Some(Instant::now());
             }
-            p.words.asks.insert(id, asks);
+            p.words.asks.insert(key, asks);
         }
     }
 
@@ -538,7 +537,7 @@ impl App {
         let mut all: HashSet<String> = HashSet::new();
         for w in words {
             let picked = w.asks.iter().filter(|(_, a)| a.begun_any());
-            all.extend(picked.map(|(id, _)| id.clone()));
+            all.extend(picked.filter_map(|(k, _)| id(k)));
             let own = w.own.iter().filter(|(_, i)| !i.is_empty());
             all.extend(own.filter_map(|(k, _)| id(k)));
         }
@@ -555,7 +554,10 @@ impl App {
         let page = self.lists.page.as_ref();
         let words = self.lists.words.values().chain(page.map(|p| &p.words));
         let begun = words.flat_map(|w| &w.asks);
-        let begun = begun.map(|(id, a)| (a.session.clone(), id.clone(), a.first()));
+        let begun = begun.filter_map(|(k, a)| match k {
+            Key::Dialog(s, id) => Some((s.clone(), id.clone(), a.first())),
+            _ => None,
+        });
         let held = self.lists.held.iter().filter_map(|h| match &h.key {
             Key::Dialog(s, id) => Some((s.clone(), id.clone(), h.asks.as_ref()?.first())),
             _ => None,
@@ -591,6 +593,11 @@ impl App {
         }
     }
 
+    /// Whether a session is listed with what `key` is of it, answered or not.
+    pub(super) fn still_listed(&self, key: &Key) -> bool {
+        matches!(key, Key::Dialog(_, id) if self.dialog_listed(id))
+    }
+
     /// Whether a session is listed with the dialog `id`.
     pub(super) fn dialog_listed(&self, id: &str) -> bool {
         let is = |d: &Option<String>| d.as_deref() == Some(id);
@@ -622,20 +629,21 @@ impl App {
         if !self.dialog_here(&key) {
             return None;
         }
-        let Key::Dialog(session, id) = key else {
+        let Key::Dialog(session, id) = &key else {
             return None;
         };
+        let (session, id) = (session.clone(), id.clone());
         let p = self.lists.page.as_mut()?;
-        let waits = match p.reading.get(&id) {
+        let waits = match p.reading.get(&key) {
             None => false,
             Some(Reading::Asked) => true,
             Some(Reading::Failed(_, at)) => within(Some(*at), now, AGAIN),
         };
-        let known = p.words.asks.get(&id);
+        let known = p.words.asks.get(&key);
         if waits || known.is_some_and(|a| a.belongs.is_some()) {
             return None;
         }
-        p.reading.insert(id.clone(), Reading::Asked);
+        p.reading.insert(key, Reading::Asked);
         Some((session, id))
     }
 
@@ -660,11 +668,11 @@ impl App {
         match q {
             Ok((q, _)) if q.questions.is_empty() => {
                 let why = "it asks nothing that can be read".to_owned();
-                p.reading.insert(id.to_owned(), Reading::Failed(why, now));
+                p.reading.insert(key, Reading::Failed(why, now));
             }
             Ok((q, belongs)) => {
-                p.reading.remove(id);
-                if let Some(a) = p.words.asks.get_mut(id) {
+                p.reading.remove(&key);
+                if let Some(a) = p.words.asks.get_mut(&key) {
                     // Its choices were there before: they move down, under the cursor.
                     let same = q.questions.iter().map(|q| &q.question);
                     let same = same.eq(a.questions.iter().map(|q| &q.question));
@@ -678,7 +686,7 @@ impl App {
                 }
                 let mut asks = Asks::new(session, q.questions, here);
                 asks.belongs = Some(belongs);
-                p.words.asks.insert(id.to_owned(), asks);
+                p.words.asks.insert(key.clone(), asks);
                 // It came up only now.
                 if p.open_question() == Some(&key) {
                     match p.at == Spot::Question(key.clone()) && p.find.is_none() {
@@ -688,7 +696,7 @@ impl App {
                 }
             }
             Err(why) => {
-                p.reading.insert(id.to_owned(), Reading::Failed(why, now));
+                p.reading.insert(key, Reading::Failed(why, now));
             }
         }
     }
@@ -703,7 +711,7 @@ impl App {
             return;
         }
         let own = p.words.own.remove(key).unwrap_or_default();
-        let asks = p.words.asks.get_mut(id).expect("it was read");
+        let asks = p.words.asks.get_mut(key).expect("it was read");
         if !asks.give(given, own.text) {
             let begun = asks.begun();
             p.words.own.insert(key.clone(), written(&begun));
@@ -711,7 +719,7 @@ impl App {
             self.open_question(key.clone(), now);
             return;
         }
-        let asks = p.words.asks.remove(id).expect("it was read");
+        let asks = p.words.asks.remove(key).expect("it was read");
         let list = p.list.clone();
         self.lists.held.retain(|h| h.key != *key);
         self.lists.held.push(Held {
@@ -734,11 +742,11 @@ impl App {
 
     /// Back to question `to` of the dialog `key`.
     pub(super) fn dialog_step(&mut self, key: &Key, to: usize, now: Instant) {
-        let (Key::Dialog(_, id), Some(p)) = (key, &mut self.lists.page) else {
+        let Some(p) = &mut self.lists.page else {
             return;
         };
         let own = p.words.own.remove(key).unwrap_or_default();
-        let Some(asks) = p.words.asks.get_mut(id) else {
+        let Some(asks) = p.words.asks.get_mut(key) else {
             return;
         };
         let begun = asks.go(to, own.text);
@@ -749,13 +757,13 @@ impl App {
 
     /// The answer `h` is held no longer: the dialog is as it was before its last question was answered.
     pub(super) fn dialog_back(&mut self, h: Held) {
-        let (Key::Dialog(_, id), Some(mut asks)) = (&h.key, h.asks) else {
+        let Some(mut asks) = h.asks else {
             return;
         };
         let begun = asks.begun();
         let words = self.words_of(&h.list);
         words.own.insert(h.key.clone(), written(&begun));
-        words.asks.insert(id.clone(), asks);
+        words.asks.insert(h.key, asks);
     }
 
     /// What came of the answer `s` to a dialog.
@@ -786,9 +794,6 @@ impl App {
             return;
         }
         let h = self.lists.held.remove(i);
-        let Key::Dialog(_, id) = &h.key else {
-            return;
-        };
         let text = h.reply.as_ref().map_or(String::new(), |r| r.text.clone());
         if !matches!(came, Came::Refused(_)) {
             self.lists.answered(&h.key, h.asks.as_ref(), now);
@@ -796,11 +801,11 @@ impl App {
         let open = self.lists.page.as_ref().is_some_and(|p| p.list == s.list);
         let told = match came {
             Came::Taken => {
-                self.lists.given.insert(id.clone());
+                self.lists.given.insert(h.key.clone());
                 (true, text)
             }
             Came::Over(why) => {
-                self.lists.given.insert(id.clone());
+                self.lists.given.insert(h.key.clone());
                 if !open {
                     let text = format!("Your answer was not used: {why}.");
                     self.set_status(text, true, now);
@@ -808,7 +813,7 @@ impl App {
                 (false, format!("{why}: yours was not used"))
             }
             Came::Refused(why) => {
-                let (key, id) = (h.key.clone(), id.clone());
+                let key = h.key.clone();
                 self.dialog_back(h);
                 let words = self.words_of(&s.list);
                 let own = words.own.remove(&key).map(|i| i.text);
@@ -816,7 +821,7 @@ impl App {
                     .filter(|t| !t.is_empty())
                     .into_iter()
                     .collect::<Vec<_>>();
-                if let Some(a) = words.asks.get_mut(&id) {
+                if let Some(a) = words.asks.get_mut(&key) {
                     let more = a.written(!kept.is_empty()).into_iter();
                     let more: Vec<String> = more.collect();
                     kept.extend(more);
@@ -868,7 +873,7 @@ impl App {
         let title = format!("{} {wants}", name.unwrap_or_default());
         let p = self.lists.page.as_mut().expect("it is open");
         p.came_up = Some(Instant::now());
-        p.titles.insert(id, title);
+        p.titles.insert(Key::Prompt(session, id), title);
         self.page_sync();
     }
 

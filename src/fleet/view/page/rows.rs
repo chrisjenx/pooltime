@@ -642,7 +642,7 @@ impl<'a> Builder<'a> {
                 }
                 return;
             }
-            Key::Dialog(_, id) if self.app.dialog_here(key) => match self.page.reading.get(id) {
+            Key::Dialog(..) if self.app.dialog_here(key) => match self.page.reading.get(key) {
                 _ if self.page.asks(key).is_some() => {}
                 Some(Reading::Failed(why, _)) => {
                     let text = format!("What it asks could not be read: {}.", plain(why));
