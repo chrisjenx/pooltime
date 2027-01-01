@@ -7,10 +7,6 @@ name: Tests
 # (`check` in ci.yml), and the release is built there.
 on:
   workflow_call:
-    outputs:
-      archive:
-        description: The artifact with the compiled tests (`tests.tar.zst`).
-        value: tests-${{ inputs.macos && 'macos' || inputs.build-on }}
     inputs:
       only:
         description: Which tests to compile, as arguments to cargo. Empty compiles all.
