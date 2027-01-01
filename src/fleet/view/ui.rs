@@ -332,16 +332,20 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         flag
     } else {
         let lead = match app.mode {
-            ViewMode::Folder => format!("{} · ", state_label(&s.info)),
-            _ => String::new(),
+            ViewMode::Folder => state_label(&s.info),
+            _ => "",
         };
         let board = super::model::board_note(&s.info);
         own = board.is_some() || super::model::asks(&s.info);
         if let Some(n) = board {
-            note = format!("{lead}{n}");
+            note = match lead {
+                "" => n,
+                lead => format!("{lead} · {n}"),
+            };
         }
         let summary = super::model::row_summary(s, app.mode);
-        (format!("{lead}{summary}"), grey())
+        let said = [lead, &summary].into_iter().filter(|t| !t.is_empty());
+        (said.collect::<Vec<_>>().join(" · "), grey())
     };
     let room = summary_w;
     let as_today = || {
@@ -912,7 +916,10 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
         let text = if !app.connected {
             "  connecting to the fleet server…"
         } else if app.filter().is_empty() {
-            "  no sessions yet: describe a task below to start one"
+            match app.snap.machines.iter().any(|m| m.online) {
+                true => "  no sessions yet: describe a task below to start one",
+                false => NO_MACHINE,
+            }
         } else {
             "  nothing matches"
         };
@@ -920,6 +927,9 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     }
     view
 }
+
+/// The empty list where no task could start either.
+const NO_MACHINE: &str = "  no machine is online: a task can start once one is";
 
 fn rule(width: u16) -> Line<'static> {
     Line::styled("─".repeat(width as usize), Style::new().fg(DARK_GREY))
@@ -1051,6 +1061,10 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         };
         return format!("enter to open · space to reply · {f}{rest} · ? for shortcuts");
     }
+    // Nothing those keys could be for.
+    if app.selected.is_none() {
+        return "? for shortcuts".into();
+    }
     if app.can_move() && width >= 90 {
         return "enter to open · space to reply · ctrl+x to remove · ctrl+g to move · ? for shortcuts"
             .into();
@@ -1112,8 +1126,8 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
         && !app.input.is_empty()
 }
 
-/// Claude Code's shortcut table (rows of 4), our additions folded in where it has room; a fifth
-/// row for the move key when the fleet server moves sessions.
+/// Claude Code's shortcut table, our additions folded in where it has room, and what only some
+/// fleets have at its end.
 fn help_cells(app: &App) -> Vec<&'static str> {
     let pin = match app.selected_session() {
         Some(s) if s.info.pinned => "ctrl+t to unpin",
@@ -1135,7 +1149,6 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         "ctrl+o to choose machine",
         "ctrl+] to leave a session",
         "ctrl+v to paste an image",
-        "p to switch profiles",
         "ctrl+p to answer in browser",
     ];
     let automated = match app.selected_session() {
@@ -1143,13 +1156,13 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         _ => "opt+a to mark automated",
     };
     let extra = [
+        (app.profiles().len() > 1, "p to switch profiles"),
         (app.can_move(), "ctrl+g to move"),
         (app.can_respawn(), "ctrl+l to respawn"),
         (app.can_automate(), automated),
     ];
     cells.extend(extra.iter().filter(|(on, _)| *on).map(|(_, c)| *c));
     cells.push(DISMISS);
-    cells.resize(cells.len().next_multiple_of(4), "");
     cells
 }
 
@@ -1164,10 +1177,17 @@ fn foot_rows(app: &App, now: Instant, width: usize) -> u16 {
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let cells = help_cells(app);
-    let mut widths = [0; 4];
-    for (n, cell) in cells.iter().enumerate() {
-        widths[n % 4] = widths[n % 4].max(cell.width() + 4);
-    }
+    let columns = |n: usize| {
+        let mut widths = vec![0; n];
+        for (i, cell) in cells.iter().enumerate() {
+            widths[i % n] = widths[i % n].max(cell.width() + 4);
+        }
+        widths
+    };
+    // As many as show whole, the space after the last aside.
+    let fits = |w: &Vec<usize>| w.iter().sum::<usize>() <= width + 2;
+    let widths = [4, 3].map(columns).into_iter().find(fits);
+    let widths = widths.unwrap_or_else(|| columns(2));
     cells
         .chunks(widths.len())
         .map(|row| {

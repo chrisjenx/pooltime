@@ -13,6 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use unicode_width::UnicodeWidthStr;
+
 use super::escapes::{
     early_query, pieces, reply_kind, whole_len, without_screen_switches, Queries, Replies,
 };
@@ -1603,7 +1605,7 @@ impl PasteNote {
 /// cursor and colours as they were.
 fn bottom_line(text: &str, rows: u16, cols: u16) -> Vec<u8> {
     let room = usize::from(cols).saturating_sub(2);
-    let text: String = text.chars().take(room).collect();
+    let text = super::news::cut(text, room);
     let (r, g, b) = match super::ui::AMBER {
         ratatui::style::Color::Rgb(r, g, b) => (r, g, b),
         _ => (255, 193, 7),
@@ -2212,7 +2214,8 @@ impl Notice {
         due
     }
 
-    fn text(&self, now: Instant) -> String {
+    /// In `room` columns: how to leave stays longest.
+    fn text(&self, now: Instant, room: usize) -> String {
         let since = now.duration_since(self.since);
         let spin = super::model::spinner((since.as_millis() / 80) as u64);
         let m = &self.machine;
@@ -2225,12 +2228,23 @@ impl Notice {
         } else {
             String::new()
         };
-        format!("{spin} reconnecting to {m}…{secs} · keys typed now are dropped · ctrl+] leaves")
+        let lead = format!("{spin} reconnecting to {m}…{secs}");
+        let all = format!("{lead} · keys typed now are dropped · ctrl+] leaves");
+        if all.width() <= room {
+            return all;
+        }
+        let leave = " · ctrl+] leaves";
+        let lead = super::news::cut(&lead, room.saturating_sub(leave.width()));
+        format!("{lead}{leave}")
     }
 
     /// It drawn on a screen of `rows` x `cols`, leaving the cursor and colours as they were.
     fn bytes(&self, now: Instant, rows: u16, cols: u16) -> Vec<u8> {
-        bottom_line(&self.text(now), rows, cols)
+        bottom_line(
+            &self.text(now, usize::from(cols).saturating_sub(2)),
+            rows,
+            cols,
+        )
     }
 }
 
@@ -4988,13 +5002,19 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notice::new(t0, "mini-1".into());
         let later = t0 + Duration::from_secs(12);
-        let text = n.text(later);
+        let text = n.text(later, 120);
         assert!(
             text.ends_with(
                 "reconnecting to mini-1… 12s · keys typed now are dropped · ctrl+] leaves"
             ),
             "{text}"
         );
+        // How to leave is the last thing to go.
+        for room in [24, 40, 60, 70] {
+            let text = n.text(later, room);
+            assert!(text.width() <= room, "{room}: {text}");
+            assert!(text.ends_with(" · ctrl+] leaves"), "{room}: {text}");
+        }
         let b = String::from_utf8(n.bytes(later, 30, 20)).unwrap();
         assert!(b.starts_with("\x1b7\x1b[30;1H"), "{b:?}");
         assert!(b.ends_with("\x1b[0m\x1b8"), "{b:?}");
@@ -5006,7 +5026,7 @@ mod tests {
         assert_eq!(shown.chars().count(), 18, "{shown:?}");
         assert!(n.due(later) && !n.due(later + Duration::from_millis(50)));
         n.reattaching();
-        assert!(n.text(later).ends_with("reattaching on mini-1…"));
+        assert!(n.text(later, 80).ends_with("reattaching on mini-1…"));
         assert!(n.due(later));
     }
 

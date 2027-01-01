@@ -266,7 +266,7 @@ impl Helper<'_> {
         let mut ws = match self.tty.keeping(self.link.connect()).await {
             None => return 1,
             Some(Ok(ws)) => ws,
-            Some(Err(e)) => return self.fail(&format!("{e:#}")),
+            Some(Err(e)) => return self.fail(&crate::fleet::route::in_words(&e)),
         };
         // Keys go through at once on the first connection: they are for this session.
         let mut live = true;
@@ -340,7 +340,7 @@ impl Helper<'_> {
             let tried = tokio::time::timeout(left, self.link.connect());
             match self.tty.waiting(started, tried).await.ok_or(None)? {
                 Ok(Ok(ws)) => return Ok(ws),
-                Ok(Err(e)) => o.reason = Some(format!("{e:#}")),
+                Ok(Err(e)) => o.reason = Some(crate::fleet::route::in_words(&e)),
                 Err(_) => {}
             }
         }

@@ -912,3 +912,30 @@ async fn a_path_that_keeps_breaking_is_left_alone_for_longer() {
     }
     assert!(breaks(false) <= 600.0);
 }
+
+#[tokio::test]
+async fn why_there_is_no_answer_is_said_in_plain_words() {
+    use anyhow::Context;
+    let ask = |port: u16| async move {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sent = http.get(format!("http://127.0.0.1:{port}/fleet/v1/x"));
+        let sent = sent.timeout(Duration::from_millis(300)).send().await;
+        in_words(&sent.context("reach the fleet server").unwrap_err())
+    };
+    // Bound, and never listened on: nothing else can take the port meanwhile.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = closed.local_addr().unwrap().port();
+    assert_eq!(ask(port).await, "the fleet server can't be reached");
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    assert_eq!(ask(port).await, "the fleet server didn't answer in time");
+    let cut = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = cut.local_addr().unwrap().port();
+    tokio::spawn(async move { while cut.accept().await.is_ok() {} });
+    let said = ask(port).await;
+    assert_eq!(said, "the connection to the fleet server broke off");
+    // What is no transport error keeps its words.
+    let own = anyhow::anyhow!("no such machine").context("rename it");
+    assert_eq!(in_words(&own), "rename it: no such machine");
+}

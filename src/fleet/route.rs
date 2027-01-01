@@ -990,5 +990,23 @@ pub fn transport(e: &anyhow::Error) -> impl Iterator<Item = &reqwest::Error> {
     })
 }
 
+/// What `e` of a request to the fleet server means to whoever made it: what the server said, or
+/// in plain words why there is no answer, never a library's own text with an address in it.
+pub fn in_words(e: &anyhow::Error) -> String {
+    if let Some(r) = crate::fleet::retry::refused(e) {
+        return r.message.clone();
+    }
+    let all = || transport(e);
+    if all().any(|e| e.is_connect() || e.is_builder()) {
+        "the fleet server can't be reached".into()
+    } else if all().any(reqwest::Error::is_timeout) {
+        "the fleet server didn't answer in time".into()
+    } else if all().next().is_some() {
+        "the connection to the fleet server broke off".into()
+    } else {
+        format!("{e:#}")
+    }
+}
+
 #[cfg(test)]
 mod tests;

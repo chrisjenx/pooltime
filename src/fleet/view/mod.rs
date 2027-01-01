@@ -709,7 +709,10 @@ fn ui_turns(
         if let Some((session_id, id)) = app.ask_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
-                let got = c.prompts(&session_id).await.map_err(|e| refusal(&e));
+                let got = c
+                    .prompts(&session_id)
+                    .await
+                    .map_err(|e| route::in_words(&e));
                 let _ = tx.send(Msg::PromptRead { id, got });
             });
         }
@@ -718,7 +721,9 @@ fn ui_turns(
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let got = c.peek(&session, Some(0)).await;
-                let got = got.map(|(_, p)| Box::new(p)).map_err(|e| refusal(&e));
+                let got = got
+                    .map(|(_, p)| Box::new(p))
+                    .map_err(|e| route::in_words(&e));
                 let _ = tx.send(Msg::DialogRead {
                     session,
                     dialog,
@@ -843,7 +848,10 @@ fn ui_turns(
                     let r = c.session_action(&s.info.session_id, "respawn").await;
                     let (text, error) = match r {
                         Ok((_, r)) => (format!("{name}: {}", model::respawn_words(&r)), false),
-                        Err(e) => (format!("can't respawn {name}: {}", refusal(&e)), true),
+                        Err(e) => (
+                            format!("can't respawn {name}: {}", route::in_words(&e)),
+                            true,
+                        ),
                     };
                     let open = None;
                     let _ = tx.send(Msg::Done { text, error, open });
@@ -867,7 +875,7 @@ fn ui_turns(
                             open: None,
                         },
                         Err(e) => Msg::Done {
-                            text: format!("can't move {name}: {}", refusal(&e)),
+                            text: format!("can't move {name}: {}", route::in_words(&e)),
                             error: true,
                             open: None,
                         },
@@ -886,7 +894,10 @@ fn ui_turns(
                             open: None,
                         },
                         Err(e) => Msg::Done {
-                            text: format!("can't abort the move of {name}: {}", refusal(&e)),
+                            text: format!(
+                                "can't abort the move of {name}: {}",
+                                route::in_words(&e)
+                            ),
                             error: true,
                             open: None,
                         },
@@ -939,7 +950,9 @@ fn ui_turns(
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
                     let got = c.list_drop(&list, request).await;
-                    let why = got.err().map(|e| format!("Not dropped: {}.", refusal(&e)));
+                    let why = got
+                        .err()
+                        .map(|e| format!("Not dropped: {}.", route::in_words(&e)));
                     let _ = tx.send(Msg::ListTold(why));
                 }));
             }
@@ -952,7 +965,9 @@ fn ui_turns(
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
                     let got = c.list_change(&list, &what, body).await;
-                    let why = got.err().map(|e| format!("{not}: {}.", refusal(&e)));
+                    let why = got
+                        .err()
+                        .map(|e| format!("{not}: {}.", route::in_words(&e)));
                     let _ = tx.send(Msg::ListTold(why));
                 }));
             }
@@ -1136,7 +1151,7 @@ fn send_dismissal(
         let error = match c.dismiss_flag(&session_id, since).await {
             Ok((_, r)) if r.ok => None,
             Ok((m, r)) => Some(r.error.unwrap_or_else(|| format!("{m} refused it"))),
-            Err(e) => Some(format!("{e:#}")),
+            Err(e) => Some(route::in_words(&e)),
         };
         let _ = tx.send(Msg::Dismissed {
             session_id,
@@ -1205,7 +1220,7 @@ fn send_left(rt: &Tasks, client: &Client, left: page::Left) -> tokio::task::Join
     let c = client.clone();
     rt.spawn(async move {
         if let Err(e) = c.list_left(&left).await {
-            relay::debug_log(&format!("a list's page was left: {}", refusal(&e)));
+            relay::debug_log(&format!("a list's page was left: {}", route::in_words(&e)));
         }
     })
 }
@@ -1338,7 +1353,7 @@ fn finished(
             open: None,
         },
         Err(e) => Msg::Done {
-            text: format!("could not {what}: {e:#}"),
+            text: format!("could not {what}: {}", route::in_words(&e)),
             error: true,
             open: None,
         },
@@ -1363,8 +1378,8 @@ fn reply_end(name: &str, r: anyhow::Result<(String, CommandResult)>) -> replies:
             e if [REPLY_UNSURE, INTERRUPTED].iter().any(|w| e.contains(w)) => maybe(e),
             e => no(e),
         },
-        Err(e) if may_have_arrived(&e) => maybe(&refusal(&e)),
-        Err(e) => no(&refusal(&e)),
+        Err(e) if may_have_arrived(&e) => maybe(&route::in_words(&e)),
+        Err(e) => no(&route::in_words(&e)),
     }
 }
 
@@ -1376,11 +1391,6 @@ fn may_have_arrived(e: &anyhow::Error) -> bool {
     // An answer that can't be read is one.
     route::transport(e).any(|e| !e.is_connect() && !e.is_builder())
         || e.chain().any(|c| c.is::<serde_json::Error>())
-}
-
-/// What the server said when it refused, else the error.
-fn refusal(e: &anyhow::Error) -> String {
-    crate::fleet::retry::refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
 }
 
 /// Send one session change; a refusal puts the session back as the fleet has it. Success is

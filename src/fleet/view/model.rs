@@ -731,9 +731,10 @@ pub fn summary(s: &FleetSession) -> String {
     summary_after(s, activity_label(&s.info))
 }
 
-/// [`summary`] on a row in `mode`: under the Idle header it doesn't say "idle" too.
+/// [`summary`] on a row in `mode`: where the header or its state says "idle", it doesn't too.
 pub fn row_summary(s: &FleetSession, mode: ViewMode) -> String {
-    let said = mode == ViewMode::State && row_group(s) == Group::Idle;
+    // By folder its state stands before it.
+    let said = mode == ViewMode::Folder || row_group(s) == Group::Idle;
     let label = activity_label(&s.info);
     summary_after(s, label.filter(|_| !said || !is_idle(&s.info)))
 }
@@ -894,6 +895,10 @@ fn common_title(snap: &Snapshot, idx: &[usize]) -> String {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for &i in idx {
         let t = tilde(start_dir(&snap.sessions[i].info));
+        // One that is still starting has no folder yet.
+        if t.is_empty() {
+            continue;
+        }
         match counts.iter_mut().find(|(c, _)| *c == t) {
             Some((_, n)) => *n += 1,
             None => counts.push((t, 1)),
@@ -985,6 +990,12 @@ pub fn entries(
             .sort_by(|&a, &b| order(&snap.sessions[a].info, &snap.sessions[b].info));
         if mode == ViewMode::Folder && matches!(sec.0, GroupKey::Project(_)) {
             sec.1 = common_title(snap, &sec.3);
+        }
+        if sec.1.is_empty() {
+            sec.1 = match &sec.0 {
+                GroupKey::Project(p) => p.clone(),
+                _ => "no project".into(),
+            };
         }
     }
     match mode {
