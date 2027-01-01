@@ -154,6 +154,9 @@ def stopping(given, store):
     asked = [q for q in store.read("questions.json", []) if (q.get("key") or "").startswith(f"{session['id']}:")]
     for dialog in dialogs:
         its = [q for q in asked if q["key"].startswith(f"{session['id']}:{dialog}:")]
+        # One that is over and was asked anew under another number goes by the newer: the owner's own answer to that waits for this stop.
+        anew = {q["key"] for q in its if q["open"] and q.get("freed") and q.get("held")}
+        its = [q for q in its if q["open"] or q["key"] not in anew]
         if not its or not all(settled_here(q) or q["open"] and q.get("freed") for q in its):
             return "Its dialog holds a question to the owner that isn't settled. Only when every one of them is outdated: `asks settle Q --why …`, then stop it."
     if any(q["open"] and not q.get("freed") for q in asked):

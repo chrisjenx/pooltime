@@ -374,6 +374,60 @@ class Hooks(unittest.TestCase):
         self.assertIn(json.dumps(call), told)
         self.assertIsNone(guard.verdict("mcp__x__fleet_answer", call, self.s, self.s.dir))
 
+    def unarrived(self, *texts):
+        """A dialog of `check` whose answers went out with `fleet_answer` and never arrived: it is asked anew, under other numbers."""
+        self.s.write("settings.json", {**self.s.settings(), "answers": True, "removes_all": True})
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "active": False, "tempo": "blocked", "dialogs": ["t1"], "running": []}]})
+        for n, text in enumerate(texts):
+            self.s.ask(text, ["A", "B"], who="check", key=f"c3:t1:{n}")
+        for n in range(len(texts)):
+            told = hear.hear(f"Q{n + 1}: 2", self.s)
+        self.assertIn("fleet_answer", told)
+        self.change(lambda q: q.update(answered_at=q["answered_at"] - 1000))
+        for n, text in enumerate(texts):
+            self.assertEqual(self.s.ask(text, ["A", "B"], who="check", key=f"c3:t1:{n}", more={"stuck": True}), (f"Q{len(texts) + n + 1}", False))
+
+    def change(self, how, *only):
+        asked = self.s.read("questions.json", [])
+        for q in asked:
+            if not only or q["id"] in only:
+                how(q)
+        self.s.write("questions.json", asked)
+
+    def stop(self):
+        return guard.verdict("mcp__x__fleet_stop", {"session": "c3"}, self.s, self.s.dir)
+
+    def test_a_dead_dialog_asked_anew_under_another_number_can_be_stopped(self):
+        self.unarrived("Which colour?")
+        self.assertIn("isn't settled", self.stop())  # not before it is told to
+        self.assertIn("`fleet_stop` c3", self.s.hand_over("Q2"))
+        self.assertIsNone(self.stop())
+        self.change(lambda q: q.update(given=None, answer=None, settled="no longer asked there"), "Q1")  # it was out of sight for a while
+        self.assertIsNone(self.stop())
+        self.s.reopen("Q2")  # they didn't mean it
+        self.assertIn("isn't settled", self.stop())
+
+    def test_a_dead_dialog_with_a_question_they_may_still_answer_is_not_stopped(self):
+        self.unarrived("Which colour?", "Which size?")
+        self.assertIsNotNone(self.stop())
+        self.assertIn("`fleet_stop` c3", self.s.hand_over("Q3"))
+        self.assertIsNone(self.stop())
+        whole = self.s.read("questions.json", [])
+        for why, how in {"not answered": dict(held=None, freed=None), "answered, not told to stop": dict(freed=None), "no answer is kept": dict(held=None),
+                         "only their press is known": dict(held=None, freed=None, pressed={"at": time.time(), "answer": "A"}),
+                         "ended by itself": dict(open=False, held=None, freed=None, settled="no longer asked there")}.items():
+            self.change(lambda q: q.update(how), "Q4")  # noqa: B023
+            self.assertIn("isn't settled", self.stop(), why)
+            self.s.write("questions.json", whole)
+        self.s.write("questions.json", [q for q in whole if q["id"] != "Q4"])  # the other one was sent, and isn't known to have been asked anew
+        self.assertIn("isn't settled", self.stop())
+        self.s.write("questions.json", whole)
+        self.change(lambda q: q.update(key="c3:t2:1"), "Q4")  # the answer waits for another dialog's question
+        self.assertIn("isn't settled", self.stop())
+        self.s.write("questions.json", whole)
+        self.s.reopen("Q1")  # open again beside the newer one
+        self.assertIn("isn't settled", self.stop())
+
     def test_two_dialogs_at_once_get_their_answers_one_after_the_other(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
         there = {"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["t1", "t2"]}
