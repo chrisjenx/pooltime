@@ -191,7 +191,12 @@ impl Page {
     /// cursor stood on behind it.
     pub(super) fn off_a_press(&mut self) {
         self.at = match &self.at {
-            Spot::Choice(k @ Key::Change(_), n) if *n <= SAYS.len() => Spot::Question(k.clone()),
+            // Their own words are typed there, not in the field.
+            Spot::Choice(k, n) if self.options(k).is_some_and(|all| *n <= all) => {
+                Spot::Question(k.clone())
+            }
+            Spot::DropYes(n) if self.dropping == Some(*n) => Spot::DropNo(*n),
+            Spot::DropYes(n) => Spot::Request(*n),
             Spot::Back(n) => Spot::Question(Key::Change(*n)),
             Spot::Level(a, _) => {
                 self.open = None;

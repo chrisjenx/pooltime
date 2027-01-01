@@ -48,7 +48,7 @@ pub(super) fn only_a_number(text: &str) -> bool {
 
 impl Page {
     /// How many choices question `key` has before the owner's own words.
-    fn options(&self, key: &Key) -> Option<usize> {
+    pub(super) fn options(&self, key: &Key) -> Option<usize> {
         match key {
             Key::Asked(n) => Some(self.read.as_ref()?.whole.questions.get(n)?.options.len()),
             Key::Dialog(..) => Some(self.asks(key).filter(|a| a.whole())?.options()),
