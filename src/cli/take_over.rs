@@ -353,6 +353,13 @@ pub async fn run(client: &Client, args: TakeOverArgs) -> anyhow::Result<i32> {
         "Done: list {}. Its assistant is as it was: this switches nothing on.",
         line(id, 40)
     );
+    if files.project.contains('/') {
+        println!(
+            "To answer what it proposes, run `pooltime assistant --profile {}` in a folder of {}: it opens the list's page.",
+            line(&files.profile, 100),
+            line(&files.project, 200)
+        );
+    }
     if !a.plan.left.is_empty() {
         println!("What was left out, and why, stands above.");
     }

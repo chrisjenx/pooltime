@@ -120,6 +120,7 @@ async fn a_try_outs_list_comes_over_after_a_yes_and_goes_back() {
     run.shows("Type yes:").await;
     run.keys(b"yes\r");
     run.shows("Done: list").await;
+    run.shows("`pooltime assistant --profile claude-try`").await;
     assert!(run.ends().await);
     let all = lists(&f, &v).await;
     assert_eq!(all.len(), 1);

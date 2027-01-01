@@ -3899,6 +3899,8 @@ runs as your user could use the view's token.
   session's word, until the check here has looked. A request whose words no message has counts as the assistant's own finding.
 - **Rules and stages are proposed**, for your yes on the list's page, and so are the scripts, once you said yes to the stages they are for: run the command again then. Until a script has your
   yes, a session's word is enough for its stage. A script gets less here than there, only `request` and `links`: the plan names those that speak of more.
+  A script of a stage that is yours stays out: only your yes passes that.
+- **That page**, while the list has no assistant yet: run `pooltime assistant --profile ID` in a folder of the project. The session list has no row for it until `--start`.
 - **Run it as often as you like.** What was taken once isn't taken again, also when the list has let go of it since, and nothing on the list is changed. What changed in the files since is named, not taken.
 - **Left out**, each time with the reason: what is over for longer than a list keeps it, questions still open in a session's dialog, what a session wrote, rules you ended, decisions, the history but for the notes,
   and pictures, of which the list has the paths. The levels start as everywhere, and only `--start` switches anything on.
