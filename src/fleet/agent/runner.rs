@@ -6726,8 +6726,19 @@ esac
             assert!(targets[0].ends_with("/cart.png"));
             assert_eq!(got[0].said, "", "they were linked");
 
-            // One that the question names and that is gone is missed, not passed over.
-            let named = ask.replace("Which picture is right?", "Is gone.png right?");
+            // A name alone may be of a picture that is still to be made.
+            let named = ask.replace("Which picture is right?", "Shall I save it as logo.png?");
+            std::fs::write(&file, rows.concat() + &named).unwrap();
+            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let got = r.peek.unwrap().belongs;
+            let its: Vec<_> = got.iter().flat_map(|b| &b.shown).collect();
+            assert!(
+                !its.iter().any(|s| s.target.ends_with("logo.png")),
+                "{its:?}"
+            );
+
+            // One that the question links and that is gone is missed, not passed over.
+            let named = ask.replace("Which picture is right?", "Is [this](gone.png) right?");
             std::fs::write(&file, rows.concat() + &named).unwrap();
             let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
             let got = r.peek.unwrap().belongs;
