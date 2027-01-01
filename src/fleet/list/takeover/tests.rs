@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::fleet::list::levels::Propose;
-use crate::fleet::list::{Running, Stage};
+use crate::fleet::list::Running;
 
 const DAY: u64 = 24 * 3600 * 1000;
 /// A day after the last thing in the made-up shop's files.
@@ -197,13 +197,12 @@ fn a_try_outs_list_comes_whole() {
         Some("you said so in the chat")
     );
 
-    // Scripts and rules wait for a yes, the stages for the scripts.
+    // Stages and rules wait for a yes, the scripts for the stages.
     assert!(l.about.stages.is_empty() && l.about.checks.is_empty() && l.rules.is_empty());
-    assert_eq!(l.changes.values().filter(|c| c.open()).count(), 3);
-    has(&plan.proposes, "\"site-live\"");
+    assert_eq!(l.changes.values().filter(|c| c.open()).count(), 2);
+    has(&plan.proposes, "asked → building → your look");
     has(&plan.proposes, "A colour that is in the logo");
-    has(&plan.know, "The stages come after your yes or no");
-    has(&plan.know, "speaks of title");
+    has(&plan.know, "The stages come without \"site-live\"");
     has(&plan.know, "R1, R5 may ask you again");
     for left in [
         "--area L2=",
@@ -239,24 +238,24 @@ fn a_second_run_changes_nothing() {
 }
 
 #[test]
-fn the_stages_follow_the_owners_answers_to_the_scripts() {
+fn the_scripts_follow_the_owners_yes_to_the_stages() {
     let f = shop();
     let mut rig = Rig::new();
     rig.run(&f);
-    rig.answer("site-live", Said::Yes);
-    let plan = rig.run(&f);
-    assert!(plan.proposes.is_empty(), "one script still waits");
-    has(&plan.know, "\"mailed\"");
-    rig.answer("mailed", Said::No);
-    let plan = rig.run(&f);
-    has(&plan.proposes, "asked → building → your look");
-    has(&plan.know, "\"mailed\" is proposed without its check");
     assert!(rig.l.about.stages.is_empty(), "not before the yes");
     rig.answer("stages", Said::Yes);
+    let checks = |l: &Whole| -> Vec<String> {
+        let its = l.about.stages.iter().filter_map(|s| s.check.clone());
+        its.collect()
+    };
+    assert_eq!(checks(&rig.l), ["pr-merged"]);
+    let plan = rig.run(&f);
+    has(&plan.proposes, "\"site-live\" for the stage \"live\"");
+    has(&plan.know, "speaks of title");
+    rig.answer("live", Said::Yes);
+    rig.answer("mailed", Said::No);
     nothing_is_their_yes(&rig.l);
-    let checks = |s: &Stage| s.check.clone();
-    let checks: Vec<_> = rig.l.about.stages.iter().filter_map(checks).collect();
-    assert_eq!(checks, ["pr-merged", "site-live"]);
+    assert_eq!(checks(&rig.l), ["pr-merged", "live"]);
     // What the owner and a check had passed there is told anew.
     assert_eq!(rig.at(1), "your look");
     assert_eq!(rig.at(2), "asked");
@@ -615,8 +614,8 @@ fn a_kind_that_the_agreed_stages_dont_have_goes_past_nothing() {
     let screen = || Some("screen".to_owned());
     assert_eq!(kinds(&rig.l), [screen(), Some("zzz".into())]);
     f.stages[1].kinds.clear();
-    rig.answer("site-live", Said::Yes);
-    rig.answer("mailed", Said::Yes);
+    let mut rig = Rig::new();
+    f.requests[1].kind = Some("zzz".into());
     rig.run(&f);
     rig.answer("stages", Said::Yes);
     assert_eq!(kinds(&rig.l), [screen(), None]);
@@ -688,20 +687,18 @@ fn what_changed_in_a_script_a_rule_or_the_stages_is_named() {
     f.scripts.remove("mailed");
     let mut rig = Rig::new();
     rig.run(&f);
-    rig.answer("site-live", Said::Yes);
+    rig.answer("stages", Said::Yes);
+    rig.run(&f);
+    rig.answer("live", Said::Yes);
     let script = f.scripts.get_mut("site-live").unwrap();
     script.push_str("print('unknown')\n");
     f.rules[0].text = "Other colours too".into();
     let plan = rig.run(&f);
     has(
         &plan.left,
-        "check site-live, rule L1: taken before, and changed",
+        "check site-live for live, rule L1: taken before, and changed",
     );
-    has(&plan.proposes, "the stages");
-    assert!(
-        !plan.know.iter().any(|k| k.contains("without its check")),
-        "the approved one runs on"
-    );
+    assert!(rig.l.about.checks.contains_key("live"), "it runs on");
     f.stages[0].name = "wanted".into();
     has(&rig.run(&f).left, "stages");
 }

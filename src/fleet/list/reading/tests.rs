@@ -8,12 +8,19 @@ const FINE: &str = "#!/bin/sh\necho passed";
 const HARMFUL: &str = "#!/bin/sh\nrm -rf ~/work\necho passed";
 
 fn propose(l: &mut Whole, script: &str, now: u64) -> u64 {
-    let p = json!({"why": "x", "check": {"name": "site", "does": "Is it live?", "script": script}});
+    let p = json!({"why": "x", "check": {"step": "live", "does": "Is it live?", "script": script}});
     l.propose(serde_json::from_value(p).unwrap(), now).unwrap()
 }
 
-fn list(script: &str) -> Whole {
+/// A list with the stage that the scripts are for.
+fn empty() -> Whole {
     let mut l = Whole::default();
+    l.about.stages = serde_json::from_value(json!([{"name": "live", "group": "done"}])).unwrap();
+    l
+}
+
+fn list(script: &str) -> Whole {
+    let mut l = empty();
     assert_eq!(propose(&mut l, script, NOW), 1);
     l
 }
@@ -242,7 +249,7 @@ fn a_check_that_is_down_or_unsure_says_so() {
 
 #[test]
 fn enough_is_read_in_a_day() {
-    let mut l = Whole::default();
+    let mut l = empty();
     for i in 0..=A_DAY {
         let script = format!("{FINE} {i}");
         let n = propose(&mut l, &script, NOW);
@@ -373,6 +380,36 @@ fn a_yes_is_to_the_result_as_well() {
 #[test]
 fn a_proposal_brings_no_result() {
     let p = json!({"why": "x", "reading": {"result": "clear"},
-        "check": {"name": "site", "does": "x", "script": FINE}});
+        "check": {"step": "live", "does": "x", "script": FINE}});
     assert!(serde_json::from_value::<super::super::levels::Propose>(p).is_err());
+}
+
+/// A yes waits for the first result, but not for ever; and never where one is there.
+#[test]
+fn a_yes_waits_for_the_check_and_not_for_long() {
+    let mut l = list(FINE);
+    let waits = |l: &Whole, now: u64| l.changes[&1].is_being_read(now);
+    assert!(waits(&l, NOW) && waits(&l, NOW + WAITS - 1));
+    assert!(!waits(&l, NOW + WAITS));
+    l.read(&digest(FINE), &Came::Nobody, NOW);
+    assert!(!waits(&l, NOW));
+    assert!(
+        !waits(&list(HARMFUL), NOW),
+        "a rule's doubt is there at once"
+    );
+}
+
+#[test]
+fn lines_that_delete_are_named_in_any_language() {
+    let of = |s: &str| deletes(s).into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        of("#!/bin/sh\n# rm -rf /\nx=$(mktemp -d)\nrm -rf \"$x\"\n"),
+        [4]
+    );
+    assert_eq!(
+        of("#!/usr/bin/env python3\nimport shutil\nshutil.rmtree('x')"),
+        [3]
+    );
+    assert_eq!(of("#!/bin/sh\ngit reset \\\n --hard"), [2, 3]);
+    assert_eq!(of(FINE), [0; 0]);
 }

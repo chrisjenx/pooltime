@@ -1354,7 +1354,7 @@ impl Work<'_> {
 
     /// Lay `what` before the owner; `x` is what it is made of in the files.
     fn put(&mut self, name: String, what: What, why: &str, x: &impl Serialize) -> Done {
-        self.l.is_new(&what)?;
+        self.l.is_new(&what, None)?;
         let change = Change {
             what,
             why: why.into(),
@@ -1362,6 +1362,8 @@ impl Work<'_> {
             counted: None,
             said: None,
             said_in: None,
+            by: None,
+            follows: None,
             at: self.with.now,
             verdict: None,
             reading: None,
@@ -1377,38 +1379,40 @@ impl Work<'_> {
         Ok(())
     }
 
-    /// Scripts, stages and rules, for the owner's yes on the page: the stages once every script that one
-    /// of them names is answered.
+    /// Stages, scripts and rules, for the owner's yes on the page: a script once the stage that goes by it
+    /// is there.
     fn propose(&mut self) {
-        let (mut waits, mut runs) = (Vec::new(), BTreeSet::new());
-        let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        self.l.settle_stale(self.with.now);
+        self.stages();
+        let mut waits = Vec::new();
         for s in &self.f.stages {
-            if let Some(c) = s.check.split_whitespace().next() {
-                if Fact::of(c).is_none() {
-                    let stage = line(&s.name, MAX_TITLE);
-                    named.entry(c.to_owned()).or_default().push(stage);
-                }
-            }
-        }
-        for (name, stages) in &named {
-            match self.script(name, stages) {
-                Ok(Stands::Yes) => {
-                    runs.insert(name.clone());
-                }
-                Ok(Stands::No) => {}
-                Ok(_) => waits.push(name.clone()),
+            let named = s.check.split_whitespace().next();
+            let Some(name) = named.filter(|c| Fact::of(c).is_none()) else {
+                continue;
+            };
+            let stage = line(&s.name, MAX_TITLE);
+            match self.script(name, &stage) {
+                Ok(true) => {}
+                Ok(false) => waits.push(format!("{:?}", line(name, MAX_TITLE))),
                 Err(why) => {
                     let name = line(name, MAX_TITLE);
                     self.plan.left.push(format!("the script {name:?}: {why}"));
                 }
             }
         }
-        self.stages(&waits, &runs);
+        if !waits.is_empty() {
+            self.plan.know.push(format!(
+                "The stages come without {}: until a script has your yes a session's word passes its stage. \
+                 Run this again once you said yes to the stages",
+                names(&waits)
+            ));
+        }
         self.rules();
     }
 
-    /// Propose the script `name`, unless that is done; how it stands then, or why it can't be.
-    fn script(&mut self, name: &str, stages: &[String]) -> Result<Stands, String> {
+    /// Propose the script `name` for `stage`, unless that is done; false while the stage isn't there, or
+    /// why it can't be.
+    fn script(&mut self, name: &str, stage: &str) -> Result<bool, String> {
         let Some(script) = self.f.scripts.get(name) else {
             return Err("it is not among the files".into());
         };
@@ -1417,10 +1421,10 @@ impl Work<'_> {
             .l
             .about
             .checks
-            .get(name)
+            .get(stage)
             .map(|c| c.script == script.trim_end());
         if approved == Some(true) {
-            return Ok(Stands::Yes);
+            return Ok(true);
         }
         if self.with.without.iter().any(|w| w == name) {
             return Err("you left it out".into());
@@ -1431,41 +1435,32 @@ impl Work<'_> {
                 "a stage gives it arguments, and here it gets only the request's links".into(),
             );
         }
-        let key = format!("check {name}");
-        let stands = self.stands(&key);
-        if stands != Stands::New {
+        let key = format!("check {name} for {stage}");
+        // Proposed already, whatever they said.
+        if self.stands(&key) != Stands::New {
             self.had(&key, &script);
-        }
-        match stands {
-            Stands::New => {}
-            // The one they approved runs on. None: their yes was taken back since.
-            Stands::Yes if approved.is_none() => return Ok(Stands::No),
-            s => return Ok(s),
+            return Ok(true);
         }
         if approved.is_some() {
-            return Err("you approved another script of that name here, which stays".into());
+            return Err("you approved another script for its stage here, which stays".into());
         }
-        let its: Vec<_> = stages.iter().map(|s| format!("{s:?}")).collect();
-        let does = line(
-            &format!("tells whether {} has passed", its.join(", ")),
-            MAX_LINE,
-        );
         let new = NewCheck {
-            name: name.into(),
-            does,
+            step: stage.into(),
+            does: line(&format!("Tells whether {stage:?} has passed."), MAX_LINE),
             script: script.clone(),
         };
-        let what = match self.l.check_change(&new)? {
-            What::Check { script, .. } if redact(&script) != script => {
-                return Err("something in it looks like a credential".into())
-            }
-            what => what,
-        };
+        let there = self.l.about.stages.iter().any(|s| s.name == stage);
+        if !there {
+            // What is wrong with the script itself is said at once.
+            self.l.script_reads(&script)?;
+            return Ok(false);
+        }
+        let what = self.l.check_change(&new)?;
         let why = "From the list before this one, whose stages went by it. Your yes there doesn't count here: read it first.";
         self.put(key, what, why, &script)?;
         self.plan
             .proposes
-            .push(format!("the script {name:?}, which {}", new.does));
+            .push(format!("the script {name:?} for the stage {stage:?}"));
         let speaks = asks_for(&script);
         if !speaks.is_empty() {
             self.plan.know.push(format!(
@@ -1474,10 +1469,10 @@ impl Work<'_> {
                 speaks.join(", ")
             ));
         }
-        Ok(Stands::Waits)
+        Ok(true)
     }
 
-    fn stages(&mut self, waits: &[String], runs: &BTreeSet<String>) {
+    fn stages(&mut self) {
         const KEY: &str = "stages";
         if self.f.stages.is_empty() {
             return;
@@ -1489,17 +1484,6 @@ impl Work<'_> {
         if !self.l.about.stages.is_empty() {
             let why = "the list has stages of its own, which stay";
             self.plan.left.push(format!("the stages: {why}"));
-            return;
-        }
-        if !waits.is_empty() {
-            let waits: Vec<_> = waits
-                .iter()
-                .map(|w| format!("{:?}", line(w, MAX_TITLE)))
-                .collect();
-            self.plan.know.push(format!(
-                "The stages come after your yes or no to {}: run this again then",
-                names(&waits)
-            ));
             return;
         }
         let mut new = Vec::new();
@@ -1516,8 +1500,8 @@ impl Work<'_> {
             };
             let named = s.check.split_whitespace().next();
             let can = matches!(group, Group::Moving | Group::Done);
-            let check = named.filter(|c| can && (Fact::of(c).is_some() || runs.contains(*c)));
-            if let (Some(c), None) = (named, check) {
+            let check = named.filter(|c| can && Fact::of(c).is_some());
+            if let (Some(c), None) = (named.filter(|c| !can || Fact::of(c).is_some()), check) {
                 self.plan.know.push(format!(
                     "The stage {:?} is proposed without its check {:?}: a session's word passes it",
                     line(&s.name, MAX_TITLE),
