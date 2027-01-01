@@ -311,7 +311,7 @@ pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
         // What is over it says what it is.
         let over = rows[..from].iter().rev().take(2);
         let over = over.take_while(|r| r.spot.is_none()).count();
-        let tall = to - from > room;
+        let tall = to - from + over > room;
         let from = match tall || from < top + over {
             true => from - over,
             false => from,
