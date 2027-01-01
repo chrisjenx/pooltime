@@ -128,12 +128,21 @@ class ChatTest {
 
         // A standalone server (no pool) fails the answer with that reason.
         reply = ""
-        chat.editLast(conv, "Say hi")
+        chat.editLast(conv, "Say hi", emptyList())
         runCurrent()
         msgs = chat.messages(conv).first()
         assertEquals("Say hi", msgs[0].text)
         assertEquals(MessageStatus.Error, msgs[1].status)
         assertTrue(msgs[1].error!!.contains("without a pool"), msgs[1].error)
+        // The pictures are those left at the edit; with nothing to send the message stays.
+        chat.editLast(conv, "What is this?", listOf(ChatImage("image/jpeg", "AAAA")))
+        runCurrent()
+        chat.editLast(conv, "And this?", listOf(ChatImage("image/jpeg", "BBBB")))
+        runCurrent()
+        assertEquals(listOf("BBBB"), chat.messages(conv).first()[0].images.map { it.data })
+        chat.editLast(conv, " ", emptyList())
+        runCurrent()
+        assertEquals("And this?", chat.messages(conv).first()[0].text)
         // Leaving the fleet deletes every conversation.
         chat.clearAll()
         assertEquals(emptyList(), chat.conversations.first())

@@ -248,6 +248,28 @@ class AttachmentTagsTest {
         assertTrue(vm.ui.value.images.isEmpty())
     }
 
+    /** A tap on a suggestion still shown after the send put it into an empty text, which crashed the app. */
+    @Test
+    fun suggestionsGoWithTheTextTheyWereFor() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val vm = vm(DraftStore(testDriver(), backgroundScope))
+        vm.onComposer("/compact", 8)
+        runCurrent()
+        val offered = vm.ui.value.suggestions
+        assertTrue(offered.isNotEmpty())
+        vm.sendReply()
+        runCurrent()
+        assertEquals("", vm.ui.value.reply)
+        assertTrue(vm.ui.value.suggestions.isEmpty())
+        assertNull(vm.pick(offered[0]))
+        // Nor after an edit that isn't typing: a chip, an image.
+        vm.onComposer("/com", 4)
+        vm.useChoice("Yes")
+        runCurrent()
+        assertTrue(vm.ui.value.suggestions.isEmpty())
+        assertNull(vm.pick(offered[0]))
+    }
+
     @Test
     fun whatIsAddedWhileAReplyGoesStaysAfterIt() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))

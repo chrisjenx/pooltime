@@ -28,10 +28,12 @@ import dev.pooltime.core.sessions.stateGroup
 import androidx.compose.material3.SnackbarVisuals
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.distinctUntilChanged
 import dev.pooltime.ui.components.NewsVisuals
 import dev.pooltime.ui.components.readsNews
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 import androidx.compose.material3.MaterialTheme
@@ -219,7 +221,10 @@ private fun Main() {
     }
     // Remote push: keep this device's token registered with the fleet server (inert without Firebase).
     val push = koinInject<dev.pooltime.core.push.PushRegistrar>()
-    LaunchedEffect(push) { push.start() }
+    LaunchedEffect(push) {
+        push.start()
+        sessions.state.map { it.link == dev.pooltime.core.repo.Link.Live }.distinctUntilChanged().collect { if (it) push.retry() }
+    }
     LaunchedEffect(settings.notifications) { if (settings.notifications) askPermission() }
     // A tapped notification opens its session over the list (back returns to the list, D48).
     val openSession by DeepLinks.session.collectAsStateWithLifecycle()
@@ -237,10 +242,8 @@ private fun Main() {
     fun start(target: NewTarget, shared: Shared?) {
         when (target) {
             NewTarget.Session -> {
-                shared?.let { drafts.update(DraftKeys.NEW_SESSION, drafts.load(DraftKeys.NEW_SESSION).withShared(it, session = true)) }
+                shared?.let { drafts.replace(DraftKeys.NEW_SESSION, drafts.load(DraftKeys.NEW_SESSION).withShared(it, session = true)) }
                 drafts.flush()
-                // A fresh entry, so an open new-session screen reloads its draft.
-                nav = (nav.visible.lastOrNull() as? Route.NewSession)?.let { nav.back() ?: nav } ?: nav
                 go(Route.NewSession)
             }
             NewTarget.Chat -> {

@@ -14,7 +14,7 @@ use super::fleet_server::{machine, start_in, Fleet};
 use super::view_ends::View;
 
 /// What tool `name` of the list says to the assistant, session `a1` of the machine with `token`.
-async fn tool(f: &Fleet, token: &str, name: &str, args: Value) -> String {
+pub(super) async fn tool(f: &Fleet, token: &str, name: &str, args: Value) -> String {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": name, "arguments": args}});
     let got: Value = f
@@ -248,7 +248,7 @@ async fn what_other_sessions_wait_for_is_answered_on_the_page() {
 }
 
 /// `mini` with the assistant's session on it.
-fn the_assistants_machine() -> MachineReport {
+pub(super) fn the_assistants_machine() -> MachineReport {
     let mut report = machine("mini", &["shop"], 0);
     report.profiles = vec![ProfileInfo {
         id: "claude".into(),
@@ -266,7 +266,7 @@ fn the_assistants_machine() -> MachineReport {
 }
 
 /// The list of that assistant, made by the view with token `v`: its path.
-async fn a_list(f: &Fleet, v: &str) -> String {
+pub(super) async fn a_list(f: &Fleet, v: &str) -> String {
     let lists = "/fleet/v1/lists";
     let new = json!({"profile": "claude", "project": "acme/shop", "title": "shop"});
     let made = f.req("POST", lists, Some(v), Some(new)).await;
@@ -277,9 +277,8 @@ async fn a_list(f: &Fleet, v: &str) -> String {
     list
 }
 
-/// The built view with the assistant's page open, which shows `shows`; it is
-/// `down` rows from the first session.
-async fn the_page(f: &Fleet, down: usize, shows: &str) -> View {
+/// The built view, joined to `f`.
+pub(super) async fn the_view(f: &Fleet) -> View {
     let home = tempfile::tempdir().unwrap();
     let code = f
         .auth
@@ -298,7 +297,13 @@ async fn the_page(f: &Fleet, down: usize, shows: &str) -> View {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
     // The rig's proxy that leads nowhere is not for the server.
     cmd.env("NO_PROXY", "127.0.0.1");
-    let mut view = View::start_by(cmd, home, &f.base);
+    View::start_by(cmd, home, &f.base)
+}
+
+/// The built view with the assistant's page open, which shows `shows`; it is
+/// `down` rows from the first session.
+async fn the_page(f: &Fleet, down: usize, shows: &str) -> View {
+    let mut view = the_view(f).await;
     view.shows("Shop: assistant").await;
     for _ in 0..down {
         view.keys(b"\x1b[B");

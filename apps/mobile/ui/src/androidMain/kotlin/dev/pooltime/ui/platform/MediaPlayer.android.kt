@@ -2,6 +2,7 @@ package dev.pooltime.ui.platform
 
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -25,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,14 +55,9 @@ import androidx.media3.ui.compose.material3.Player as PlayerView
 /** Media3's ExoPlayer, with Media3's Material 3 controls; a video goes full screen in a dialog. */
 @Composable
 actual fun MediaPlayer(path: String, video: Boolean, modifier: Modifier, onError: (String) -> Unit) {
-    val context = LocalContext.current
+    val activity = LocalActivity.current
     val error by rememberUpdatedState(onError)
-    val player = remember(path) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.fromFile(File(path))))
-            prepare()
-        }
-    }
+    val player = rememberPlayer(path)
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
@@ -73,10 +70,10 @@ actual fun MediaPlayer(path: String, video: Boolean, modifier: Modifier, onError
             player.release()
         }
     }
-    // Paused when the app goes to the background.
+    // Paused when the app goes to the background; a turned phone plays on.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, player) {
-        val observer = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_PAUSE) player.pause() }
+        val observer = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_PAUSE && activity?.isChangingConfigurations != true) player.pause() }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
@@ -92,6 +89,18 @@ actual fun MediaPlayer(path: String, video: Boolean, modifier: Modifier, onError
         // One surface at a time: the dialog's while it is open.
         PlayerChrome(player, video, modifier, fullScreen = false) { full = true }
     }
+}
+
+/** The player of a file; after a turned phone it goes on where it was. */
+@Composable
+internal fun rememberPlayer(path: String): ExoPlayer {
+    val context = LocalContext.current
+    fun open(at: Long, plays: Boolean) = ExoPlayer.Builder(context).build().apply {
+        setMediaItem(MediaItem.fromUri(Uri.fromFile(File(path))), at)
+        playWhenReady = plays
+        prepare()
+    }
+    return rememberSaveable(path, saver = listSaver<ExoPlayer, Any>({ listOf(it.currentPosition, it.playWhenReady) }, { (at, plays) -> open(at as Long, plays as Boolean) })) { open(0, false) }
 }
 
 /**

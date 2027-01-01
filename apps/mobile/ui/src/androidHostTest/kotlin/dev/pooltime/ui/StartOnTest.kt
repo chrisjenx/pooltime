@@ -47,9 +47,9 @@ class StartOnTest {
         repos = listOf(Repo("app", "/Users/me/src/app")),
     )
 
-    private fun newSession(startOn: String?, remoteOnline: Boolean = true) {
+    private fun newSession(startOn: String?, remoteOnline: Boolean = true, also: MachineInfo? = null) {
         val snapshot = Snapshot(
-            machines = listOf(machine("laptop", "local", true), machine("mini-1", null, remoteOnline)),
+            machines = listOfNotNull(machine("laptop", "local", true), machine("mini-1", null, remoteOnline), also),
             startOn = startOn,
         )
         rule.setContent {
@@ -106,5 +106,20 @@ class StartOnTest {
         open("Any machine")
         rule.onNodeWithText("Any remote machine").assertIsDisplayed()
         rule.onNodeWithText("Any local machine").assertIsDisplayed()
+    }
+
+    /** A repo picked before a machine without it read "Choose…", though the session still went there. */
+    @Test
+    fun a_repo_the_machine_does_not_have_stays_named() {
+        val lamp = Repo("lamp", "/Users/me/src/lamp", project = "example/lamp")
+        newSession(null, also = machine("mini-2", null, true).copy(repos = listOf(lamp)))
+        rule.onNodeWithText("Repo").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("lamp", substring = true).performClick()
+        open("Any machine")
+        rule.onNodeWithText("laptop").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Choose…").assertDoesNotExist()
+        rule.onNodeWithText("lamp", substring = true).assertIsDisplayed()
     }
 }

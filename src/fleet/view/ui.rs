@@ -102,9 +102,7 @@ pub(super) fn tone_color(tone: PrTone) -> Color {
 
 /// The session counts in `width` columns: those at the end that have no room are left out.
 fn counts_line(app: &App, width: usize) -> Vec<Span<'static>> {
-    let c = super::model::counts_for(&app.snap, &app.profile, |s| {
-        app.list_of(s).is_some_and(|h| h.waits())
-    });
+    let c = super::model::counts_for(&app.snap, &app.profile, |s| app.assistant_waits(s));
     let mut parts = vec![format!("{} awaiting input", c.blocked)];
     if c.news > 0 {
         parts.push(format!("{} news", c.news));
@@ -242,11 +240,14 @@ fn pr_span(prs: &[PrInfo], width: usize) -> Vec<Span<'static>> {
 /// questions there, elsewhere led by what it is, in amber.
 fn flag_text(app: &App, s: &FleetSession, width: usize) -> Option<(String, Style)> {
     use super::model::{fit_what, needs_input, plain, row_group, still_working, STILL_WORKING};
+    use crate::fleet::list::Running;
     let flag = s.info.needs_you.as_ref()?;
     if app.dismissed(s).is_some() {
         return Some((DISMISSED.to_owned(), grey()));
     }
-    let said = app.mode == ViewMode::State && row_group(s) == Group::NeedsInput;
+    // Above an assistant stands only what it is.
+    let assists = app.list_of(s).is_some_and(|h| h.running != Running::Off);
+    let said = app.mode == ViewMode::State && !assists && row_group(s) == Group::NeedsInput;
     let (lead, style) = if said {
         ("", grey())
     } else {
@@ -407,8 +408,10 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     if cols.pr > 0 {
         spans.extend(pr_span(&s.info.prs, cols.pr));
     }
+    let asked = its.as_ref().and_then(|i| i.since);
+    let since = asked.or_else(|| row_age(&s.info));
     spans.push(Span::styled(
-        format!("  {:>w$}", age(now_ms, row_age(&s.info)), w = AGE_WIDTH),
+        format!("  {:>w$}", age(now_ms, since), w = AGE_WIDTH),
         grey(),
     ));
     Drawn {
@@ -454,6 +457,8 @@ struct Its {
     lead: String,
     style: Style,
     rest: String,
+    /// Since when what it says waits.
+    since: Option<u64>,
 }
 
 impl Its {
@@ -466,11 +471,15 @@ impl Its {
 
     fn lead(lead: impl Into<String>, style: Style, rest: impl Into<String>) -> Its {
         Its {
-            sign: None,
             lead: lead.into(),
             style,
             rest: rest.into(),
+            ..Its::default()
         }
+    }
+
+    fn since(self, since: Option<u64>) -> Its {
+        Its { since, ..self }
     }
 
     fn sign(self, sign: char, style: Style) -> Its {
@@ -487,10 +496,28 @@ impl Its {
     }
 }
 
-/// The questions of its list that are open: how many, and the first.
-fn questions((n, first): &(u64, String)) -> String {
-    let of = if *n == 1 { "" } else { "s" };
-    format!("{n} question{of} · {first}")
+/// What of its list waits for its owner, after `lead`: how much, and the first. In less than `room`
+/// columns what a change is for goes, so that more is left of the first.
+fn waits_for(lead: &str, w: &super::page::Waits, room: usize) -> String {
+    let of = |n: u64, one: &str, more: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {more}")),
+    };
+    let text = |change: &str, changes: &str| {
+        let all = [
+            of(w.questions, "question", "questions"),
+            of(w.changes, change, changes),
+            Some(w.first.clone()).filter(|f| !f.is_empty()),
+        ];
+        let all: Vec<String> = all.into_iter().flatten().collect();
+        format!("{lead}{}", all.join(" · "))
+    };
+    let whole = text("change to approve", "changes to approve");
+    match whole.width() > room && w.questions > 0 {
+        true => text("change", "changes"),
+        false => whole,
+    }
 }
 
 /// How it is with the assistant `s`, in `room` columns; `None`: as its session says itself.
@@ -505,26 +532,51 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
         Running::Off if away => None,
         Running::Off => Some(Its::rest("turned off")),
         Running::Paused => {
-            let says = match &h.asks {
+            let its = match &h.asks {
                 _ if away => {
                     let local = app.local_machine();
                     let why = super::model::offline_words(&s.machine, &app.snap, local);
-                    format!("paused · {why}")
+                    Its::rest(format!("paused · {why}"))
                 }
-                (0, _) => app.sessions_say(h).unwrap_or_default(),
-                asks => format!("paused · {}", questions(asks)),
+                asks if asks.any() => {
+                    Its::rest(waits_for("paused · ", asks, room)).since(asks.since)
+                }
+                _ => Its::rest(app.sessions_say(h).unwrap_or_default()),
             };
-            Some(Its::rest(says).sign('‖', grey()))
+            Some(its.sign('‖', grey()))
         }
         Running::On if away => {
             let why = super::model::offline_words(&s.machine, &app.snap, app.local_machine());
-            Some(Its::lead(format!("{why}."), amber, " Waits for it").sign('!', amber))
+            let its = match h.asks.any() {
+                true => Its::lead(waits_for(&format!("{why}. "), &h.asks, room), amber, "")
+                    .since(h.asks.since),
+                false => Its::lead(format!("{why}."), amber, " Waits for it"),
+            };
+            Some(its.sign('!', amber))
         }
-        // What it needs itself comes first.
-        Running::On if super::model::needs_owner(&s.info) || s.info.moving.is_some() => None,
+        Running::On if s.info.moving.is_some() => None,
+        Running::On if app.dismissed(s).is_some() => None,
+        // What they can do comes first, also where its session is over.
+        Running::On if h.asks.any() => {
+            let mut asks = h.asks.clone();
+            // Nothing else says what its own flag is about.
+            if let Some(flag) = &s.info.needs_you {
+                let what = super::model::plain(&flag.what);
+                asks.first = format!("{}{what}", super::model::NEEDS_YOU);
+                asks.since = Some(asks.since.map_or(flag.since, |t| t.min(flag.since)));
+            }
+            // It works on none of the answers.
+            let over = match s.info.state {
+                SessionState::Failed => "failed · ",
+                SessionState::Stopped => "stopped · ",
+                _ => "",
+            };
+            let its = Its::lead(waits_for(over, &asks, room), amber, "").since(asks.since);
+            Some(its.sign('✻', amber))
+        }
+        Running::On if super::model::needs_owner(&s.info) => None,
         // It answers to nothing any more, whatever its sessions do.
         Running::On if matches!(s.info.state, SessionState::Failed | SessionState::Stopped) => None,
-        Running::On if h.asks.0 > 0 => Some(Its::rest(questions(&h.asks)).sign('✻', amber)),
         Running::On => match app.pool.as_ref().map(|p| &p.runway) {
             Some(super::pool::Runway::Out { until }) => {
                 let until = until.as_ref().map(|u| format!(" until {u}"));

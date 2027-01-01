@@ -74,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -167,7 +168,8 @@ fun AskOrReply(
         when {
             promptOpen -> {}
             question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession, onAnswer = onAnswer)
-            plan != null -> PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer)
+            // What is kept of one plan never shows on another, also after the app was killed.
+            plan != null -> key(plan.id) { PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer) }
             else -> noCard()
         }
     }
@@ -520,7 +522,9 @@ fun PlanCard(
     onReplyInChat: (() -> Unit)? = null,
     onAnswer: (String, List<DialogAnswer>) -> Unit,
 ) {
-    var feedback by remember(call.id) { mutableStateOf<String?>(null) }
+    // What they write stays through a turned phone and a tap beside the dialog, until it is sent.
+    var feedback by rememberSaveable(call.id) { mutableStateOf("") }
+    var refuses by rememberSaveable(call.id) { mutableStateOf(false) }
     val accent = LocalStatusColors.current.needsInput
     AskPanel {
         if (fold.value) {
@@ -540,23 +544,25 @@ fun PlanCard(
                 verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 6.dp),
             ) {
-                OutlinedButton(onClick = { feedback = "" }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Keep planning") }
+                OutlinedButton(onClick = { refuses = true }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Keep planning") }
                 Button(onClick = { onAnswer(PLAN_APPROVED, emptyList()) }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Approve") }
             }
         }
     }
-    feedback?.let { f ->
+    if (refuses) {
         AlertDialog(
-            onDismissRequest = { feedback = null },
+            onDismissRequest = { refuses = false },
             title = { Text("What should change?") },
-            text = { OutlinedTextField(f, { feedback = it }, minLines = 3, modifier = Modifier.fillMaxWidth()) },
+            text = { OutlinedTextField(feedback, { feedback = it }, minLines = 3, modifier = Modifier.fillMaxWidth()) },
             confirmButton = {
-                TextButton(enabled = f.isNotBlank(), onClick = {
-                    feedback = null
-                    onAnswer(PLAN_REFUSED + f, emptyList())
+                TextButton(enabled = feedback.isNotBlank(), onClick = {
+                    val said = feedback
+                    refuses = false
+                    feedback = ""
+                    onAnswer(PLAN_REFUSED + said, emptyList())
                 }) { Text("Send") }
             },
-            dismissButton = { TextButton(onClick = { feedback = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { refuses = false }) { Text("Cancel") } },
         )
     }
 }
