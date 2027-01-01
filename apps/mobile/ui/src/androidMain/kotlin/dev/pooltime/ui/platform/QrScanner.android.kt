@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -99,14 +100,14 @@ actual fun QrScanner(onResult: (String) -> Unit, onClose: () -> Unit) {
                     view
                 })
                 Text(
-                    "Point the camera at the QR code from `pooltime server add-view --qr`",
-                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    "Point the camera at the QR code from pooltime server add-view --qr",
+                    color = Color.White,
                     modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(24.dp),
                 )
             } else if (denied) {
                 Text(
                     "Camera permission is needed to scan. Paste the code instead.",
-                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    color = Color.White,
                     modifier = Modifier.align(Alignment.Center).padding(24.dp),
                 )
             }

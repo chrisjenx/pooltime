@@ -1,7 +1,9 @@
 package dev.pooltime.core
 
 import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.drafts.PlanDraft
 import dev.pooltime.core.drafts.QuestionDraft
+import dev.pooltime.core.drafts.planDraft
 import dev.pooltime.core.drafts.questionDraft
 import dev.pooltime.core.drafts.questionDraftStale
 import dev.pooltime.core.net.FleetApi
@@ -115,13 +117,28 @@ class QuestionDraftTest {
         assertEquals(picks, f.drafts.questionDraft("s1")?.picks)
     }
 
+    /** And so does what is written about a plan. */
+    @Test
+    fun wordsAboutAPlanComeBackToo() = runTest {
+        val f = fleet()
+        val words = PlanDraft("toolu_1", "Not the lamp,\n\"please\"", open = true)
+        SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler)).savePlan(words)
+        f.drafts.flush()
+        assertEquals(words, f.drafts.planDraft("s1"))
+        assertNull(SessionDetailViewModel("s2", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler)).planDraft("toolu_1"))
+        val again = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
+        assertEquals(words, again.planDraft("toolu_1"))
+        again.savePlan(PlanDraft("toolu_1"))
+        assertNull(f.drafts.planDraft("s1"), "nothing written keeps nothing")
+    }
+
     @Test
     fun thePicksStayWhileTheirAnswerIsOnItsWay() = runTest {
         val f = fleet()
         val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
         vm.saveQuestion("toolu_1", Picks().toggle(store, 0, "Files"), page = 0)
         advanceUntilIdle()
-        vm.answer("Files")
+        vm.answer(cardOf("toolu_1"), "Files")
         advanceUntilIdle()
         // They go once the question is no longer open: until then the answer can be taken back.
         assertEquals(Picks().toggle(store, 0, "Files"), vm.questionDraft("toolu_1")?.picks)

@@ -221,4 +221,12 @@ class FleetApiTest {
         assertEquals("""{"project":"app","weight":null}""", seen[3].second)
         assertFailsWith<IllegalArgumentException> { a.setWeight(" ", "heavy") }
     }
+
+    /** A proxy's error page stood in the connection's banner as its source. */
+    @Test
+    fun aProxysErrorPageIsNotShown() = runTest {
+        val api = FleetApi(testEngine(testScheduler) { respond("<html><head><title>502 Bad Gateway</title></head></html>", HttpStatusCode.BadGateway) }, "https://fleet.example.lan:3470", "ptf_test")
+        val said = runCatching { api.snapshot() }.exceptionOrNull()?.message.orEmpty()
+        assertTrue("502" in said && "<" !in said, said)
+    }
 }

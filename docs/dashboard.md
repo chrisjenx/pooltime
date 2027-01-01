@@ -51,7 +51,7 @@ is `pooltime` on another machine, not a browser.
 | **Projects** | Usage by project and by session over the last 24 hours, 7 days or 30 days: requests, input / output / cache tokens, share of all tokens, estimated quota, the accounts that served them, sessions and last seen; both tables sort by any column (click a header, again to reverse), most usage first by default |
 | **Requests** | Recent requests (filter to errors, or to one client key), click one for its attempt chain; per-account error rate and p50/p95 latency over 24 h; storage used |
 | **Events** | Every account state change, newest first, with the reason |
-| **Keys** | [Client keys](remote-access.md#client-keys-for-ci-and-scripts) for programs outside the fleet (a CI job, a script): add one (shown once, with the base URL to use it with), see [how much of a subscription](remote-access.md#what-a-key-uses) each used this week, when it was last used and its requests, tokens and errors over 24 hours and 7 days, jump to its failed requests, remove it |
+| **Keys** | [Client keys](remote-access.md#client-keys-for-ci-and-scripts) for Claude Code outside the fleet (in a CI job, say): add one (shown once, with the base URL to use it with), see [how much of a subscription](remote-access.md#what-a-key-uses) each used this week, when it was last used and its requests, tokens and errors over 24 hours and 7 days, jump to its failed requests, remove it |
 | **Settings** | Connected Claude Code profiles (connect / disconnect); about: version, data dir, theme |
 
 Projects, Requests, Events, Keys, the weekly burn and the routing preview need the key (they are not in
@@ -133,7 +133,7 @@ table), never the path; they are pruned with the journal (see
 - An account that is not usable (`needs_login`, `billing`, `access_denied`) shows a hatched bar and
   `—`, never stale usage.
 - Accounts are listed soonest 7-day reset first (the subscription to use up before it resets).
-  Accounts with no known 7-day reset, including every `needs_login` one, come after, by name. The
+  Accounts with no known 7-day reset, including every one that is not usable, come after, by name. The
   **Sort** menu also orders by 7-day used, 5-hour used (most used first), state, name or activity
   (**Reverse** flips it); the choice is remembered in the browser (`pooltime-sort` in
   localStorage; a choice saved by an older version as "7-day left" or "5-hour left" keeps its order). Search and the
