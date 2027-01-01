@@ -155,7 +155,11 @@ impl Home {
         let dir = self.root.join("claude/sessions");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("7.tmp"), v.to_string()).unwrap();
-        std::fs::rename(dir.join("7.tmp"), dir.join("7.json")).unwrap();
+        std::fs::rename(
+            dir.join("7.tmp"),
+            dir.join(format!("{}.json", std::process::id())),
+        )
+        .unwrap();
     }
 
     fn input(&self, questions: &Value) -> String {

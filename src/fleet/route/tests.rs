@@ -230,7 +230,10 @@ fn pool() -> Router {
                     .body(Body::empty())
                     .unwrap();
             }
-            let events: usize = body.parse().unwrap();
+            if body == "think" {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let events: usize = body.parse().unwrap_or(1);
             let each = futures_util::stream::unfold(0, move |i| async move {
                 (i < events).then_some(())?;
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -713,6 +716,31 @@ async fn a_direct_path_that_stalls_under_requests_is_given_up() {
     }
     // The first may be this machine leaving the network; the second time it is the path.
     assert_eq!(answers, [false, false, true]);
+}
+
+/// The server is only slow: the connection is a good one, and the name may not even lead anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_runs_out_of_its_own_time_is_no_break_of_the_direct_path() {
+    let net = Net::start(direct_on).await;
+    let token = net.token("mini");
+    let http = net.http("mini", &token);
+    assert!(http.ask(&net.url(), &token).await);
+    assert!(http.route().unwrap().direct_now().await.is_some());
+    net.public.set(Way::Cut);
+    for _ in 0..3 {
+        let sent = http
+            .post(format!("{}/fleet/v1/inference/v1/messages", net.url()))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&token)
+            .timeout(Duration::from_millis(600))
+            .body("think")
+            .send()
+            .await;
+        let e = sent.expect_err("answered in time");
+        assert!(e.is_timeout() && !e.is_connect(), "{e:?}");
+    }
+    let now = lock(&http.route().unwrap().state).now;
+    assert!(matches!(now, Now::Direct(..)));
 }
 
 #[test]

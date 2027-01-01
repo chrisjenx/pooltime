@@ -474,6 +474,24 @@ impl Rollout {
         self.save();
     }
 
+    /// Forget the machines that are not among `live`, those of the fleet: one that was revoked never comes
+    /// back to go on. Whether that changes anything.
+    pub fn keep_only(&mut self, live: &std::collections::HashSet<String>) -> bool {
+        let s = &mut self.state;
+        let before = s.clone();
+        s.turn = s.turn.take().filter(|t| live.contains(&t.machine));
+        s.stopped = s.stopped.take().filter(|t| live.contains(&t.machine));
+        s.passed.retain(|m, _| live.contains(m));
+        s.tries.retain(|m, _| live.contains(m));
+        s.gave_up.retain(|m| live.contains(m));
+        s.told.retain(|(m, _)| live.contains(m));
+        let changed = *s != before;
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let write = serde_json::to_vec_pretty(&self.state)
@@ -924,6 +942,27 @@ mod tests {
         assert!(t.after(1).is_empty());
         t.goal.version = v("2.0.1");
         assert_eq!(t.after(1), ["m1"]);
+    }
+
+    /// A machine that was taken out of the fleet holds nobody up, neither after its failure nor in its turn.
+    #[test]
+    fn a_machine_that_left_the_fleet_holds_no_update_back() {
+        for failed in [true, false] {
+            let mut t = T::new();
+            assert_eq!(t.after(0), ["m1"]);
+            if failed {
+                t.update("m1", UpdateState::Failed, 2);
+                assert!(t.after(1).is_empty());
+                assert_eq!(t.r.status().stopped.as_deref(), Some("m1"));
+            }
+            let live = ["a-laptop", "m2"].map(str::to_owned).into();
+            t.list.retain(|m| m.name != "m1");
+            assert!(t.r.keep_only(&live));
+            assert!(!t.r.keep_only(&live), "once");
+            assert_eq!(t.after(0), ["m2"]);
+            assert_eq!(t.r.status().stopped, None);
+            assert_eq!(t.r.problem(&t.list), None);
+        }
     }
 
     #[test]

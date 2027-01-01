@@ -564,14 +564,20 @@ pub(super) fn nobody_has_open(transcript: &Path) -> bool {
 }
 
 /// The process that runs the session `runs`, by Claude Code's own `sessions/<pid>.json`. Of several,
-/// one that waits counts, and one that is open.
+/// one that waits counts, and one that is open; not one that is gone: a machine that lost its power leaves
+/// files behind.
 fn process(sessions: &Path, runs: &str) -> Option<Process> {
     let mut seen: Option<Process> = None;
     for file in std::fs::read_dir(sessions).ok()?.flatten() {
-        if file.path().extension().is_none_or(|e| e != "json") {
+        let path = file.path();
+        if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let read = std::fs::read(file.path()).ok();
+        let pid = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
+        if pid.is_some_and(|p| !crate::fleet::peers::entry::pid_alive(p)) {
+            continue;
+        }
+        let read = std::fs::read(path).ok();
         let Some(v) = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
             continue;
         };
@@ -960,6 +966,10 @@ mod tests {
 
     const AGENT: &str = "a5f0d2814a92c335a";
 
+    fn own_file() -> String {
+        format!("{}.json", std::process::id())
+    }
+
     impl Rig {
         async fn new() -> Rig {
             let f = FakeProfiles::new(&["a", "b"]);
@@ -1055,9 +1065,10 @@ mod tests {
             (c, word["kept"].clone(), self.list().remove(0))
         }
 
-        /// What Claude Code's process says of the session.
+        /// What Claude Code's process says of the session: this one, as it has to run.
         fn status(&self, status: &str, unwatched: bool) {
-            let mut v = json!({"pid": 7, "sessionId": self.sid, "status": status});
+            let pid = std::process::id();
+            let mut v = json!({"pid": pid, "sessionId": self.sid, "status": status});
             if status == "waiting" {
                 v["waitingFor"] = json!("permission prompt");
             }
@@ -1066,8 +1077,8 @@ mod tests {
             }
             let dir = self.f.dir(1).join("sessions");
             // As a whole, as Claude Code does.
-            std::fs::write(dir.join("7.tmp"), v.to_string()).unwrap();
-            std::fs::rename(dir.join("7.tmp"), dir.join("7.json")).unwrap();
+            std::fs::write(dir.join("own.tmp"), v.to_string()).unwrap();
+            std::fs::rename(dir.join("own.tmp"), dir.join(own_file())).unwrap();
         }
 
         fn server(&self, s: Server) {
@@ -1788,6 +1799,29 @@ mod tests {
         }
     }
 
+    /// A machine that lost its power keeps the files of the processes it ran: they say nothing of a session
+    /// that was resumed since.
+    #[test]
+    fn what_a_process_that_is_gone_left_says_nothing_of_the_session() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let says = |pid: u32, v: Value| {
+            std::fs::write(d.path().join(format!("{pid}.json")), v.to_string()).unwrap();
+        };
+        let prompt = json!({"sessionId": "s", "status": "waiting", "waitingFor": AT_A_PROMPT});
+        says(ended.id(), prompt.clone());
+        assert!(process(d.path(), "s").is_none());
+        says(
+            std::process::id(),
+            json!({"sessionId": "s", "status": "busy", "unwatched": true}),
+        );
+        let p = process(d.path(), "s").unwrap();
+        assert!(!p.waits && p.busy && p.unwatched);
+        says(std::process::id(), prompt);
+        assert!(process(d.path(), "s").unwrap().waits);
+    }
+
     /// While no agent was there. In a session that stands at a prompt again, it is another one.
     #[tokio::test]
     async fn a_hook_that_comes_back_is_let_go_where_its_prompt_may_be_over() {
@@ -1802,7 +1836,7 @@ mod tests {
                 r.ran("git push", "t2", false, None);
             }),
             ("its session is gone", false, |r| {
-                std::fs::remove_file(r.f.dir(1).join("sessions/7.json")).unwrap();
+                std::fs::remove_file(r.f.dir(1).join("sessions").join(own_file())).unwrap();
             }),
             ("a subagent's is over", true, |r| {
                 r.ran("git push", "t1", true, Some((true, "stopped")));
@@ -2107,7 +2141,7 @@ mod tests {
     async fn a_disk_that_hangs_holds_no_prompt_up() {
         for before in [true, false] {
             let rig = Rig::new().await;
-            let at = rig.f.dir(1).join("sessions/7.json");
+            let at = rig.f.dir(1).join("sessions").join(own_file());
             let (c, _stuck) = if before {
                 let stuck = Stuck::at(at);
                 (rig.hook(&rig.input("git push", true)).await, stuck)
@@ -2129,7 +2163,7 @@ mod tests {
             let rig = Rig::new().await;
             rig.status("waiting", true);
             let (c, _) = rig.waiting(false).await;
-            let _stuck = Stuck::at(rig.f.dir(1).join("sessions/7.json"));
+            let _stuck = Stuck::at(rig.f.dir(1).join("sessions").join(own_file()));
             let went = tokio::time::timeout(READ * 6, handed(c)).await;
             went.map(|(answer, _)| answer)
         });
@@ -2233,7 +2267,7 @@ mod tests {
             }),
             ("it moves", |r| lock::set_moving(&r.sid, "mini-1")),
             ("its process is gone", |r| {
-                std::fs::remove_file(r.f.dir(1).join("sessions/7.json")).unwrap();
+                std::fs::remove_file(r.f.dir(1).join("sessions").join(own_file())).unwrap();
             }),
             ("the call is over", |r| {
                 r.ran("git push", "t1", true, Some((true, "stopped")))
