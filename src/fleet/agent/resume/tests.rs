@@ -1392,7 +1392,7 @@ async fn one_that_cannot_be_told_again_is_given_up() {
     assert_eq!((taken.lock().unwrap().len(), m.starts(job)), (0, 1));
 
     let patient = Timing {
-        again: Duration::from_secs(1),
+        again: Duration::from_secs(3600),
         ..QUICK
     };
     // Gone for one try; or a permission prompt can't be ruled out, as a file can't be read just then.
@@ -1421,6 +1421,12 @@ async fn one_that_cannot_be_told_again_is_given_up() {
             true => std::fs::remove_file(odd).unwrap(),
             false => std::fs::rename(&off, &sock).unwrap(),
         }
+        // The hour is over.
+        drop(a);
+        m.edit(job, |r| r.later = None);
+        let a = m.agent();
+        m.look(&a).await;
+        a.r.reached();
         given(&m, job, 3).await;
         let all = taken.lock().unwrap().clone();
         assert_eq!(all.len(), 1, "{doubt}");
@@ -1433,11 +1439,7 @@ async fn one_that_cannot_be_told_again_is_given_up() {
 #[tokio::test]
 async fn one_that_lost_its_message_and_is_busy_is_told_in_the_end() {
     let job = "aa000048";
-    let timing = Timing {
-        settle: Duration::from_secs(6),
-        ..QUICK
-    };
-    let (m, a, taken) = resumed_with_a_message(job, false, timing).await;
+    let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
     runs_as(&m, job, Some(8), "running");
     m.look(&a).await;
     m.rows_as(job, Some(9), "busy", "working");
@@ -1445,9 +1447,17 @@ async fn one_that_lost_its_message_and_is_busy_is_told_in_the_end() {
     m.wait().await;
     let r = m.of(job).unwrap();
     assert_eq!((r.step, r.tries.len()), (Step::Waiting, 1), "{r:?}");
+    assert!(taken.lock().unwrap().is_empty());
+    // For an agent to which that was long ago.
+    drop(a);
+    let long_ago = Timing {
+        settle: Duration::ZERO,
+        ..QUICK
+    };
+    let a = m.agent_with(true, long_ago);
+    m.look(&a).await;
+    a.r.reached();
     given(&m, job, 2).await;
-    let r = m.of(job).unwrap();
-    assert!(r.tries[1] - r.tries[0] >= 6_000, "{r:?}");
     assert_eq!(taken.lock().unwrap().len(), 1);
 }
 
