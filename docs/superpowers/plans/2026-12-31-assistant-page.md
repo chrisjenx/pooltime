@@ -1,0 +1,57 @@
+# The redrawn assistant's page: how it is built, and how far it is
+
+The design: [the redesign](../specs/2026-12-31-assistant-page-redesign-design.md), approved on its six pictures. The server's side is
+#807, described in `docs/fleet.md`, "The state of a request" on its branch.
+
+Three pull requests, each on top of the one before and each usable by itself. They merge together, in one go, once the last one is green, so
+that no release has a half-redrawn page. #807 merges first.
+
+## 1. The assistant's own page (built)
+
+`Ctrl+X` on the page, or the list's last line, leads to what it may decide, how work gets done and its sessions (`src/fleet/view/page/rows/itself.rs`).
+What is open there is `Behind` in `mod.rs`; the actions are in `levels.rs`. #799 and #800 are in it.
+
+## 2. The list in four parts
+
+- **Needs you**: "who asks · since" in the band. Questions, permission prompts, changes of what it decides (as plain questions), what it will do unless they say no, steps that only they
+  pass, and "✓ Finished: fine to close?" as one line with a number. The top row's count counts these things, each once.
+- **Since you were here**: what it decided, what they asked with the answer, and in one line what was closed or went live. What is `finished` without a step of theirs belongs here.
+- **Work**: `!` stuck (red, with why), `●` being worked on, `◷` waiting, `▸` queued. Title, who and how long ago in columns of 34/14/11 (from 130 columns), 31/13/10 (from 110), 26/10/8.
+- **The assistant**: the line that leads to its own page.
+- **A request opened**: you asked, how far, its parts, who, you wrote; then the deeds: open the session, see pictures, write, drop.
+- The bottom line says only what is so at the cursor. `Tab` is always the chat. Jumps go over the new parts. What is done is no part; `Ctrl+F` finds it.
+- The list is read again when a head's `rev` is higher or its `mark` differs.
+- A server without `list_states`: states are worked out from stages and sessions, and closing says that it needs a newer server.
+- The assistant's row in the session list also says what waits to be closed (`asks.close`, `steps`, `announced`).
+- Also a pointer from the older design of the page (`2026-12-27-assistant-sessions-design.md`), "The page", to the redesign.
+
+## 3. Answers at once, and closing
+
+- An answer goes at once and can be changed until it was read: "on its way", "sent to the assistant · not read yet", "the assistant has read it". The row names who really reads it.
+  Too late is a 409 with the code `read`: "it has read your answer already: say below what is different". A session's own dialog counts as read once it took the answer.
+  `HeldState::Holding`, `HOLD` and `HOLD_FOR_GOOD` go; `Lists.held`, `Sending`, `Waiting`, `Sent`, `answer_sent`, `dialog_sent` and `given` stay, the answers in the browser build on them.
+- A second `Enter` only when the question is `for_good` and the picked option is `yes`, or `yes` isn't set, or the words are their own.
+- Permission prompts go at once, and only once all of them was in view.
+- `1` closes a finished request; for a few seconds "closed just now" is green and `Enter` takes it back (`reopen`, until the assistant was told). `2` is "something is missing", with words.
+- `press` goes back to the server as the JSON it came as (`shown`), never through a struct.
+- The owner's step in the middle of a request (`state` `pass`) is a row under Needs you:
+  `? Postcode check: fine to go on?   then: released · on the test shop since 18:10          the assistant    2h`, white the question, grey the rest.
+  `1` "fine, go on", `2` "something is missing"; after `1` "passed just now". No approved picture has it: **the owner has to see one**, at rest and after `1`, before the merge.
+- A wish that was sent stands in one line over the field: "sent just now: …".
+- On the own page, a step that only they pass says "only you: “fine, close it” on the list".
+
+## Checks before the review
+
+The built page beside the approved pictures, state by state, at 140×40, 120×30 and 80×24: `DRAWN=<folder> cargo test --lib page::tests::drawn -- --ignored` writes the made-up
+shop of the pictures as text and HTML; `assets/2026-12-31-assistant-page-redesign/tools` has the scripts that made the pictures. A fresh agent does the same with only the two sets of pictures.
+
+## Where the built page differs from the pictures
+
+Of the first part:
+
+- Notes in the bottom line (such as "Set: …") are white; in the pictures they are grey.
+- Under 135 columns an open area has one line more, with who set it and how many decisions, as its row has no room for them.
+- *Others*, one line under the sessions: sessions of the project that are not the assistant's.
+- The band of what it may decide says how often its pick was the owner's, as the page did before.
+- "only you", without "“fine, close it” on the list": comes with part 3.
+- A few words are longer at 80 columns than in the picture.
