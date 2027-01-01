@@ -1181,7 +1181,7 @@
       const q = doc && doc.quota;
       const note = !doc ? "" : q
         ? "Est. quota: each account's sampled 7-day usage in this range (" + q.consumed.toFixed(2) + " subscriptions in all" +
-          (q.unattributed > 0 ? ", " + q.unattributed.toFixed(2) + " on accounts with no recorded requests" : "") +
+          (q.unattributed > 0 ? ", " + q.unattributed.toFixed(2) + " with no recorded requests behind it" : "") +
           ") split over the projects by weighted tokens (output ×5, cache write ×1.25, cache read ×0.1). An estimate."
         : "No usage history in this range, so no quota estimate: tokens only.";
       const head = h("div", { class: "panel" },
@@ -1392,12 +1392,20 @@
         "split between the requests it served by their tokens. 100% is all one subscription may use in a week." })];
   }
 
-  // The time a key's 7 days cover: a younger key's numbers are never scaled up.
+  // How far back the recorded requests go: past everything when the pool doesn't say.
+  const recorded = () => {
+    const at = Date.parse((ui.keys.doc || {}).recorded_since);
+    return Number.isNaN(at) ? Infinity : now() - at;
+  };
+
+  // The time a key's 7 days cover: the numbers of a younger key, or of a shorter journal, are never
+  // scaled up.
   function keySpan(k) {
-    const age = keyAge(k);
+    const age = Math.min(keyAge(k), recorded());
     if (!(age < 7 * DAY_MS)) return "last 7 days";
     const [n, unit] = age >= 2 * DAY_MS ? [Math.floor(age / DAY_MS), "day"] : [Math.max(1, Math.floor(age / 3600000)), "hour"];
-    return "its first " + (n === 1 ? unit : n + " " + unit + "s");
+    const span = n === 1 ? unit : n + " " + unit + "s";
+    return age < keyAge(k) ? "last " + span + ", as far back as requests are kept" : "its first " + span;
   }
 
   function keyUse(k) {
@@ -1419,7 +1427,7 @@
     const day = k.last_24h || {};
     const week = k.last_7d || {};
     const month = estOf(k.last_30d);
-    const weeks = Math.min(keyAge(k), 30 * DAY_MS) / (7 * DAY_MS);
+    const weeks = Math.min(keyAge(k), recorded(), 30 * DAY_MS) / (7 * DAY_MS);
     const recent = k.last_used && now() - Date.parse(k.last_used) < DAY_MS;
     const state = day.errors ? ["erroring", day.errors + (day.errors === 1 ? " error" : " errors")]
       : recent ? ["ready", "in use"]

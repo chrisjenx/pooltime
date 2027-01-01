@@ -110,8 +110,10 @@ The Projects view answers "which repos and sessions are eating quota". The same 
   sampled 7-day usage that rose within the range is split over the projects it served, in
   proportion to their weighted tokens on that account: input ×1, output ×5, cache write ×1.25,
   cache read ×0.1 (the ratio of Anthropic's API prices). It is an estimate: usage is sampled per
-  account, not metered per request. Usage on accounts with no recorded requests in the range is
-  reported as unattributed. With no usage history in the range the column shows "—" and the
+  account, not metered per request. Usage with no recorded requests behind it is reported as
+  unattributed: on accounts that served none in the range, and from before the oldest recorded
+  request, when the journal is shorter than the range (`journal_max_requests`, `journal_max_mb`, a
+  young pool). With no usage history in the range the column shows "—" and the
   tables sort by tokens.
 - **Accounts** lists the serving accounts with their share of the line's tokens.
 - **Sessions** shows the 50 sessions with the most usage, by session hash (the same hash as in a

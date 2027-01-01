@@ -313,9 +313,9 @@ const tests = {
     // Codex's input holds its cached tokens, Anthropic's does not: both cards say what was new.
     const window = { requests: 3, input_tokens: 100, output_tokens: 7, cache_read: 80, cache_write: 0 };
     const of = async (provider, w = window) => (await open({ [STATUS]: status({ accounts: [account('alpha', { provider, counters: { window: w } })] }) }, { hash: '#accounts' })).text();
-    assert.match(await of('openai'), /\b20 in · 7 out · 80 cache read/);
-    assert.match(await of('anthropic'), /\b100 in · 7 out · 80 cache read/);
-    assert.match(await of('openai', { ...window, input_tokens: 80 }), /\b0 in · 7 out · 80 cache read/);
+    assert.match(await of('openai'), /Tokens20 in · 7 out · 80 cache read/);
+    assert.match(await of('anthropic'), /Tokens100 in · 7 out · 80 cache read/);
+    assert.match(await of('openai', { ...window, input_tokens: 80 }), /Tokens0 in · 7 out · 80 cache read/);
   },
 
   async 'a key is averaged over the time the journal still holds'() {

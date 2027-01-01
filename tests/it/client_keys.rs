@@ -208,14 +208,15 @@ async fn a_key_reports_its_part_of_the_subscriptions() {
                 insert_sample(c, "work", WINDOW_7D, &Point { ts, util, reset })?;
             }
             // `ci`: two sessions, a quarter of the weight; the rest is somebody else's.
-            for (id, client, session, input) in [
-                ("a", Some("key:ci"), "s1", 100),
-                ("b", Some("key:ci"), "s2", 100),
-                ("c", None, "s3", 600),
+            // It came first: only what was used since the journal's oldest request is split.
+            for (id, ts, client, session, input) in [
+                ("a", now + 1, Some("key:ci"), "s1", 100),
+                ("b", now + 1, Some("key:ci"), "s2", 100),
+                ("c", now - 120, None, "s3", 600),
             ] {
                 let row = RequestRow {
                     id: id.into(),
-                    ts: now + 1,
+                    ts,
                     path: Some(MESSAGES.into()),
                     outcome: "completed".into(),
                     client: client.map(str::to_owned),

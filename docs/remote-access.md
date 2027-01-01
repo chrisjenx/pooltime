@@ -636,7 +636,10 @@ sessions that was. The view adds the average per session and the weekly average 
 - It is an estimate. Anthropic reports only what an account used in all; pooltime splits that
   between the requests the account served by their weighted tokens, as
   [the Projects view does](dashboard.md). It is good for comparing keys, not a bill.
-- A key younger than 7 days counts from when it was added; its numbers are not scaled up.
+- A key younger than 7 days counts from when it was added; its numbers are not scaled up. Nor are
+  they when the pool keeps its requests for less than 7 or 30 days (`journal_max_requests`,
+  `journal_max_mb`): they count from its oldest one, `recorded_since` in the JSON, and the average
+  is over that time.
 - *Unknown* means no account that served the key was measured using more in that time.
 - Tokens, 24 hours and 30 days are in `pooltime keys list --json`: `est_subs` is in subscriptions
   (0.12 = 12% of one account's week).
