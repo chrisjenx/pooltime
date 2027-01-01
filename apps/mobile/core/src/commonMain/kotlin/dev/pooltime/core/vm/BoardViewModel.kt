@@ -86,6 +86,10 @@ data class BoardItem(
     val prompt: PromptAt? = null,
     /** What the fleet calls the session that asks, or that [answer] goes to; null when it lists none. */
     val asker: String? = null,
+    /** Whose list it is on, where the questions of several are shown together. */
+    val of: String? = null,
+    /** For so long [answer] can be taken back (ms). */
+    val holds: Long = BoardAnswers.HOLD_MS,
 ) {
     /** Waits for its owner. */
     val waits: Boolean get() = stand == Stand.Asks || stand == Stand.Prompt

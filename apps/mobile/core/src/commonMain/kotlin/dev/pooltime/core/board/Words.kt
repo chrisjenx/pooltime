@@ -17,15 +17,16 @@ fun quoted(answer: String, max: Int = 48): String {
     return "“$cut”"
 }
 
-/** Whole seconds until [at], as a countdown shows them: 5 at the start, never 0. */
-fun secondsLeft(at: Long, now: Long): Int = ((at - now + 999) / 1000).toInt().coerceIn(1, (BoardAnswers.HOLD_MS / 1000).toInt())
+/** Whole seconds until [at], as a countdown of [most] ms shows them: 5 at the start, never 0. */
+fun secondsLeft(at: Long, now: Long, most: Long = BoardAnswers.HOLD_MS): Int = ((at - now + 999) / 1000).toInt().coerceIn(1, (most / 1000).toInt())
 
 /**
  * How [item] stands beyond waiting for an answer, in words that say only what is known; null when
- * there is nothing to say. [name] is whose board it is.
+ * there is nothing to say. [board] is whose board it is.
  */
-fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long = ::localOffsetMs): String? {
+fun standLine(item: BoardItem, board: String, now: Long, offset: (Long) -> Long = ::localOffsetMs): String? {
     val a = item.answer
+    val name = item.of ?: board
     val to = goesTo(item, name)
     return when (item.stand) {
         Stand.Asks -> when (a?.step) {
@@ -35,7 +36,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
             else -> if (item.question?.prepared == false) "Asked by ${askerOf(item)} itself, not prepared by $name" else null
         }
         Stand.OnItsWay -> when (a?.step) {
-            AnswerStep.Holding -> "${quoted(a.label)} goes to $to in ${secondsLeft(a.at, now)} s"
+            AnswerStep.Holding -> if (a.why != null) "${quoted(a.label)} goes to $to ${a.why}" else "${quoted(a.label)} goes to $to in ${secondsLeft(a.at, now, item.holds)} s"
             AnswerStep.Sent -> if (a.straight) "$to has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" else "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + item.reads?.takeIf { !a.read }?.let { " and reads it $it" }.orEmpty()
             AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $to: ${a.why}"
             AnswerStep.NotSeen -> "$to took ${quoted(a.label)}, but its chat doesn't show it"
@@ -56,7 +57,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
 }
 
 /** Whom the answer to [item] goes to: the session that asks, or the one whose list it is on ([name]). */
-fun goesTo(item: BoardItem, name: String): String = if (item.answer?.straight == true) askerOf(item) else name
+fun goesTo(item: BoardItem, name: String): String = if (item.answer?.straight == true) askerOf(item) else item.of ?: name
 
 private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item)} didn't take ${quoted(item.answer?.label.orEmpty())} directly, so it goes through $name"
 
