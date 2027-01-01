@@ -1206,7 +1206,7 @@ impl App {
                     let note = if alone {
                         "Files don't reach the job, only text: write your reply as a message."
                     } else {
-                        "Files don't reach the job: it got only your text."
+                        "Files don't reach the job, only text."
                     };
                     let _ = self
                         .bot(

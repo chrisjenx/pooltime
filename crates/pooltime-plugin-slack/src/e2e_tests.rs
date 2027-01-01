@@ -581,7 +581,7 @@ async fn a_reply_with_a_file_or_also_sent_to_the_channel_counts() {
         let posts = h.slack.calls("chat.postMessage");
         posts
             .iter()
-            .any(|c| c.body["text"] == "Files don't reach the job: it got only your text.")
+            .any(|c| c.body["text"] == "Files don't reach the job, only text.")
     })
     .await;
     h.shutdown().await;
