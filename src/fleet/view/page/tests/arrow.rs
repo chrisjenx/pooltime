@@ -295,8 +295,8 @@ fn it_takes_no_answer_back() {
     assert!(p.page().words.fine.contains_key(&20));
 }
 
-/// The line says what `→` does next, in fewer words where there is less room. In the smallest window only
-/// the closed row says it.
+/// The line says what `→` does next, in fewer words where there is less room. Where not even those fit,
+/// as here in the smallest window, only the closed row says it.
 #[test]
 fn the_bottom_line_says_what_it_does_next() {
     for (size, opened) in [
@@ -343,20 +343,26 @@ fn held_down_in_a_slow_terminal_it_only_opens() {
 /// The `→` that opened the page, still held down when its first question opens by itself.
 #[test]
 fn held_down_from_the_session_list_it_stays_on_the_page() {
-    let mut p = Page_::open(&day(), (120, 60));
-    p.app.lists.page = None;
-    let own = p.app.snap.sessions[0].info.session_id.clone();
-    p.app
-        .select(&crate::fleet::view::model::RowId::session(&own));
-    p.screen();
-    assert_eq!(p.key(KeyCode::Right), Action::None);
-    assert!(p.app.on_page());
-    p.now += Duration::from_millis(300);
-    assert_eq!(p.quick(KeyCode::Right), Action::None);
-    p.come(&day());
-    assert_eq!(p.page().open, Some(asked(1).1));
-    p.now += Duration::from_millis(500);
-    assert_eq!(p.quick(KeyCode::Right), Action::None);
-    p.now += HELD_DOWN;
-    assert_eq!(into(p.quick(KeyCode::Right)), "s-cart");
+    for peek in [false, true] {
+        let mut p = Page_::open(&day(), (120, 60));
+        p.app.lists.page = None;
+        let own = p.app.snap.sessions[0].info.session_id.clone();
+        p.app
+            .select(&crate::fleet::view::model::RowId::session(&own));
+        p.screen();
+        if peek {
+            p.key(KeyCode::Char(' '));
+            assert!(p.app.peek);
+        }
+        assert_eq!(p.key(KeyCode::Right), Action::None);
+        assert!(p.app.on_page());
+        p.now += Duration::from_millis(300);
+        assert_eq!(p.quick(KeyCode::Right), Action::None);
+        p.come(&day());
+        assert_eq!(p.page().open, Some(asked(1).1));
+        p.now += Duration::from_millis(500);
+        assert_eq!(p.quick(KeyCode::Right), Action::None, "peek: {peek}");
+        p.now += HELD_DOWN;
+        assert_eq!(into(p.quick(KeyCode::Right)), "s-cart");
+    }
 }

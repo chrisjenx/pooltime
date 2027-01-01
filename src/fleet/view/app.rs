@@ -2195,6 +2195,9 @@ impl App {
         self.ask_before(key, now);
         let empty = self.reply.is_empty();
         let action = self.key(key, now);
+        if key.code == KeyCode::Right {
+            self.arrow_opened_page(now);
+        }
         self.reply_begins(empty);
         self.reply_done();
         self.ask_after(key);
@@ -2727,11 +2730,7 @@ impl App {
                 self.jump(key.code == KeyCode::End);
                 Action::None
             }
-            KeyCode::Right if !has_text && !self.finding => {
-                let action = self.attach_selected(now);
-                self.arrow_opened_page(now);
-                action
-            }
+            KeyCode::Right if !has_text && !self.finding => self.attach_selected(now),
             KeyCode::Char(d @ '1'..='9') if alt => self.open_nth(d as usize - '1' as usize, now),
             KeyCode::Enter if self.selected_head().is_some() && (self.finding || !has_text) => {
                 self.toggle_collapse()
