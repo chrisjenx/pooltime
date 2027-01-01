@@ -1685,7 +1685,7 @@
     const key = "map:enabled";
     ui.drafts[key] = on; // shown until the pool has answered
     await mutate(key, "POST", "/api/v1/mappings", { enabled: on });
-    delete ui.drafts[key];
+    if (ui.drafts[key] === on) delete ui.drafts[key]; // else pressed again meanwhile
     render();
   }
   async function profileAction(kind, names) {

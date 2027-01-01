@@ -105,7 +105,8 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
 
     let store = Arc::new(Store::open(&paths.db)?);
     let state = state_book(store.clone(), &cfg.timeouts)?;
-    state.forget_removed(|id| registry.get(id).is_some());
+    // One whose `account.toml` has a slip is still there.
+    state.forget_removed(|id| registry.get(id).is_some() || registry.taken(id));
     let state = Arc::new(state);
     let sessions = Arc::new(Sessions::load(store.clone(), cfg.timeouts.session_idle));
     let reservations = Reservations::new(HashMap::from([
@@ -260,10 +261,11 @@ const LINGER_SAY: Duration = Duration::from_secs(60);
 /// waiting at its own.
 const END_WAITS_MAX: Duration = Duration::from_secs(5);
 
-/// Handed off and drained: answer the agents' polls that wait here, then carry the SSH connections and port tunnels this generation's fleet
-/// server joined until they end, for at most [`LINGER_MAX`]. They are spliced sockets of this
-/// process, so its exit would cut them (a copy stops halfway), while the generation that serves
-/// now can't take them over. Ends at once when the service stops or the supervisor is gone.
+/// Handed off and drained: answer the agents' polls that wait here, then carry the SSH connections
+/// and port tunnels this generation's fleet server joined until they end, for at most
+/// [`LINGER_MAX`]. They are spliced sockets of this process, so its exit would cut them (a copy
+/// stops halfway), while the generation that serves now can't take them over. Ends at once when
+/// the service stops or the supervisor is gone.
 async fn linger(app: &AppState, ctl: &Control) {
     let Some(fleet) = app.fleet.as_ref() else {
         return;
