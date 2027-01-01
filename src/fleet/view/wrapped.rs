@@ -5,10 +5,10 @@
 //! the start of the next are taken for one broken word only when ([`joint`]):
 //!
 //! - the first ends exactly at the right edge of the text it is in ([`Screen::margin`]: that
-//!   differs between an answer, a message, a tool's output, the prompt and a table's cell), and no
-//!   row of the same block runs further;
-//! - the next row starts where that text wraps to: under the text after any bullet or marker,
-//!   or under the `(` of a tool call;
+//!   differs between an answer, a message, a tool's output, the prompt, a table's cell and a
+//!   question), and no row of the same block runs further;
+//! - the next row starts where that text wraps to: under the text after any bullet or marker
+//!   (in a question, under the bullet), or under the `(` of a tool call;
 //! - the two together are longer than a row, or the word would have moved down whole.
 //!
 //! What such a word then links to is [`broken_ref`]'s to say; where two readings are left, it
@@ -23,6 +23,10 @@ pub const FENCE: &str = "\0";
 
 /// The most columns Claude Code leaves free at the end of a full line (a tool's output).
 const WEB_MARGIN: u16 = 5;
+
+/// The columns Claude Code leaves free on both sides of the box it asks a question in
+/// (`AskUserQuestion`; 2.1.358): its text stands behind a `│` in this column.
+const ASK_MARGIN: u16 = 2;
 
 /// One row of a screen, cell by cell.
 #[derive(Default)]
@@ -152,6 +156,48 @@ impl Row {
             .split_once("://")
             .is_some_and(|(_, host)| !host.is_empty());
         (whole && named && click < start + url.len()).then_some(url)
+    }
+
+    /// The column its text starts in, and that text.
+    fn start(&self) -> Option<(u16, &str)> {
+        let i = (0..self.cells.len()).find(|&i| !self.blank(i))?;
+        Some((
+            self.cells[i].col,
+            self.text[self.cells[i].byte..].trim_end(),
+        ))
+    }
+
+    /// The first row in a question's box, under its line: `Ask · Merge` or `Ask  Merge   Submit`.
+    fn is_ask_title(&self) -> bool {
+        self.start().is_some_and(|(col, t)| {
+            let rest = t.strip_prefix("Ask");
+            col == ASK_MARGIN && rest.is_some_and(|r| r.starts_with("  ") || r.starts_with(" ·"))
+        })
+    }
+
+    /// The option chosen in a question's box: `❯ 1. Merge`.
+    fn is_ask_choice(&self) -> bool {
+        self.head == Head::User
+            && self.start().is_some_and(|(col, t)| {
+                let option = t.strip_prefix("❯ ").and_then(|o| o.split_once(". "));
+                col == ASK_MARGIN && option.is_some_and(|(n, _)| is_number(n))
+            })
+    }
+
+    /// An option in a question's box, chosen or not: `2. Wait`.
+    fn is_ask_option(&self) -> bool {
+        self.is_ask_choice()
+            || self.start().is_some_and(|(col, t)| {
+                let number = t.split_once(". ").is_some_and(|(n, _)| is_number(n));
+                col == 2 * ASK_MARGIN && number
+            })
+    }
+
+    /// The last row in a question's box: the keys it takes.
+    fn is_ask_keys(&self) -> bool {
+        self.start().is_some_and(|(col, t)| {
+            col == ASK_MARGIN && t.starts_with("↑/↓ to navigate · ") && t.ends_with("esc to cancel")
+        })
     }
 
     fn width(&self) -> u16 {
@@ -285,8 +331,52 @@ enum Joint {
 
 struct Screen<'a> {
     rows: &'a [Row],
+    /// Whether each row is in the box of a question ([`in_question`]).
+    asks: Vec<Option<bool>>,
     /// The rows are a session's screen, not a box of the view's own.
     session: bool,
+}
+
+/// Whether each row is in the box of a question: under its title; or, where that is scrolled off
+/// the top, over its keys, the last row of the screen, or behind its bar right over the options,
+/// one of them chosen. None where only the start of what it is in could tell. An answer can quote a menu, so the chosen
+/// option alone says nothing of the rows without a bar.
+fn in_question(rows: &[Row]) -> Vec<Option<bool>> {
+    let mut asks = vec![None; rows.len()];
+    let mut now = None;
+    // Where the first thing starts that is known.
+    let mut known = rows.len();
+    for (r, row) in rows.iter().enumerate() {
+        let left = || row.start().is_some_and(|(col, _)| col == 0);
+        let starts = match row.head {
+            Head::Rule => Some(rows.get(r + 1).is_some_and(Row::is_ask_title)),
+            Head::Output => Some(false),
+            Head::User | Head::Other if left() => Some(false),
+            _ => None,
+        };
+        asks[r] = starts.or(now);
+        // At the top it may be the last message, which stays over scrolled text.
+        if starts.is_some() && !(r == 0 && row.head == Head::User) {
+            known = known.min(r);
+            now = starts;
+        }
+    }
+    let end = rows.iter().rposition(|r| !r.parts.is_empty());
+    let keys = known == rows.len() && end.is_some_and(|r| rows[r].is_ask_keys());
+    if keys {
+        asks.iter_mut().for_each(|a| *a = a.or(Some(true)));
+    }
+    let choice = rows[..known].iter().rposition(Row::is_ask_choice);
+    for r in (0..choice.unwrap_or(0)).rev() {
+        // The options stand right under the question, whose empty rows have the bar too.
+        let Some((col, text)) = rows[r].start() else {
+            break;
+        };
+        if asks[r].is_none() && col == ASK_MARGIN && text.starts_with('│') {
+            asks[r] = Some(true);
+        }
+    }
+    asks
 }
 
 /// How far from the right edge a text's rows end when they are full.
@@ -308,18 +398,52 @@ impl Screen<'_> {
     /// The right margin of the text `p` in row `r` is part of, as recorded from Claude Code
     /// 2.1 at widths from 60 to 140: none in answers, lists, quotes, code and tool calls; 1 in the
     /// user's messages, in a table's cells (a blank before the border) and in the command a
-    /// permission question shows; 2 in the prompt; 5 in a tool's output, or none in its errors.
+    /// permission question shows; 2 in the prompt and in all of a question; 5 in a tool's output,
+    /// or none in its errors.
     fn margin(&self, r: usize, p: &Part) -> Margin {
         let sure = |is| Margin { is, may_be: &[] };
         if !self.session {
             return sure(&[0]);
         }
-        if p.bordered || p.barred {
+        if p.bordered {
+            return sure(&[1]);
+        }
+        let asks = self.asks[r];
+        if asks == Some(true) {
+            return sure(&[ASK_MARGIN]);
+        }
+        let behind_bar = p.barred && self.rows[r].start().is_some_and(|(c, _)| c == ASK_MARGIN);
+        if asks.is_none() && behind_bar {
+            // A question, or a drawing in an answer.
+            return Margin {
+                is: &[],
+                may_be: &[0, 1, ASK_MARGIN],
+            };
+        }
+        if asks.is_none() && self.rows[r].is_ask_option() {
+            // An option, or a list's item in an answer: only that one runs to the edge.
+            return Margin {
+                is: &[0],
+                may_be: &[1, ASK_MARGIN],
+            };
+        }
+        if p.barred {
             return sure(&[1]);
         }
         for q in (0..=r).rev() {
             match self.rows[q].head {
                 Head::None => {}
+                // An option of a question, or a menu in an answer.
+                Head::User
+                    if asks.is_none()
+                        && q < r
+                        && (self.rows[q].is_ask_choice() || p.first_col >= 5) =>
+                {
+                    return Margin {
+                        is: &[],
+                        may_be: &[0, 1, ASK_MARGIN],
+                    }
+                }
                 Head::User => {
                     let prompt = q > 0 && self.rows[q - 1].head == Head::Rule;
                     return sure(if prompt { &[2] } else { &[1] });
@@ -338,7 +462,11 @@ impl Screen<'_> {
         }
         Margin {
             is: &[0],
-            may_be: if p.first_col >= 5 { &[1, 5] } else { &[1] },
+            may_be: if p.first_col >= 5 {
+                &[1, ASK_MARGIN, 5]
+            } else {
+                &[1]
+            },
         }
     }
 
@@ -429,6 +557,8 @@ impl Screen<'_> {
             .into_iter()
             .chain([word_a])
             .chain((a.first + 1..a.end).filter(|&i| ra.cell(i) == "(" && !ra.blank(i - 1)))
+            // A question's text is drawn as it was written: a list's item goes on at the edge.
+            .chain((self.asks[r] == Some(true)).then_some(a.first))
             .any(|i| ra.cells[i].col == b.first_col);
         if under && full == Joint::Broken {
             Joint::Broken
@@ -482,7 +612,15 @@ pub fn refs(
     target: &Target,
     kept: Kept,
 ) -> Vec<Ref> {
-    let screen = Screen { rows, session };
+    let asks = match session {
+        true => in_question(rows),
+        false => vec![Some(false); rows.len()],
+    };
+    let screen = Screen {
+        rows,
+        asks,
+        session,
+    };
     // Whether each part is the rest of the one above it, or may be.
     let mut above: Vec<Vec<Joint>> = rows
         .iter()
@@ -514,12 +652,27 @@ pub fn refs(
                 end = rows[r2].parts[k2];
                 text.add(r2, &rows[r2], &end);
             }
+            let below = || {
+                let mut text = String::new();
+                let (mut r, mut p) = (r2, end);
+                while let Some(k) = screen.part_below(r, &p).filter(|_| r < r2 + 4) {
+                    // Only a full row can go on in the middle of a word.
+                    if screen.full(r, &p, 1) == Joint::Apart {
+                        text.push(' ');
+                    }
+                    r += 1;
+                    p = rows[r].parts[k];
+                    text.push_str(rows[r].slice(p.first, p.end));
+                }
+                text
+            };
             let clipped = session && (r == 0 || (r == 1 && pinned));
             text.refs(
                 clipped || above[r][k] == Joint::Unsure,
                 screen.full(r2, &end, 1) != Joint::Apart,
                 target,
                 kept,
+                &below,
                 &mut out,
             );
         }
@@ -567,12 +720,14 @@ impl Text {
 
     /// Its references. `cut_before`: its first word may be the rest of one not seen;
     /// `at_edge`: its last word runs to the edge, and what follows is not known to go on from it.
+    /// `below`: the text of the next rows.
     fn refs(
         &self,
         cut_before: bool,
         at_edge: bool,
         target: &Target,
         kept: Kept,
+        below: &dyn Fn() -> String,
         out: &mut Vec<Ref>,
     ) {
         let b = self.text.as_bytes();
@@ -624,6 +779,10 @@ impl Text {
                 };
                 for (at, f) in found {
                     let (from, to) = (i + at, i + at + f.len);
+                    if names_another(b, (from, to), &f, &target.cwd, below) {
+                        next = to;
+                        continue;
+                    }
                     if let (Some(text), Some(url)) =
                         (self.text.get(from..to), target.url(&f.path, f.line))
                     {
@@ -639,6 +798,43 @@ impl Text {
             i = next;
         }
     }
+}
+
+/// Whether the file `f` at `from..to` only stands in the name of a Markdown link, drawn as it was
+/// written, to something else: `[mail.png](/tmp/shots/mail.png)`. `below` is the text under `b`,
+/// where the link may go on.
+fn names_another(
+    b: &[u8],
+    (from, to): (usize, usize),
+    f: &Found,
+    cwd: &str,
+    below: &dyn Fn() -> String,
+) -> bool {
+    let bracket = |c: &u8| matches!(c, b'[' | b']');
+    if b[..from].iter().rfind(|c| bracket(c)) != Some(&b'[') {
+        return false;
+    }
+    let rest = [&b[to..], below().as_bytes()].concat();
+    let close = rest.iter().position(bracket).unwrap_or(rest.len());
+    let Some(address) = rest[close..].strip_prefix(b"](") else {
+        return false;
+    };
+    let Some(end) = address.iter().position(|&c| c == b')') else {
+        return true; // It goes on where it can't be seen.
+    };
+    let address = &address[..end];
+    let address = address.strip_prefix(b"<").unwrap_or(address);
+    let end = address.iter().position(|c| matches!(c, b'#' | b'?' | b'>'));
+    let address = &address[..end.unwrap_or(address.len())];
+    if let Some(its) = file_ref(address, cwd) {
+        return its.path != f.path;
+    }
+    // None that can be read: the same place, the same file from the root of its project, or that
+    // without its extension.
+    let name = &b[from..to];
+    let name = &name[..name.iter().position(|&c| c == b':').unwrap_or(name.len())];
+    let stem = name.len() - ext_of(name).len() - 1;
+    !(address.is_empty() || address.strip_prefix(b"/") == Some(name) || *address == name[..stem])
 }
 
 /// Whether `word`, cut at the edge, ends in the start of a usual extension (`shot.p`), which

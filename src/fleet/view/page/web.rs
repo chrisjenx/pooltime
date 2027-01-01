@@ -51,10 +51,8 @@ impl App {
         let open = self.lists.page.as_ref().map(|p| p.list.clone());
         let Some(list) = a.list.or(open) else {
             // No page is open: one that opens now is not to ask for it.
-            if let Key::Dialog(_, id) = a.key {
-                if self.lists.given.insert(id) {
-                    self.lists.web.insert(a.id);
-                }
+            if a.key.session().is_some() && self.lists.given.insert(a.key.clone(), None).is_none() {
+                self.lists.web.insert(a.id, a.key);
             }
             return;
         };
@@ -124,8 +122,8 @@ impl App {
     pub(in crate::fleet::view) fn web_back(&mut self, a: &FromWeb) {
         let its = |h: &Held| h.web.as_ref() == Some(&a.id);
         self.lists.held.retain(|h| !its(h));
-        if let (true, Key::Dialog(_, id)) = (self.lists.web.remove(&a.id), &a.key) {
-            self.lists.given.remove(id);
+        if let Some(key) = self.lists.web.remove(&a.id) {
+            self.lists.given.remove(&key);
         }
         self.page_sync();
     }
@@ -148,15 +146,17 @@ impl App {
         let Some(a) = a else {
             return;
         };
-        self.lists.web.remove(&a.id);
+        // It may go by another key by now.
+        let given = self.lists.web.remove(&a.id);
         let Some((list, key)) = self
             .held_web(&a.id)
             .map(|h| (h.list.clone(), h.key.clone()))
         else {
-            if let Key::Dialog(_, id) = &a.key {
-                self.lists.given.insert(id.clone());
+            let key = given.unwrap_or(a.key);
+            if key.session().is_some() {
+                self.lists.give(key.clone(), a.reply.as_ref(), now);
                 let asks = (a.reply.as_ref()).map(|r| Asks::new(&r.session, a.questions, true));
-                self.lists.answered(&a.key, asks.as_ref(), now);
+                self.lists.answered(&key, asks.as_ref(), now);
             }
             return self.lists_changed();
         };
@@ -189,14 +189,12 @@ impl App {
             }
         });
         let told = l.page.iter().flat_map(|p| &p.told);
-        let told = told.filter_map(|(key, (own, said))| {
-            let given = matches!(key, Key::Dialog(_, id) if l.given.contains(id));
-            (*own && given).then(|| Here {
-                list: None,
-                key: key.clone(),
-                said: said.clone(),
-                arrived: true,
-            })
+        let given = told.filter(|(key, (own, _))| *own && l.given.contains_key(*key));
+        let told = given.map(|(key, (_, said))| Here {
+            list: None,
+            key: key.clone(),
+            said: said.clone(),
+            arrived: true,
         });
         held.chain(told).collect()
     }

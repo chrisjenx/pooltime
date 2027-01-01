@@ -13,12 +13,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
+use pooltime_plugin::WholePlan;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader, Take};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{oneshot, Notify};
 
-use super::dialogs::{gone, say, whose, Changes, Word, CONFIRM, FIND, LOOK};
+use super::dialogs::{
+    gone, of_subagent, row_of, say, whose, Changes, Rest, Word, CONFIRM, FIND, LOOK,
+};
 use super::profiles::ProfileSet;
 use super::prompts::Asked;
 use super::replies::NOT_CONFIRMED;
@@ -35,13 +38,23 @@ const HOOK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000
 const GOING: &str = "that plan is being answered: try again when that is done";
 
 /// A hook that waits beside a plan.
-struct Held {
+pub(super) struct Held {
     /// Which hook: a plan may get a second one, which then has it.
     hook: u64,
-    session: String,
+    pub(super) session: String,
     shown: OpenPlan,
+    whole: WholePlan,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
+    /// As beside a question dialog.
+    pub(super) rest: Option<Rest>,
+}
+
+impl Held {
+    /// Whether a view can answer it: no answer is on its way, and the session still waits at it.
+    fn open(&self) -> bool {
+        self.give.is_some() && !self.rest.as_ref().is_some_and(Rest::rests)
+    }
 }
 
 /// An answer on its way to a hook, and where to say that the hook has it.
@@ -72,17 +85,38 @@ fn is_open(rows: &DialogRows, id: &str) -> bool {
 }
 
 impl Plans {
-    fn held(&self) -> MutexGuard<'_, HashMap<String, Held>> {
+    pub(super) fn held(&self) -> MutexGuard<'_, HashMap<String, Held>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Say on each session which plan of it can be answered from a view.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
-        for h in self.held().values().filter(|h| h.give.is_some()) {
-            if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
+        for h in self.held().values().filter(|h| h.open()) {
+            if let Some(s) = row_of(sessions, &h.session).map(|i| &mut sessions[i]) {
                 s.plan = Some(h.shown.clone());
             }
         }
+    }
+
+    /// A hook waits beside the plan `id` of `session`.
+    #[cfg(test)]
+    pub fn hold(&self, session: &str, id: &str, text: &str) {
+        let held = Held {
+            hook: 0,
+            session: session.to_owned(),
+            shown: plan::shown(id, text),
+            whole: plan::whole(id, text),
+            give: Some(oneshot::channel().0),
+            rest: Some(Rest::default()),
+        };
+        self.held().insert(id.to_owned(), held);
+    }
+
+    /// The plan of `session` that a view can answer, for one that opened it.
+    pub fn whole(&self, session: &str) -> Option<WholePlan> {
+        let held = self.held();
+        let mut its = held.values().filter(|h| h.session == session && h.open());
+        its.next().map(|h| h.whole.clone())
     }
 
     /// Whether a hook waits beside a plan of `session`.
@@ -162,6 +196,7 @@ pub(super) async fn beside(
     write: &mut OwnedWriteHalf,
     (profiles, dirs, changed): (&ProfileSet, Vec<PathBuf>, &Notify),
 ) -> bool {
+    let of_subagent = of_subagent(&hook);
     let its = move || Some((plan::text(&hook)?.to_owned(), whose(&hook, dirs)?));
     let Ok(Some((text, asked))) = tokio::task::spawn_blocking(its).await else {
         return false;
@@ -183,10 +218,14 @@ pub(super) async fn beside(
     let plans = &profiles.dialogs().plans;
     let hook = plans.hooks.fetch_add(1, Ordering::Relaxed);
     let (give, mut taken) = oneshot::channel();
+    let rest = (!of_subagent).then(Rest::default);
+    let rests = rest.as_ref().map(Rest::over).unwrap_or_default();
     let held = Held {
+        rest,
         hook,
         session: session.clone(),
         shown: plan::shown(&id, &text),
+        whole: plan::whole(&id, &text),
         give: Some(give),
     };
     plans.held().insert(id.clone(), held);
@@ -210,6 +249,9 @@ pub(super) async fn beside(
         }
         () = over(&transcript, &id) => {
             tracing::debug!(%session, "a plan was answered elsewhere; its hook ends");
+        }
+        () = rests.notified() => {
+            tracing::debug!(%session, "a session with a plan does nothing; the plan's hook ends");
         }
         () = gone(read) => {}
     }

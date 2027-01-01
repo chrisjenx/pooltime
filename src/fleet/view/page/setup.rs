@@ -270,6 +270,11 @@ impl Page {
         all.filter(|(a, (l, _))| its.levels.iter().any(|p| p.area == **a && p.level != *l))
     }
 
+    /// Whether the cursor is where they write what is wrong.
+    pub(super) fn writes_wrong(&self) -> bool {
+        self.ready().is_some() && self.at == Spot::Wrong && self.setup.sent.is_none()
+    }
+
     pub(super) fn wrong(&self) -> &Input {
         &self.words.setup.wrong
     }
@@ -651,7 +656,7 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let p = self.page();
         let ready = p.ready().is_some();
-        let writes = ready && p.at == Spot::Wrong && p.setup.sent.is_none();
+        let writes = p.writes_wrong();
         let typed = writes && !p.wrong().is_empty();
         if key.code == KeyCode::Char('c') && ctrl {
             if !typed {

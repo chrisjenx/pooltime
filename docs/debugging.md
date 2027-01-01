@@ -81,7 +81,8 @@ reached or failed. That passes, so a request no other account can serve gets a r
 sign-in having ended and asks for a new one. `refresh:invalid_grant` means the account's sign-in was
 refused (it turns `needs_login`). If that is the last answer of a request in which another account
 answered with a 429 or a 5xx, the client gets that one, and the refused refresh shows among the
-request's attempts; otherwise it gets a 401.
+request's attempts. If another account of the provider was at its limit already, the client gets the
+503 that every request gets while no account is usable. Otherwise it gets a 401.
 
 Response headers worth knowing:
 

@@ -297,7 +297,13 @@ fn the_notice_names_what_git_would_delete_without_a_word() {
     let text = about_worktrees("acme/app", &[left], NOW);
     for (reason, said) in [
         (worktrees::LOCAL_FILES, "ignored files such as a `.env`"),
-        (worktrees::IGNORED_HOLDS, "a repo in an ignored folder"),
+        (worktrees::IGNORED_HOLDS, "a repo inside any of its folders"),
+        (worktrees::INNER_REPO, "a repo inside any of its folders"),
+        (worktrees::OTHER_GIT, "in place of its own `.git` file"),
+        (worktrees::UNACCOUNTED, "files that git lists nowhere"),
+        (worktrees::SUBMODULE_FILES, "the folder of a submodule"),
+        (worktrees::NO_HISTORY, "git keeps no history of it"),
+        (worktrees::OWN_REFS, "a ref in `refs/worktree` has"),
         (worktrees::OVERLOOKED, "`git ls-files -v` marks"),
         (worktrees::HALFWAY, "a paused rebase, merge or bisect"),
         ("detached", "commits on a detached HEAD"),

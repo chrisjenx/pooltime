@@ -65,7 +65,7 @@ no time. Nobody can say which of two is newer, nor how old one is.
 
 | # | What the user sees | Proven? | How likely | State |
 |---|---|---|---|---|
-| 1 | After an update of the pool the list stands still, then all machines are "offline", for up to 10 minutes | Proven | At any update while a model request runs; there were 40 releases in 11 days | #916, fix in #921 |
+| 1 | After an update of the pool the list stands still, then all machines are "offline", for up to 10 minutes | Proven | At any update while a model request runs; there were 40 releases in 11 days | #916, fixed by #921 |
 | 2 | An open conversation freezes when its session moves; new questions don't show | Proven | At each move of an open session | #917, fix in #922 |
 | 3 | A message kept while a machine was away answers a question the user never saw | Proven, by chance (7 of 54 tries) | After 15 s or more without that machine, if it asked meanwhile | #923, fix in #930 |
 | 4 | A message is held for a question that is over | Proven for the app and server; the cause in the agent was found by the session that fixes it | Happened on 1 January | Being fixed |
@@ -103,6 +103,10 @@ of the open session left out, as finding 2 would hide the rest.
   message: finding 6 has that effect too, and a scenario of its own proves it. 28 wasn't followed up.
 - 14: words that were held for one question were let go when it was over, and met the next one, which
   opened in the same moment. Only step 3 settles that: a message has to say that it is no answer.
+
+**With the fixes for 1, 2 and 3 together** (#921, #922 and #930), the scenarios for 2 and 3 pass. Of 34
+sequences, which include the 8 above, the same 8 fail and no other. The list after an update (1) is
+tested with a real pool and a plain client, not with the app.
 
 Earlier runs had more failures. Those came from mistakes in the made-up sessions, which were corrected.
 

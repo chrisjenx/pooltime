@@ -16,5 +16,6 @@ Start a new session on the pooltime fleet. The request: `$ARGUMENTS`
    it with `folder: true` instead.
 3. Call the pooltime-fleet tool `fleet_start` with that `project` (or `folder`), the task as
    `prompt` (written out so it stands on its own: the new session sees nothing of this
-   conversation), a short `name`, and `machine` when one was given.
+   conversation), a short `name`, `model` and `effort` (both, as the tool says which), and `machine`
+   when one was given.
 4. Say in one line where it started and the name it shows under in ListAgents.

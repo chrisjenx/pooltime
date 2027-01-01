@@ -22,6 +22,8 @@ use serde_json::json;
 
 use crate::support::fake_anthropic::{FakeAnthropic, Reply};
 
+mod idle;
+
 fn event(name: &str, data: serde_json::Value) -> (Duration, String) {
     (Duration::ZERO, format!("event: {name}\ndata: {data}\n\n"))
 }
