@@ -51,7 +51,7 @@ pub(super) use draw::{layout, paint, Layout};
 pub(super) use need::{asks as need_asks, guards, is_cut, label, Last, Lost, Need, Shut, Way};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use press::Ask as PressAsk;
-pub(super) use said::{compose, NotSent, Pictures};
+pub(super) use said::{compose, NotSent, Pictures, Queue};
 pub use setup::Ask as SetupAsk;
 pub(super) use web::{FromWeb, Here};
 

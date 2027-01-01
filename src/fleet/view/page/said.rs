@@ -2,11 +2,16 @@
 //! into the folder of the assistant's session ([`Client::upload`], which also reaches one that sleeps), and
 //! the words name it where its tag stands: `[Image #1: .pooltime-uploads/picture-1.png]`.
 
+use std::future::Future;
+
 use anyhow::Context;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use super::super::client::Client;
 use super::super::clipboard::{self, MAX_IMAGE};
 use super::super::images::Images;
+use super::super::upgrade::Tasks;
 use crate::fleet::retry;
 
 /// The pictures that go with words for the assistant.
@@ -30,6 +35,50 @@ impl std::fmt::Display for NotSent {
 }
 
 impl std::error::Error for NotSent {}
+
+/// Words on their way to an assistant, which go one after the other: none overtakes one whose pictures are
+/// still being put there.
+#[derive(Default)]
+pub struct Queue {
+    last: Option<oneshot::Receiver<()>>,
+    /// Those with pictures, and any that wait behind one: they take longer than other answers.
+    slow: Vec<JoinHandle<()>>,
+}
+
+impl Queue {
+    pub fn push(
+        &mut self,
+        rt: &Tasks,
+        pictures: bool,
+        send: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
+        let (done, after) = oneshot::channel::<()>();
+        let before = self.last.replace(after);
+        self.slow.retain(|h| !h.is_finished());
+        let slow = pictures || !self.slow.is_empty();
+        let task = rt.spawn(async move {
+            if let Some(before) = before {
+                // It ends with its sender dropped.
+                let _ = before.await;
+            }
+            send.await;
+            drop(done);
+        });
+        match slow {
+            true => {
+                self.slow.push(task);
+                None
+            }
+            false => Some(task),
+        }
+    }
+
+    /// Those that the end of the view has to wait longer for.
+    pub fn slow(&mut self) -> Vec<JoinHandle<()>> {
+        self.slow.retain(|h| !h.is_finished());
+        std::mem::take(&mut self.slow)
+    }
+}
 
 /// `text` with the pictures of `with` in the assistant's folder, and their paths in their tags.
 pub async fn compose(client: &Client, text: &str, with: &Pictures) -> Result<String, NotSent> {
@@ -175,6 +224,29 @@ mod tests {
             to: "s-1".into(),
             wrote: None,
         }
+    }
+
+    #[tokio::test]
+    async fn words_behind_a_picture_wait_for_it() {
+        use std::sync::{Arc, Mutex};
+        let rt = Tasks::from(tokio::runtime::Handle::current());
+        let (mut queue, sent) = (Queue::default(), Arc::new(Mutex::new(Vec::new())));
+        let (upload, uploaded) = oneshot::channel::<()>();
+        let to = sent.clone();
+        let quick = queue.push(&rt, true, async move {
+            uploaded.await.unwrap();
+            to.lock().unwrap().push("with a picture");
+        });
+        assert!(quick.is_none());
+        let to = sent.clone();
+        let quick = queue.push(&rt, false, async move { to.lock().unwrap().push("words") });
+        assert!(quick.is_none(), "it waits as long as what it is behind");
+        upload.send(()).unwrap();
+        for task in queue.slow() {
+            task.await.unwrap();
+        }
+        assert_eq!(*sent.lock().unwrap(), ["with a picture", "words"]);
+        assert!(queue.push(&rt, false, async {}).is_some());
     }
 
     #[tokio::test]
