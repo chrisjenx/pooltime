@@ -28,12 +28,7 @@ impl ListStore {
     ) -> Result<bool, ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // An older server, run again for a while, drops questions and knows nothing of their copies.
-        tx.execute(
-            "DELETE FROM list_pictures AS p WHERE NOT EXISTS (SELECT 1 FROM list_items i
-                 WHERE i.list = p.list AND i.n = p.n AND i.kind = 'question')",
-            [],
-        )?;
+        drop_left(&tx)?;
         let new: u64 = all.iter().map(|(_, b)| b.len() as u64).sum();
         let had: i64 = tx.query_row(
             "SELECT COALESCE(SUM(size), 0) FROM list_pictures",
@@ -87,6 +82,17 @@ impl ListStore {
         );
         Ok(found.optional()?)
     }
+}
+
+/// Drop the copies whose question is gone: an older server, run again for a while, drops questions and knows
+/// nothing of their copies.
+pub(super) fn drop_left(tx: &Transaction<'_>) -> Result<(), ListError> {
+    tx.execute(
+        "DELETE FROM list_pictures AS p WHERE NOT EXISTS (SELECT 1 FROM list_items i
+             WHERE i.list = p.list AND i.n = p.n AND i.kind = 'question')",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Drop the copies for question `n`.

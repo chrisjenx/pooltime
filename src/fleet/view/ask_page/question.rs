@@ -13,7 +13,7 @@ use sha2::Digest;
 use super::super::client::Client;
 use super::super::links::Links;
 use super::super::page::{self, Came, FromWeb, Key};
-use crate::fleet::claude::belongs::without_note;
+use crate::fleet::claude::belongs::{without_none_found, without_note};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::dialog::{odd, DialogAnswer, Shown, ShownOption};
@@ -321,6 +321,16 @@ fn belonging(
             if shown.iter().all(|(_, have)| *have != from) {
                 shown.push((f.label.clone(), from));
             }
+        }
+    }
+    let pictured = shown.iter().any(|(_, f)| {
+        f.as_ref()
+            .is_some_and(|(.., p)| page::picture_kind(p).is_some())
+    });
+    // One question's pictures are there, so nothing says above them that none was found.
+    if pictured {
+        for s in &mut said {
+            *s = without_none_found(s).to_owned();
         }
     }
     (said.join("\n\n"), shown)

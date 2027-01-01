@@ -354,6 +354,7 @@ impl ListStore {
             .prepare("SELECT id, profile, shut_at FROM lists")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        pictures::drop_left(&tx)?;
         closings::sweep(&tx, now)?;
         heard::sweep(&tx, now)?;
         news::sweep(&tx, now)?;
@@ -677,10 +678,19 @@ mod tests {
         assert_eq!([1, 2, 3, 4].map(has), [false, true, true, true]);
         // No question, no copy.
         assert!(s.keep_pictures(&id, 9, &[(1, vec![1])], 90).unwrap() && !has(9));
+        // Left by an older server, which knows nothing of them: the next sweep takes them.
+        s.conn()
+            .execute(
+                "DELETE FROM list_items WHERE kind = 'question' AND n = 4",
+                [],
+            )
+            .unwrap();
+        s.sweep(5).unwrap();
+        assert!(!has(4) && !in_file(&db, "ten bytes4"));
         // They go with their question, and with the list.
         let keep_answers = KEEP_MESSAGES;
         s.sweep(7 + keep_answers).unwrap();
-        assert_eq!([2, 3, 4].map(has), [true, false, true]);
+        assert_eq!([2, 3].map(has), [true, false]);
         assert!(in_file(&db, "ten bytes2") && !in_file(&db, "ten bytes3"));
         s.delete(&id).unwrap();
         assert!(!has(2) && !in_file(&db, "ten bytes2"));

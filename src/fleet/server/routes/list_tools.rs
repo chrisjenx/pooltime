@@ -244,7 +244,7 @@ pub(super) fn tools() -> Vec<Value> {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "The file's full path. The fleet server copies a picture (png, jpg, gif, webp, svg) of up to 8 MB when you ask, and that file may go after that. Keep any other" },
+                            "path": { "type": "string", "description": "The file's full path. The fleet server copies a picture (png, jpg, gif, webp, svg; 8 MB each, 40 MB a question) when you ask, and that file may go after that. Keep any other, and any that the answer names" },
                             "caption": { "type": "string" },
                             "session": { "type": "string", "description": "The id of the session whose machine has it; yours when left out" },
                         },

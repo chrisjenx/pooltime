@@ -164,7 +164,10 @@ impl Fake {
             .route(
                 "/fleet/v1/lists/{id}/questions/{q}/pictures/{n}",
                 get(async |Path((id, q, n)): Path<(String, String, String)>| {
-                    format!("copy {id} {q} {n}")
+                    match std::env::var("SHOT_PNG") {
+                        Ok(p) => std::fs::read(p).unwrap(),
+                        Err(_) => format!("copy {id} {q} {n}").into_bytes(),
+                    }
                 }),
             )
             .route("/fleet/v1/dialogs/begun", post(async || ()));
@@ -1554,4 +1557,50 @@ async fn a_message_with_a_note_on_one_question_stands_once() {
     let t = Tab::dialog(&f).await;
     let wrote = t.now().await["ask"]["wrote"].as_str().unwrap().to_owned();
     assert_eq!(wrote, format!("{note}\n\nThe card is built."));
+}
+
+/// "No picture was found" of one question is not said above the pictures of the other.
+#[tokio::test]
+async fn no_picture_found_is_not_said_above_pictures() {
+    let f = Fake::new();
+    let none = "No picture was found that goes with it.";
+    let picture = json!({"label": "After", "target": "/w/shop/after.png", "from": "message"});
+    *f.dialog.lock().unwrap() = json!([one("This?"), one("That?")]);
+    *f.belongs.lock().unwrap() = json!([
+        {"said": format!("{none}\n\nThe card is built."), "shown": []},
+        {"said": "The card is built.", "shown": [picture]}
+    ]);
+    let t = Tab::dialog(&f).await;
+    let wrote = t.now().await["ask"]["wrote"].as_str().unwrap().to_owned();
+    assert_eq!(wrote, "The card is built.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn shot() {
+    let dir = std::path::PathBuf::from(std::env::var("SHOT_DIR").unwrap());
+    let mut pages = Vec::new();
+    let mut keep = Vec::new();
+    for (name, copies) in [("today", false), ("new", true)] {
+        let f = Fake::new();
+        let mut list = a_list(false);
+        list["questions"]["Q7"]["text"] = json!("Put these prices in the window from Monday?");
+        list["questions"]["Q7"]["pictures"] =
+            json!([{"path": "/w/shop/prices.png", "caption": "the new price list", "session": "s-gone"}]);
+        *f.list.lock().unwrap() = list;
+        if copies {
+            f.snapshot.lock().unwrap()["server_capabilities"] = json!(["question_pictures"]);
+        }
+        let t = Tab::list(&f).await;
+        std::fs::copy(&t.file, dir.join(format!("{name}.page.html"))).unwrap();
+        pages.push(name);
+        keep.push(t);
+    }
+    std::fs::write(dir.join("ready"), "x").unwrap();
+    for _ in 0..600 {
+        if dir.join("done").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

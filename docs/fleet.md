@@ -4042,8 +4042,8 @@ fleet server, and in no log or notification.
 **For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
 message that no request came from 30 days after it was sorted. A decision, an answered proposal and a rule that ended go after `keep_days` too, but not before 30 days; what you never want proposed again stays, and so does a no as long as it holds. What is deleted is overwritten in the
 file; a backup or snapshot of the server's disk still has it. A question's pictures are copied when it is asked (8 MB
-each, 40 MB a question, and only pictures; none of a session, or lying in the folder of a session, of a profile whose text
-must not be kept) and go with the question.
+each, 40 MB a question, and only pictures; none of a session, or lying in the folder of a session that the server knows, of a
+profile whose text must not be kept) and go with the question.
 All copies take at most 500 MB, in the same `fleet.db`: for a new one, those of questions that have been over the
 longest go first.
 

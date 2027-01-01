@@ -343,6 +343,12 @@ pub fn looked_at(b: &mut Belongs, q: &Question, looked: bool) {
     };
 }
 
+/// `said` without the note that no picture was found, for a page that shows pictures beside it.
+pub fn without_none_found(said: &str) -> &str {
+    let found = said.strip_prefix(NO_PICTURE);
+    found.map_or(said, str::trim_start)
+}
+
 /// `said` without the note on its pictures.
 pub fn without_note(said: &str) -> &str {
     let mut all = [NOT_LINKED, NO_PICTURE].into_iter();

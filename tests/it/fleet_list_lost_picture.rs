@@ -17,7 +17,17 @@ async fn reads_files(f: &Fleet, token: &str) {
         let got = f
             .req("GET", "/fleet/v1/commands?wait=5", Some(token), None)
             .await;
-        for q in got.json::<Vec<QueuedCommand>>().await.unwrap_or_default() {
+        let mut all = got.json::<Vec<QueuedCommand>>().await.unwrap_or_default();
+        if !all.is_empty() {
+            // What else the server asks for without an answer to these.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let more = f
+                .req("GET", "/fleet/v1/commands?wait=0", Some(token), None)
+                .await;
+            all.extend(more.json::<Vec<QueuedCommand>>().await.unwrap_or_default());
+        }
+        assert!(all.len() <= 3, "{} pictures at once", all.len());
+        for q in all {
             let Command::ReadFile { path, .. } = &q.command else {
                 continue;
             };
@@ -35,7 +45,9 @@ async fn reads_files(f: &Fleet, token: &str) {
                 () => None,
             };
             if let Some(size) = big {
-                let data = base64::engine::general_purpose::STANDARD.encode(vec![0; 8 << 20]);
+                let mut bytes = vec![0; 8 << 20];
+                bytes[..4].copy_from_slice(b"GIF8");
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
                 let r = json!({"ok": true, "data": data, "size": size});
                 let at = format!("/fleet/v1/commands/{}/result", q.id);
                 f.req("POST", &at, Some(token), Some(r)).await;
@@ -81,8 +93,8 @@ async fn a_question_keeps_its_pictures_when_their_files_go() {
     let tree = tempfile::tempdir().unwrap();
     let file = |n: &str| tree.path().join(n).display().to_string();
     let (gone, kept, never) = (file("gone.png"), file("kept.png"), file("never.png"));
-    std::fs::write(&gone, "gone").unwrap();
-    std::fs::write(&kept, "kept").unwrap();
+    std::fs::write(&gone, "GIF8 gone").unwrap();
+    std::fs::write(&kept, "GIF8 kept").unwrap();
 
     let see = async |n: usize| {
         let at = format!("{list}/questions/Q1/pictures/{n}");
@@ -114,8 +126,8 @@ async fn a_question_keeps_its_pictures_when_their_files_go() {
             (&json!("setup"), &json!("Ten minutes."), &json!("make key"))
         );
         assert_eq!(q["pictures"].as_array().unwrap().len(), 3, "{q}");
-        assert_eq!(see(1).await, ok("gone"));
-        assert_eq!(see(2).await, ok("kept"));
+        assert_eq!(see(1).await, ok("GIF8 gone"));
+        assert_eq!(see(2).await, ok("GIF8 kept"));
         let (status, why) = see(3).await;
         assert!(status == 404 && why.contains("no file"), "{why}");
         for none in [0, 4] {
@@ -124,14 +136,14 @@ async fn a_question_keeps_its_pictures_when_their_files_go() {
         }
 
         // A question never changes, and neither does what was shown with it.
-        std::fs::write(&kept, "another").unwrap();
-        assert_eq!(see(2).await, ok("kept"));
+        std::fs::write(&kept, "GIF8 another").unwrap();
+        assert_eq!(see(2).await, ok("GIF8 kept"));
 
         // The session is removed, and then its machine is away.
         let mut without = report.clone();
         without.sessions.pop();
         f.report(&m, &without).await;
-        assert_eq!(see(1).await, ok("gone"));
+        assert_eq!(see(1).await, ok("GIF8 gone"));
         let (status, why) = see(3).await;
         assert!(
             status == 404 && why.contains("the session that had it is gone"),
@@ -142,7 +154,7 @@ async fn a_question_keeps_its_pictures_when_their_files_go() {
         () = all => {}
         () = reads_files(&f, &m) => unreachable!(),
     }
-    assert_eq!(see(1).await, ok("gone"));
+    assert_eq!(see(1).await, ok("GIF8 gone"));
 }
 
 /// What `list_ask` says, and what is then shown, where no copy is made.
@@ -177,7 +189,7 @@ async fn what_is_not_copied_is_said_and_nothing_else_is_shown_for_it() {
     let file = |n: &str| tree.path().join(n).display().to_string();
     let (secret, page, there) = (file("work.png"), file("page.html"), file("away.png"));
     for p in [&secret, &page] {
-        std::fs::write(p, "x").unwrap();
+        std::fs::write(p, "GIF8").unwrap();
     }
     // Asked for by its full path, and its machine found one of that name elsewhere.
     let stray = "/w/tree/elsewhere/other.png".to_owned();
@@ -251,9 +263,9 @@ async fn copies_are_limited_and_only_the_owners_views_read_them() {
     let list = a_list(&f, &v).await;
     std::fs::create_dir(file("work")).unwrap();
     let theirs = file("work/shot.png");
-    std::fs::write(&theirs, "x").unwrap();
+    std::fs::write(&theirs, "GIF8").unwrap();
     let small = file("small.png");
-    std::fs::write(&small, "x").unwrap();
+    std::fs::write(&small, "GIF8").unwrap();
 
     let of = |path: &str| json!({"path": path, "session": "a1"});
     let ask = async |text: &str, pictures: Vec<Value>| {
@@ -263,6 +275,22 @@ async fn copies_are_limited_and_only_the_owners_views_read_them() {
     };
     let at = |q: u64, n: usize| format!("{list}/questions/Q{q}/pictures/{n}");
     let all = async {
+        // A picture by its name only.
+        let notes = file("notes.png");
+        std::fs::write(&notes, "what I know").unwrap();
+        // A path that climbs says nothing about where it ends.
+        std::fs::create_dir(file("sub")).unwrap();
+        let climbed = file("sub/../work/shot.png");
+        let said = ask("And those?", vec![of(&notes), of(&climbed)]).await;
+        let under = |path: &str| {
+            let at = said.find(path).unwrap_or_else(|| panic!("{path}: {said}"));
+            said[..at].rsplit("\n\n").next().unwrap().to_owned()
+        };
+        assert!(
+            under(&notes).starts_with("Only pictures are copied"),
+            "{said}"
+        );
+        assert!(under(&climbed).starts_with("Not copied"), "{said}");
         // Named through a session of another profile, it is still not kept.
         let said = ask("Which?", vec![of(&theirs), of(&small)]).await;
         assert!(
@@ -272,12 +300,12 @@ async fn copies_are_limited_and_only_the_owners_views_read_them() {
         assert!(!said.contains(&small), "{said}");
         for (token, refused) in [(Some(&m), 403), (None, 401)] {
             let r = f
-                .req("GET", &at(1, 2), token.map(String::as_str), None)
+                .req("GET", &at(2, 2), token.map(String::as_str), None)
                 .await;
             assert_eq!(r.status().as_u16(), refused);
         }
         std::fs::remove_file(&theirs).unwrap();
-        let r = f.req("GET", &at(1, 1), Some(&v), None).await;
+        let r = f.req("GET", &at(2, 1), Some(&v), None).await;
         assert_eq!(r.status().as_u16(), 404, "no copy of it");
 
         // One over 8 MB, and one more than 40 MB of 8 MB each holds.
@@ -288,7 +316,7 @@ async fn copies_are_limited_and_only_the_owners_views_read_them() {
         let large = said.split("Too large to be copied").nth(1).expect(&said);
         assert!(large.contains(&over) && large.contains(&eight[5]), "{said}");
         assert!(!said.contains(&eight[4]), "{said}");
-        let r = f.req("GET", &at(2, 6), Some(&v), None).await;
+        let r = f.req("GET", &at(3, 6), Some(&v), None).await;
         assert_eq!(r.bytes().await.unwrap().len(), 8 << 20);
     };
     tokio::select! {

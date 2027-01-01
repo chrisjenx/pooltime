@@ -8,6 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use futures_util::StreamExt;
 
 use super::elsewhere::closeness;
 use super::lists::{bad, owner, with};
@@ -22,8 +23,12 @@ use crate::fleet::server::lists::{ListStore, PICTURES_IN_ALL};
 const LARGEST: u64 = crate::fleet::agent::files::MAX_SPAN;
 /// The most of all pictures of one question.
 const TOGETHER: usize = 40 << 20;
-/// How long a question's pictures are waited for when it is asked.
+/// How long one picture is waited for when its question is asked.
 const WAIT: Duration = Duration::from_secs(20);
+/// The same for all of them.
+const IN_ALL: Duration = Duration::from_secs(60);
+/// How many pictures are on their way at once: a question has 20, and each takes memory until it is kept.
+const AT_ONCE: usize = 3;
 
 fn session<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a FleetSession> {
     let here = snap.sessions.iter().find(|s| s.info.is(id));
@@ -41,7 +46,7 @@ fn meant(got: &CommandResult, path: &str) -> bool {
 /// What became of one picture.
 enum Got {
     Copy(Vec<u8>),
-    /// No picture, by its name: it is not copied.
+    /// No picture, by its name or by what is in it: it is not copied.
     NotPicture,
     /// Of a session of whose profile nothing may be kept. What is known to be is not even read.
     NotKept,
@@ -75,6 +80,19 @@ async fn kept(state: &Shared, profiles: Vec<String>) -> bool {
     matches!(all, Ok(true))
 }
 
+/// Whether `bytes` start as a picture of one of the kinds that are copied does.
+fn is_one(bytes: &[u8]) -> bool {
+    let webp = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP");
+    let starts = [&b"\x89PNG"[..], b"\xff\xd8\xff", b"GIF8"];
+    if webp || starts.iter().any(|s| bytes.starts_with(s)) {
+        return true;
+    }
+    // An SVG is text, whatever stands before its first tag.
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    text.starts_with('<') && text.contains("<svg")
+}
+
 /// Read `p` where its session runs, by the same rules as for its owner.
 async fn fetch(state: &Shared, p: &Picture) -> Got {
     let its = p.session.as_deref().unwrap_or_default();
@@ -99,7 +117,8 @@ async fn fetch(state: &Shared, p: &Picture) -> Got {
     let got = read_file(state, &s.machine, &p.path, its, span, Instant::now()).await;
     let (result, from) = match got {
         Ok(got) => got,
-        Err(e) if e.status() == StatusCode::NOT_FOUND => {
+        // Not when a machine that may have it was not heard from.
+        Err(e) if e.status() == StatusCode::NOT_FOUND && !e.message().contains("may have it") => {
             return Got::Missing(e.message().to_owned())
         }
         Err(_) => return Got::Unreached,
@@ -117,7 +136,8 @@ async fn fetch(state: &Shared, p: &Picture) -> Got {
         Ok(b) if b.is_empty() => Got::Missing("it is empty".into()),
         // An older machine sends it whole, and no size.
         Ok(b) if result.size.unwrap_or(b.len() as u64) > LARGEST => Got::TooLarge,
-        Ok(b) => Got::Copy(b),
+        Ok(b) if is_one(&b) => Got::Copy(b),
+        Ok(_) => Got::NotPicture,
         Err(_) => Got::Missing("its machine sent a broken file".into()),
     }
 }
@@ -130,15 +150,21 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
     }
     let (state, list) = (state.clone(), list.to_owned());
     let work = tokio::spawn(async move {
+        let end = tokio::time::Instant::now() + IN_ALL;
         let one = async |p: &Picture| {
-            let got = tokio::time::timeout(WAIT, fetch(&state, p)).await;
+            let until = end.min(tokio::time::Instant::now() + WAIT);
+            let got = tokio::time::timeout_at(until, fetch(&state, p)).await;
             got.unwrap_or(Got::Unreached)
         };
-        let got = futures_util::future::join_all(pictures.iter().map(one)).await;
+        // In their order, and only as many read ahead as are on their way.
+        let mut got = futures_util::stream::iter(pictures.iter().map(one)).buffered(AT_ONCE);
         let (mut kept, mut room) = (Vec::new(), TOGETHER);
         let [mut missing, mut large, mut no_room, mut others, mut private, mut unreached] =
             [const { String::new() }; 6];
-        for (at, (p, got)) in pictures.iter().zip(got).enumerate() {
+        let mut failed = false;
+        let mut each = pictures.iter().enumerate();
+        while let Some(got) = got.next().await {
+            let Some((at, p)) = each.next() else { break };
             match got {
                 Got::Copy(b) if b.len() <= room => {
                     room -= b.len();
@@ -171,6 +197,7 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
                     "the pictures of a question were not copied"
                 );
             }
+            failed = done.is_err();
             if !matches!(done, Ok(true)) {
                 for at in its {
                     let _ = write!(no_room, "\n- {}", pictures[at - 1].path);
@@ -194,7 +221,10 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
             ),
             (
                 no_room,
-                "The fleet server has no room for more copies".into(),
+                match failed {
+                    true => "The fleet server couldn't keep copies".into(),
+                    false => "The fleet server has no room for more copies".into(),
+                },
             ),
             (
                 others,
@@ -215,7 +245,9 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
         }
         said
     });
-    work.await.unwrap_or_default()
+    let lost =
+        |_| "\n\nThe pictures may not have been copied, so keep their files where they are.".into();
+    work.await.unwrap_or_else(lost)
 }
 
 /// `GET /fleet/v1/lists/{id}/questions/{question}/pictures/{picture}`: a picture of a question, by its
