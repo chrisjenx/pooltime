@@ -1154,7 +1154,15 @@ async fn agent(f: &FleetHome, token: &str, emptied: &AtomicUsize) {
             for cmd in cmds {
                 let page = json!({"ok": true, "transcript": {"entries": [], "after": 100}});
                 let path = format!("/fleet/v1/commands/{}/result", cmd["id"].as_str().unwrap());
-                f.call("POST", &path, Some(token), page).await;
+                // Not `call`: a command of the old server is unknown to the new one.
+                let _ = pooltime::fleet::tls::pinned_client(&cert)
+                    .unwrap()
+                    .post(format!("{}{path}", f.base))
+                    .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                    .bearer_auth(token)
+                    .json(&page)
+                    .send()
+                    .await;
             }
         }
     };

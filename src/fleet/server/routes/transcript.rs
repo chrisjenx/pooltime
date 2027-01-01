@@ -200,7 +200,8 @@ async fn stream(
     )
     .await?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(16);
-    tokio::spawn(async move {
+    // Ended from outside, so that a catch-up waiting for the agent ends too.
+    let feed = async move {
         let send = |event: &'static str, data: String| {
             let tx = tx.clone();
             async move { tx.send(Ok(crate::sse::encode(event, &data))).await.is_ok() }
@@ -249,7 +250,6 @@ async fn stream(
             }
         }
         watch(&state, &machine, &session_id, after);
-        tokio::pin!(ending);
         let mut renew = tokio::time::interval(RENEW_EVERY);
         renew.tick().await;
         let mut keepalive = tokio::time::interval(KEEPALIVE);
@@ -285,8 +285,13 @@ async fn stream(
                     }
                 }
                 _ = tx.closed() => return,
-                () = &mut ending => return,
             }
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            () = feed => {}
+            () = ending => {}
         }
     });
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {

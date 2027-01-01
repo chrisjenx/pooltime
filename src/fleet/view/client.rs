@@ -1258,14 +1258,20 @@ impl Client {
     }
 
     /// Follow `/events` forever, calling `on_event(Some(snapshot))` for each snapshot and
-    /// `on_event(None)` whenever the stream is down; reconnects with backoff.
+    /// `on_event(None)` whenever the stream is down; reconnects with backoff. A server that ends
+    /// a stream it served (a newer one has taken over) is asked again at once, without a word.
     pub async fn follow(&self, mut on_event: impl FnMut(Option<Snapshot>)) {
         let mut wait = Duration::from_secs(1);
         let mut compressed = true;
         loop {
-            let ended = self.follow_once(&mut on_event, &mut wait, compressed).await;
-            if ended.is_err_and(|e| e.is::<Unreadable>()) {
-                compressed = false;
+            match self.follow_once(&mut on_event, &mut wait, compressed).await {
+                Ok(true) => {
+                    tokio::time::sleep(AGAIN_AFTER_END).await;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) if e.is::<Unreadable>() => compressed = false,
+                Err(_) => {}
             }
             on_event(None);
             tokio::time::sleep(wait).await;
@@ -1281,7 +1287,7 @@ impl Client {
         on_event: &mut impl FnMut(Option<Snapshot>),
         wait: &mut Duration,
         compressed: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let req = if compressed {
             self.request(reqwest::Method::GET, "/events?encoding=zstd")
                 .header("accept-encoding", "zstd")
@@ -1327,9 +1333,12 @@ impl Client {
                 }
             }
         }
-        Ok(())
+        Ok(listed)
     }
 }
+
+/// The pause before following again after the server ended a stream that had listed.
+const AGAIN_AFTER_END: Duration = Duration::from_millis(200);
 
 /// The first byte of every zstd frame.
 const ZSTD_FIRST: u8 = 0x28;
