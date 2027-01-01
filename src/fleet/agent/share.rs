@@ -126,7 +126,8 @@ no other session uses it. Give every wait and poll loop a time limit.
 pooltime checks <PR URL>            # with no pull request (main, a deploy): OWNER/REPO@main
 ```
 Exit 0: none failed (look for cancelled ones), or it was merged; 8: still pending; 1: read the output:
-one failed, none started (a merge conflict?), it was closed, or GitHub gave no answer. For reviews, merges and pushes:
+one failed, none started (a merge conflict?), it was closed, or GitHub gave no answer. If this machine's
+pooltime doesn't know the command yet: `gh pr checks`, every 5 minutes at most. For reviews, merges and pushes:
 `gh event listen` (its `--help` lists them). Sessions that wait on the same pull request share a
 subscription, so leave it: when they run short, pooltime deletes those of closed ones, used or not.
 
@@ -1178,7 +1179,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "cc1e1bcfdb1d9d5e4a0fe6a4666c93407ed9ea37597530e7c8f9d6ce64ab9777"
+            "aeeeabb8fff6a76f01089c80f5c18eb9d9af9d547f9c29d87fe14bb500db1943"
         );
     }
 
