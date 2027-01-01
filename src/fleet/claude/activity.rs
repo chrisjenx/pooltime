@@ -14,7 +14,7 @@
 
 use crate::fleet::proto::{Activity, ActivityKind, SessionState, SessionStatus};
 
-use super::state::JobState;
+use super::state::{InFlight, JobState};
 
 /// A working session whose transcript has been quiet this long, with nothing running or
 /// scheduled, is idle.
@@ -98,7 +98,7 @@ pub fn derive(sig: Signals<'_>) -> Option<Activity> {
     };
     // Pending background work (subagents, shells, MCP tasks such as a CI watch, kinds this build
     // does not know) is work however quiet the transcript is.
-    let has_work = !work.is_empty() || (kinds.is_empty() && tasks > 0) || monitors > 0;
+    let has_work = in_flight.is_some_and(InFlight::works);
     let background = || {
         let label = background_label(&work, tasks, !wake.is_empty(), monitors);
         Some(Activity {

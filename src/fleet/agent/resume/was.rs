@@ -11,7 +11,6 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::fleet::claude::activity::is_wake_kind;
 use crate::fleet::claude::state::JobState;
 use crate::fleet::proto::{SessionInfo, SessionState, SessionStatus};
 
@@ -106,9 +105,7 @@ fn of_job(job: &JobState, busy: bool) -> What {
     let kinds = job.in_flight.as_ref().map_or(&[][..], |f| &f.kinds);
     let count =
         |n: fn(&crate::fleet::claude::state::InFlight) -> u32| job.in_flight.as_ref().map_or(0, n);
-    let works = kinds.iter().any(|k| !is_wake_kind(k))
-        || (kinds.is_empty() && count(|f| f.tasks) > 0)
-        || count(|f| f.monitors) > 0
+    let works = (job.in_flight.as_ref()).is_some_and(crate::fleet::claude::state::InFlight::works)
         || !job.shells.is_empty()
         || job.others_run;
     match job.tempo.as_deref() {

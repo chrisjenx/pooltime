@@ -705,6 +705,7 @@ impl App {
         }
         match key.code {
             KeyCode::Enter => return p.setup_do(now),
+            KeyCode::Up | KeyCode::Down if ctrl || alt => p.jump(key.code == KeyCode::Down),
             KeyCode::Up | KeyCode::Down => {
                 let down = key.code == KeyCode::Down;
                 let room = usize::from(p.view.size.get().0).saturating_sub(12);
