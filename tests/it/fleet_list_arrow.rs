@@ -34,7 +34,15 @@ async fn down_to(view: &mut View, what: &str) {
             return;
         }
         view.keys(DOWN);
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Until it has moved: a second key too early would go past the row.
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            view.read();
+            if view.screen.screen().contents() != all {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("never at {what}:\n{}", view.screen.screen().contents());
 }
@@ -113,10 +121,7 @@ async fn the_arrow_opens_first_and_goes_in_second() {
 
     // A request, with the key held down.
     down_to(&mut view, "Coupons add up").await;
-    for _ in 0..20 {
-        view.keys(RIGHT);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
+    view.keys(&RIGHT.repeat(20));
     view.shows("→ Open its session, coupons").await;
     a_while(&mut view).await;
     let all = view.screen.screen().contents();

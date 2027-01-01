@@ -2727,7 +2727,11 @@ impl App {
                 self.jump(key.code == KeyCode::End);
                 Action::None
             }
-            KeyCode::Right if !has_text && !self.finding => self.attach_selected(now),
+            KeyCode::Right if !has_text && !self.finding => {
+                let action = self.attach_selected(now);
+                self.arrow_opened_page(now);
+                action
+            }
             KeyCode::Char(d @ '1'..='9') if alt => self.open_nth(d as usize - '1' as usize, now),
             KeyCode::Enter if self.selected_head().is_some() && (self.finding || !has_text) => {
                 self.toggle_collapse()

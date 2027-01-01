@@ -295,29 +295,27 @@ fn it_takes_no_answer_back() {
     assert!(p.page().words.fine.contains_key(&20));
 }
 
-/// In every window the line says what `→` does next, at the longest in the page's own words.
+/// The line says what `→` does next, in fewer words where there is less room. In the smallest window only
+/// the closed row says it.
 #[test]
 fn the_bottom_line_says_what_it_does_next() {
-    for (size, folded, opened) in [
-        (
-            (140, 40),
-            "→ or enter opens it",
-            "→ opens the session clean orders",
-        ),
-        (
-            (120, 30),
-            "→ or enter opens it",
-            "→ opens the session clean orders",
-        ),
-        ((80, 24), "→ or enter opens it", ""),
-        ((50, 16), "→ or enter opens it", ""),
+    for (size, opened) in [
+        ((140, 40), Some("→ opens the session clean orders")),
+        ((120, 30), Some("→ opens the session clean orders")),
+        ((100, 30), Some("→ its session")),
+        ((80, 24), Some("→ its session")),
+        ((50, 16), None),
     ] {
         let mut p = Page_::open(&day(), size);
+        let folded = "→ or enter opens it";
         at(&mut p, asked(4).0);
         assert!(p.says().starts_with(folded), "{size:?} {}", p.says());
         p.key(KeyCode::Right);
         let says = p.says();
-        assert!(says.contains(opened), "{size:?} {says}");
+        match opened {
+            Some(opened) => assert!(says.contains(opened), "{size:?} {says}"),
+            None => assert!(!says.contains('→'), "{size:?} {says}"),
+        }
         assert!(!says.contains("opens it"), "{size:?} {says}");
         at(&mut p, Spot::Request(8));
         assert!(p.says().starts_with(folded), "{size:?} {}", p.says());
@@ -340,4 +338,25 @@ fn held_down_in_a_slow_terminal_it_only_opens() {
         p.app.page_shown(p.now);
     }
     assert_eq!(into(p.quick(KeyCode::Right)), "s-coupons");
+}
+
+/// The `→` that opened the page, still held down when its first question opens by itself.
+#[test]
+fn held_down_from_the_session_list_it_stays_on_the_page() {
+    let mut p = Page_::open(&day(), (120, 60));
+    p.app.lists.page = None;
+    let own = p.app.snap.sessions[0].info.session_id.clone();
+    p.app
+        .select(&crate::fleet::view::model::RowId::session(&own));
+    p.screen();
+    assert_eq!(p.key(KeyCode::Right), Action::None);
+    assert!(p.app.on_page());
+    p.now += Duration::from_millis(300);
+    assert_eq!(p.quick(KeyCode::Right), Action::None);
+    p.come(&day());
+    assert_eq!(p.page().open, Some(asked(1).1));
+    p.now += Duration::from_millis(500);
+    assert_eq!(p.quick(KeyCode::Right), Action::None);
+    p.now += HELD_DOWN;
+    assert_eq!(into(p.quick(KeyCode::Right)), "s-cart");
 }

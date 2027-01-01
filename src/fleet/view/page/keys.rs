@@ -1306,6 +1306,13 @@ impl App {
         true
     }
 
+    /// Was it `→` that opened the page, it goes into no session while it is held down.
+    pub(in crate::fleet::view) fn arrow_opened_page(&mut self, now: Instant) {
+        if let Some(p) = &mut self.lists.page {
+            p.arrow = Some((now, false));
+        }
+    }
+
     /// `→` opens what is folded under the cursor, and goes into its session once that is open.
     fn page_right(&mut self, now: Instant) -> Action {
         let p = self.lists.page.as_ref().expect("a page is open");
