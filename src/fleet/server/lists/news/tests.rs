@@ -1475,13 +1475,14 @@ async fn a_restart_neither_loses_nor_repeats_what_is_due() {
         let nobody = stands(&rig, json!(null));
         rig.request("w1");
         rig.change(|_, l| {
-            let stage = json!([{"name": "your look", "group": "yours"}]);
-            l.about.stages = serde_json::from_value(stage).unwrap();
+            // Theirs in the middle: with nothing after it, their page would ask by itself.
+            let stages =
+                json!([{"name": "your look", "group": "yours"}, {"name": "out", "group": "done"}]);
+            l.about.stages = serde_json::from_value(stages).unwrap();
             let r = l.requests.get_mut(&nobody).unwrap();
-            r.passed = serde_json::from_value(
-                json!({"your look": {"by": "owner", "proof": "x", "at": NOW}}),
-            )
-            .unwrap();
+            let passed = json!({"by": "owner", "proof": "x", "at": NOW});
+            let passed = json!({"your look": passed, "out": passed});
+            r.passed = serde_json::from_value(passed).unwrap();
             l.requests.get_mut(&2).unwrap().asked_at = NOW;
         });
         let mut told = Vec::new();

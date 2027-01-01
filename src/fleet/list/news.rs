@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::press::GRACE;
 use super::{Source, Whole};
 
 const SECOND: u64 = 1000;
@@ -226,7 +227,7 @@ pub fn told(item: &Item, t: Option<&Told>, now: u64) -> Told {
 }
 
 /// What the owner said that nothing came of yet. `assistant` are the ids of its session.
-pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
+pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool, now: u64) -> Vec<Item> {
     let mut out = Vec::new();
     let item = |about: String, which: String, kind, since, line| Item {
         about,
@@ -243,7 +244,16 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
             continue;
         }
         let (kind, line) = match (m.source, m.session.as_deref()) {
-            (Source::Pressed, None) => (Kind::Said, format!("M{n}: your user wrote to you")),
+            (Source::Pressed, None) => {
+                let says = |r: &super::Request| r.missing.as_ref().is_some_and(|x| x.message == *n);
+                let missing = l.requests.values().any(says);
+                let line = match m.about {
+                    Some(r) if missing => format!("M{n}: your user says what is missing of R{r}"),
+                    Some(r) => format!("M{n}: your user wrote to you about R{r}"),
+                    None => format!("M{n}: your user wrote to you"),
+                };
+                (Kind::Said, line)
+            }
             (Source::Start, _) => (
                 Kind::Heard,
                 format!("M{n}: a session was started with words that may be your user's"),
@@ -291,6 +301,28 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
         let line = format!("D{n}: your user took back what you decided");
         let about = format!("undone:{n}");
         out.push(item(about, String::new(), Kind::Said, at, line));
+    }
+    // Not while they can still take it back.
+    let fine = l.requests.iter().filter_map(|(n, r)| {
+        let f = r
+            .fine
+            .as_ref()
+            .filter(|f| f.with.is_none() && f.told_at.is_none());
+        f.filter(|f| now >= f.at + GRACE).map(|f| (n, r, f))
+    });
+    for (n, r, f) in fine {
+        let line = match r.closed_at {
+            Some(_) if f.closed(r) => format!("R{n}: your user is fine with it, and it is closed"),
+            Some(_) => format!("R{n}: your user is fine with it"),
+            None => format!("R{n}: your user is fine with it, and it goes on"),
+        };
+        out.push(item(
+            format!("fine:{n}:{}", f.at),
+            f.at.to_string(),
+            Kind::Said,
+            f.at + GRACE,
+            line,
+        ));
     }
     let dropped = |r: &super::Request| r.by_owner && r.told_at.is_none();
     for (n, r) in l.requests.iter().filter(|(_, r)| dropped(r)) {
@@ -362,14 +394,14 @@ pub fn jobs(l: &Whole) -> HashMap<String, u64> {
     out
 }
 
-/// Whether request `n` goes its way though its session does nothing: it waits for an answer of the
-/// owner's, or for its next step.
+/// Whether request `n` goes its way though its session does nothing: it waits for an answer or a press of
+/// the owner's, or for its next step.
 pub fn waits(l: &Whole, n: u64) -> bool {
     let asked = l
         .questions
         .values()
         .any(|q| q.request == Some(n) && q.open());
-    asked || l.requests.get(&n).is_some_and(|r| r.next.is_some())
+    asked || l.waits_for_press(n).is_some() || l.requests.get(&n).is_some_and(|r| r.next.is_some())
 }
 
 /// Since when each thing in `now` is so, as far as this server saw: kept while it is there.
@@ -665,7 +697,7 @@ mod tests {
             json!({"title": "x", "words": "x", "asked_at": 1, "closed_at": 7, "by_owner": true});
         l.requests.insert(2, serde_json::from_value(r).unwrap());
         let of = |l: &Whole| -> Vec<(String, Kind)> {
-            let all = of_the_owner(l, |s| s == "me");
+            let all = of_the_owner(l, |s| s == "me", NOW);
             assert!(all.iter().all(|i| !i.line.contains("secret")));
             all.into_iter().map(|i| (i.about, i.kind)).collect()
         };
@@ -696,7 +728,7 @@ mod tests {
         let d = json!({"what": "a", "why": "b", "areas": {}, "at": 1, "gone_at": 1});
         l.decisions.insert(3, serde_json::from_value(d).unwrap());
         let about = |l: &Whole| -> Vec<String> {
-            let all = of_the_owner(l, |_| false).into_iter();
+            let all = of_the_owner(l, |_| false, NOW).into_iter();
             all.map(|i| i.about).collect()
         };
         assert_eq!(about(&l), ["C2"]);
@@ -704,5 +736,65 @@ mod tests {
         assert_eq!(about(&l), ["C2", "undone:3"]);
         l.tell(7);
         assert!(about(&l).is_empty());
+    }
+
+    /// A press that something is fine is told only once it can't be taken back in passing; and words about a
+    /// request say which.
+    #[test]
+    fn a_press_and_words_about_a_request_are_told_as_that() {
+        let mut l = Whole::default();
+        let r =
+            json!({"title": "a", "words": "b", "asked_at": 1, "closed_at": 5, "fine": {"at": 5}});
+        l.requests.insert(1, serde_json::from_value(r).unwrap());
+        let of = |l: &Whole, now: u64| -> Vec<String> {
+            let all = of_the_owner(l, |_| false, now).into_iter();
+            all.map(|i| i.line).collect()
+        };
+        assert!(of(&l, 5 + GRACE - 1).is_empty());
+        l.tell(5 + GRACE - 1);
+        assert_eq!(
+            of(&l, 5 + GRACE),
+            ["R1: your user is fine with it, and it is closed"]
+        );
+        l.tell(5 + GRACE);
+        assert!(of(&l, NOW).is_empty());
+
+        let m = json!({"text": "x", "at": 9, "source": "pressed", "about": 1});
+        l.messages.insert(1, serde_json::from_value(m).unwrap());
+        assert_eq!(of(&l, NOW), ["M1: your user wrote to you about R1"]);
+        let missing = json!({"message": 1, "at": 9, "stages": ["look"]});
+        l.requests.get_mut(&1).unwrap().missing = serde_json::from_value(missing).unwrap();
+        assert_eq!(of(&l, NOW), ["M1: your user says what is missing of R1"]);
+    }
+
+    /// Though the assistant looked at its list while the press could still be taken back.
+    #[test]
+    fn a_press_is_told_right_after_its_minute() {
+        let mut l = Whole::default();
+        let r = json!({"title": "a", "words": "b", "asked_at": 1, "fine": {"at": NOW}});
+        l.requests.insert(1, serde_json::from_value(r).unwrap());
+        let at = NOW + GRACE;
+        let mut desk = Desk {
+            told_at: NOW,
+            shown_at: NOW + 30 * SECOND,
+            ..Desk::default()
+        };
+        let items = of_the_owner(&l, |_| false, at);
+        assert_eq!(tell(&items, &mut desk, at), [format!("fine:1:{NOW}")]);
+    }
+
+    /// A part waits with its whole.
+    #[test]
+    fn a_part_of_what_is_finished_waits_for_the_press_too() {
+        let mut l = Whole::default();
+        let stages = json!([{"name": "a", "group": "moving"}, {"name": "b", "group": "yours"}]);
+        l.about.stages = serde_json::from_value(stages).unwrap();
+        let passed = json!({"a": {"by": "session", "proof": "p", "at": 2}});
+        let of = |parent: Option<u64>| {
+            let r = json!({"title": "a", "words": "b", "asked_at": 1, "passed": passed, "parent": parent});
+            serde_json::from_value(r).unwrap()
+        };
+        l.requests = [(1, of(None)), (2, of(Some(1)))].into();
+        assert!(waits(&l, 1) && waits(&l, 2));
     }
 }
