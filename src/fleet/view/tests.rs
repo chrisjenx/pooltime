@@ -988,6 +988,15 @@ fn a_task_that_starts_with_p_keeps_its_first_letter() {
     }
 }
 
+/// [`profiled_fleet`] with one profile, its sessions' too.
+fn one_profile() -> Snapshot {
+    let mut one = profiled_fleet();
+    one.machines[0].profiles.truncate(1);
+    one.sessions
+        .retain(|s| s.info.profile.as_deref() != Some("claude-work"));
+    one
+}
+
 #[test]
 fn opt_p_leaves_an_open_reply_and_a_single_profile_alone() {
     let now = Instant::now();
@@ -1001,11 +1010,7 @@ fn opt_p_leaves_an_open_reply_and_a_single_profile_alone() {
         ("o", true, &ProfileFilter::All)
     );
     // Nothing to switch between: it isn't typed either.
-    let mut one = profiled_fleet();
-    one.machines[0].profiles.truncate(1);
-    one.sessions
-        .retain(|s| s.info.profile.as_deref() != Some("claude-work"));
-    for (known, snap) in [(0, fleet()), (1, one)] {
+    for (known, snap) in [(0, fleet()), (1, one_profile())] {
         let mut a = App::new(Some("laptop".into()));
         a.set_snapshot(snap);
         assert_eq!(a.profiles().len(), known);
@@ -1063,10 +1068,13 @@ fn a_pi_on_the_empty_prompt_is_opt_p_and_a_letter_elsewhere() {
         ("π", &ProfileFilter::All)
     );
     // Nothing to switch between.
-    let mut a = App::new(Some("laptop".into()));
-    a.set_snapshot(fleet());
-    a.handle_key(key('π'), now);
-    assert_eq!(a.input.text, "π");
+    for (known, snap) in [(0, fleet()), (1, one_profile())] {
+        let mut a = App::new(Some("laptop".into()));
+        a.set_snapshot(snap);
+        assert_eq!(a.profiles().len(), known);
+        a.handle_key(key('π'), now);
+        assert_eq!(a.input.text, "π", "{known}");
+    }
 }
 
 #[test]
