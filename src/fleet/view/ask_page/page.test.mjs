@@ -513,6 +513,20 @@ Object.assign(tests, {
   },
 });
 
+tests['an answer that may have arrived is not listed as unsent'] = async () => {
+  let now = asks('v1', 'Build it?');
+  const p = await open({ now: () => now, answer: () => (now = { state: 'waiting', why: 'No reply.', back: false }) });
+  p.pick(0);
+  p.write('in green');
+  p.wait(2000);
+  await p.send();
+  now = { ...asks('v2', 'Build it?', has(2, 'No')), maybe: true, note: 'It may have arrived.' };
+  await p.poll();
+  assert.match(p.main.textContent, /No/);
+  assert.ok(!/Not sent|in green/.test(p.main.textContent), p.main.textContent);
+  assert.ok(!p.leaves());
+};
+
 const began = performance.now();
 for (const [name, t] of Object.entries(tests)) {
   await t().catch(e => { throw new Error(`${name}: ${e.stack}`); });

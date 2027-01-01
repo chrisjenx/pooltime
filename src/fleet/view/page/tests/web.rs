@@ -152,6 +152,10 @@ fn an_answer_from_the_browser_that_waits_can_be_taken_back_here() {
     p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(1));
     p.key(KeyCode::Enter);
     assert_eq!(p.page().open_question(), None);
+    // The note says no more than the row.
+    p.hasnt("the assistant has your answer");
+    p.hasnt("enter again");
+    p.has("it may be there already, and is tried again");
 
     p.app.web_waits("w1", true);
     p.key(KeyCode::Enter);

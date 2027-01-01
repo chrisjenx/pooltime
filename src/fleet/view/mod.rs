@@ -1081,6 +1081,11 @@ fn ui_turns(
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
+            // A page in the browser hears nothing of this view while a session has the screen.
+            if let Some(pages) = &app.pages {
+                pages.here(|| app.answered_here());
+                pages.away();
+            }
             let chat = app.chat(&s);
             let reads = chat.as_ref().map(|c| rt.spawn(c.follow(client.clone())));
             let end = away(app, |app| {

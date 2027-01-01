@@ -1811,3 +1811,44 @@ async fn a_second_page_ends_every_step() {
     assert_eq!(t.call("next", json!({})).await.0, 403);
     assert_eq!(went_to(&f), ["list l1 Q7"]);
 }
+
+/// While a session is open the view says nothing of what was answered in it: the page reads for itself then.
+#[tokio::test]
+async fn while_a_session_is_open_the_page_reads_what_became_of_an_answer() {
+    let f = Fake::new();
+    let t = Tab::dialog(&f).await;
+    t.version().await;
+    let mut its = Here {
+        list: None,
+        key: super::super::page::Key::Dialog("s-cards".into(), "toolu_1".into()),
+        said: "No".into(),
+        arrived: false,
+    };
+    t.pages.here(|| vec![its.clone()]);
+    t.pages.away();
+    assert_eq!(t.now().await["state"], "there", "it is still on its way");
+    // It was refused: the question is as open as before.
+    tokio::time::sleep(AWAY * 2).await;
+    t.later();
+    t.comes_to("open").await;
+    // Back in the view, which has the last word again.
+    its.arrived = true;
+    t.pages.here(|| vec![its.clone()]);
+    assert_eq!(t.now().await["state"], "there");
+}
+
+/// Nothing was heard of it, and another answer is there by the next try: it is not called unsent.
+#[tokio::test]
+async fn an_answer_that_may_have_arrived_is_not_called_unsent() {
+    let f = Fake::new();
+    *f.list.lock().unwrap() = a_list(false);
+    *f.lost.lock().unwrap() = true;
+    let t = Tab::list(&f).await;
+    t.answer(json!({"picked": [2]})).await;
+    f.list.lock().unwrap()["questions"]["Q7"]["answer"] =
+        json!({"picked": 1, "at": 2, "source": "pressed"});
+    until(|| matches!(t.told.lock().unwrap().last(), Some(Tell::Back(_)))).await;
+    let v = t.now().await;
+    assert_eq!(v["maybe"], true, "{v}");
+    assert!(!v["note"].as_str().unwrap().starts_with("Not sent"), "{v}");
+}

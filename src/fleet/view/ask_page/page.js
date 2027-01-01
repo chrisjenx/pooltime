@@ -436,7 +436,7 @@ function enter(to) {
   ({ ask = null, given = [], base, mine, changing = false, before, went } = d);
   [step, pressed, heard, sending, out, advance, drawn, typed] = [to, undefined, undefined, false, false, false, '', 0];
 }
-function take({ ask: asks, note, ...now }) {
+function take({ ask: asks, note, maybe, ...now }) {
   if (now.stack) {
     // Of a step that the page has left since.
     if (now.turn < turn) return;
@@ -464,6 +464,8 @@ function take({ ask: asks, note, ...now }) {
   }
   const first = !ask, was = ask;
   if (asks) ask = asks;
+  // What may have arrived is not unsent.
+  if (maybe) [base, changing] = [copy(given), false];
   if (now.state !== 'sent' && mine?.text === undefined && ask?.answer && mine) mine.text = fits(mine.given, ask.answer) ? ask.answer.text : null;
   // The answer is on its way: the next one comes up in the place of what became of it.
   if (advance && !stack.end && ['sent', 'waiting'].includes(now.state)) return void move('next', {});
@@ -474,7 +476,7 @@ function take({ ask: asks, note, ...now }) {
     const picks = (q, i) => JSON.stringify(was.questions[i].options) === JSON.stringify(q.options);
     const had = given.flatMap(g => g.pictures), kept = base && same(given, base);
     given = asks.questions.map((q, i) => (still(q, i) ? { ...given[i], picked: picks(q, i) ? given[i].picked : new Set() } : { picked: new Set(), words: '', pictures: [] }));
-    if (kept) base = copy(given);
+    if (kept || maybe) base = copy(given);
     drop(had.filter(p => !given.some(g => g.pictures.includes(p))));
     const at = document.activeElement, field = [...main.querySelectorAll('textarea')].indexOf(at);
     const where = field >= 0 && [at.selectionStart, at.selectionEnd];

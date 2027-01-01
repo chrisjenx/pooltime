@@ -66,6 +66,8 @@ const AGAIN: Duration = if cfg!(test) {
 } else {
     page::AGAIN
 };
+/// How long a page still goes by what was answered in the view, once the view says nothing more of it.
+const AWAY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 /// A page in which something was written this lately is in use.
 const IN_USE: Duration = Duration::from_secs(600);
 /// How long what the page sends may take to arrive.
@@ -138,6 +140,10 @@ struct Now {
     /// What the owner answered in the view just now, and what that was when it was over there.
     here: Option<Here>,
     was_here: Option<String>,
+    /// Since when the view says nothing of it.
+    away: Option<Instant>,
+    /// The answer from here may have arrived, and another one is there. Said once.
+    maybe: bool,
     /// Said once, beside Send.
     note: Option<String>,
     pictures: Vec<(String, Picture)>,
@@ -198,6 +204,14 @@ impl Now {
         }
     }
 
+    /// What the view said is believed only for a while, once it says nothing more.
+    fn gone_by(&mut self) {
+        if self.away.is_some_and(|t| t.elapsed() >= AWAY) {
+            let was = self.here.take().filter(|h| h.arrived);
+            (self.was_here, self.away, self.read_at) = (was.map(|h| h.said), None, None);
+        }
+    }
+
     /// What was read of the question, while no answer is on its way.
     fn take(&mut self, read: Read) {
         let was = self.was_here.take();
@@ -255,6 +269,9 @@ impl Now {
         }
         if let Some(note) = self.note.take() {
             out["note"] = json!(note);
+        }
+        if std::mem::take(&mut self.maybe) {
+            out["maybe"] = json!(true);
         }
         out
     }
@@ -501,6 +518,7 @@ impl Pages {
         let all = all();
         for page in open {
             let mut n = page.now();
+            n.away = None;
             let key = n.it.as_ref().and_then(Loaded::key);
             let its = |h: &&Here| key.as_ref().is_some_and(|(l, k)| h.is(*l, k));
             let here = all.iter().find(its).cloned();
@@ -513,6 +531,16 @@ impl Pages {
             n.here = here;
             drop(n);
             page.turned.send_replace(());
+        }
+    }
+
+    /// The view shows a session now, and says no more of what was answered in it until it is back.
+    pub fn away(&self) {
+        for page in self.slots() {
+            let mut n = page.now();
+            if n.here.is_some() {
+                n.away.get_or_insert_with(Instant::now);
+            }
         }
     }
 
@@ -593,7 +621,8 @@ impl Pages {
     ) -> anyhow::Result<()> {
         let mut of = page.of.lock().await;
         let due = {
-            let n = page.now();
+            let mut n = page.now();
+            n.gone_by();
             let done = n.ended || n.is_last() || n.on_its_way() || n.here.is_some();
             !done && !super::app::within(n.read_at, Instant::now(), EVERY)
         };
@@ -729,11 +758,24 @@ impl Pages {
                 Err(Stop::Unwanted) => break,
                 Err(Stop::Now(read)) => {
                     let mut read = Some(*read);
+                    // One that was tried may be what was read before the other came.
+                    let maybe = way.tried.is_some();
                     is(&mut |n| {
                         n.is = Is::Open;
                         read.take().into_iter().for_each(|r| n.take(r));
-                        n.note = Some("Not sent: the question changed. Look at it again.".into());
+                        n.maybe = maybe;
+                        if maybe {
+                            // No line on a later question says that this one is there.
+                            n.said = None;
+                        }
+                        n.note = Some(match maybe {
+                            true => "Your answer from here may have arrived before what is there now. Look at it.".into(),
+                            false => "Not sent: the question changed. Look at it again.".into(),
+                        });
                     });
+                    if maybe {
+                        return it.answer(given, &way).map(Tell::Back);
+                    }
                     break;
                 }
                 Err(Stop::Came(Came::Taken)) => (Is::Sent, Some(0)),
