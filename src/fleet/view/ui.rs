@@ -425,7 +425,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
 }
 
 /// What a row calls `s`: an assistant by what it is for, unless its owner named it otherwise.
-fn row_name<'a>(app: &'a App, s: &'a FleetSession) -> &'a str {
+pub(super) fn row_name<'a>(app: &'a App, s: &'a FleetSession) -> &'a str {
     match app.list_of(s) {
         Some(h)
             if h.running != crate::fleet::list::Running::Off

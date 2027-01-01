@@ -2889,6 +2889,16 @@ impl App {
         else {
             return Action::None;
         };
+        // Those that wait for their owner stand above the others, whatever their order.
+        let assists = *sec == GroupKey::State(Group::Assistants);
+        if assists && self.assistant_waits(&s) != self.assistant_waits(&n) {
+            let first = if self.assistant_waits(&s) { &s } else { &n };
+            let name = super::ui::row_name(self, first);
+            let why =
+                format!("not moved: {name} waits for you, and stays above the others until then");
+            self.set_status(why, false, now);
+            return Action::None;
+        }
         if s.info.pinned {
             return self.swap_pins(s, n, now);
         }
