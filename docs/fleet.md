@@ -2513,9 +2513,10 @@ job's folder
 - The answer says what the session last ran on, when the change applies and how many tokens its
   conversation has.
 - A new effort keeps the prompt cache. Another model loses it and reads the whole conversation anew,
-  so in a long session it only pays with much work left, or after the session slept over an hour (the
-  cache is gone then anyway). A small rest is cheapest handed, its work pushed, to a new small session with a
-  short hand-over, and sessions are told so.
+  so in a long session a middle one (`sonnet`) pays only with much work left, or after the session slept over
+  an hour (the cache is gone then anyway). `haiku` pays after a few requests: right for plain waiting, merging
+  and cleaning up. Any other small rest is best handed, its work pushed, to a new small session with a short
+  hand-over, and sessions are told so ([the numbers](#when-another-model-pays)).
 
 It is refused, with the reason:
 
