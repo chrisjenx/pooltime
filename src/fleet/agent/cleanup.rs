@@ -2516,6 +2516,10 @@ mod tests {
     }
 
     fn sh_git(dir: &Path, args: &[&str]) {
+        git_says(dir, args);
+    }
+
+    fn git_says(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -2543,6 +2547,7 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     fn commit(dir: &Path, file: &str) {
@@ -5498,11 +5503,6 @@ mod tests {
             pass_with_prs(&f, &CleanupConfig::default(), &turns);
         }
         assert_eq!(turns.0.lock().unwrap().1.len(), names.len());
-    }
-
-    fn git_says(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).output();
-        String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
     }
 
     /// Whatever was done with no branch checked out, its last version is kept; what a branch
