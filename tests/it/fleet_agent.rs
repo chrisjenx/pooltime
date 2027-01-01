@@ -88,6 +88,10 @@ impl Server {
         Server::start_with(dir, port, self.settings.clone())
     }
 
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     pub(crate) fn code(&self, role: Role, name: &str) -> String {
         self.state
             .auth
