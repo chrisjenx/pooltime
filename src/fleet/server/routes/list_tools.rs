@@ -659,7 +659,9 @@ fn work(
             }
             let ask = move |l: &mut Whole| {
                 let about = ask.request.as_deref().and_then(|r| number('R', r).ok());
-                let step = about.and_then(|r| l.step_to_ask(r)).map(str::to_owned);
+                let step = about
+                    .and_then(|r| l.step_in_the_middle(r))
+                    .map(str::to_owned);
                 let n = l.ask(ask, now)?;
                 let mut said = format!("Q{n} is on their list. Say nothing of it in the chat.");
                 if let Some(s) = step.filter(|_| l.questions[&n].stage.is_none()) {
@@ -903,7 +905,7 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
     }
     match (
         l.due(n, look.now, |id| look.there.contains(id)),
-        l.step_to_ask(n),
+        l.step_to_ask(n, look.now),
     ) {
         (Some(due), _) => {
             let _ = write!(out, " · TO DO: {due}");
@@ -1631,15 +1633,18 @@ mod tests {
     /// One that can't pass the step says so, as they would be asked again after it.
     #[tokio::test]
     async fn a_question_without_the_stage_says_what_it_leaves_open() {
-        for middle in [true, false] {
+        for (middle, known) in [(true, true), (true, false), (false, true)] {
             let rig = Rig::new().await;
             rig.finish_one().await;
-            if middle {
-                rig.change(|l| {
+            rig.change(|l| {
+                let r = l.requests.get_mut(&1).unwrap();
+                if middle {
+                    r.passed.remove("live");
                     l.about.stages.swap(2, 3);
-                    l.requests.get_mut(&1).unwrap().passed.remove("live");
-                });
-            }
+                }
+                // Also before it said where to look.
+                r.live = r.live.take().filter(|_| known);
+            });
             let ask = json!({"text": "Also in blue?", "kind": "look", "request": "R1", "areas": {},
                 "options": [{"label": "Yes"}, {"label": "No"}]});
             let said = rig.tool("list_ask", ask).await.unwrap();

@@ -81,7 +81,15 @@ pub fn standing(
     let session = |w: &Who| {
         let all = snap.sessions.iter().chain(&snap.offline_sessions);
         match all.into_iter().find(|s| s.info.is(&w.id)) {
-            Some(s) => of(s, now),
+            Some(s) => {
+                // No machine says since when. A restart of this server forgets what it saw, not what it told.
+                let asks = covers::for_assistant(&s.info).then(|| {
+                    let told = known.told.get(&format!("waits:{}", w.id)).map(|t| t.at);
+                    let seen = state.registry().asks_since(&s.info.session_id);
+                    told.into_iter().chain(seen).min()
+                });
+                of(s, asks.flatten(), now)
+            }
             None => Session {
                 name: says(&w.name),
                 life: unlisted(state, &w.id, known.last_on.get(&w.id)),
@@ -164,17 +172,17 @@ fn unlisted(state: &FleetState, id: &str, machine: Option<&String>) -> Life {
     }
 }
 
-/// What `s` is at.
-pub fn of(s: &FleetSession, now: u64) -> Session {
+/// What `s` is at, which has asked its assistant something since `asks`.
+pub fn of(s: &FleetSession, asks: Option<u64>, now: u64) -> Session {
     let i = &s.info;
     Session {
         name: says(&i.name),
-        life: life(s, now),
+        life: life(s, asks, now),
         says: i.detail.as_deref().map(says).filter(|d| !d.is_empty()),
     }
 }
 
-fn life(s: &FleetSession, now: u64) -> Life {
+fn life(s: &FleetSession, asks: Option<u64>, now: u64) -> Life {
     let i = &s.info;
     let past = |at: u64| now.saturating_sub(at);
     if i.moving.is_some() {
@@ -202,7 +210,7 @@ fn life(s: &FleetSession, now: u64) -> Life {
         return match &i.with {
             Some(_) => Life::Waits(Some("an answer that another session gets".into()), None),
             // The assistant was told meanwhile.
-            None if covers::for_assistant(i) => match since.or(i.finished_at) {
+            None if covers::for_assistant(i) => match asks {
                 Some(at) if past(at) >= IDLE => Life::Still(Why::Idle, Some(at)),
                 _ => Life::Waits(Some("an answer from the assistant".into()), None),
             },

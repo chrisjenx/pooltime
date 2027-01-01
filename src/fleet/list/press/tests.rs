@@ -329,7 +329,7 @@ fn a_press_is_to_each_thing_that_it_passes() {
     }
     for n in [2, 3] {
         // The one that waits its turn is to be asked about no less.
-        assert_eq!(l.step_to_ask(3), Some("you look"));
+        assert_eq!(l.step_to_ask(3, 30), Some("you look"));
         let due = l.due(3, 10, |_| true).map(|d| d.why);
         assert_eq!(due, Some(crate::fleet::list::steps::Why::Step));
         let p = l.press(1).unwrap();
@@ -505,7 +505,10 @@ fn a_question_about_their_step_takes_the_place_of_the_press() {
     assert_eq!(why(&l), Some(crate::fleet::list::steps::Why::Step));
     let shown = l.press(1).unwrap().shown();
     l.ask(ask.clone(), 10).unwrap();
-    assert_eq!((l.press(1), why(&l), l.step_to_ask(1)), (None, None, None));
+    assert_eq!(
+        (l.press(1), why(&l), l.step_to_ask(1, 30)),
+        (None, None, None)
+    );
     assert!(!l.say_fine(1, &shown, 11), "a press that was on its way");
     // Nor is there a second question about it, in other words.
     let mut again = ask.clone();
@@ -517,7 +520,7 @@ fn a_question_about_their_step_takes_the_place_of_the_press() {
     yes.answer(1, Some(1), None, PRESSED, 12).unwrap();
     assert_eq!(yes.press(1), None);
     yes.tell(13);
-    assert_eq!((yes.press(1), yes.step_to_ask(1)), (None, None));
+    assert_eq!((yes.press(1), yes.step_to_ask(1, 30)), (None, None));
     assert_eq!(yes.stage(1).unwrap().name, "live");
 
     // So does a no, until something came of it.
@@ -525,9 +528,9 @@ fn a_question_about_their_step_takes_the_place_of_the_press() {
     no.answer(1, Some(2), None, PRESSED, 12).unwrap();
     assert_eq!(no.press(1), None);
     no.tell(13);
-    assert_eq!((no.press(1), no.step_to_ask(1)), (None, None));
+    assert_eq!((no.press(1), no.step_to_ask(1, 30)), (None, None));
     set(&mut no, 1, json!({"live": "new pictures"}), 14).unwrap();
-    assert_eq!(no.step_to_ask(1), Some("you look"));
+    assert_eq!(no.step_to_ask(1, 30), Some("you look"));
 
     // Taken back unanswered, the press is there again.
     l.settle("Q1", "asked too early", 12).unwrap();
@@ -547,7 +550,7 @@ fn what_they_just_pressed_is_not_asked() {
     let was = l.clone();
     for (ask, now) in [(&ask, 21), (&other, 21), (&part, 21), (&ask, 20 + GRACE)] {
         let why = l.ask(ask.clone(), now).unwrap_err();
-        assert!(why.contains("list_show in a minute"), "{why}");
+        assert!(why.contains("without `request`, in a minute"), "{why}");
     }
     assert_eq!(l, was);
 
@@ -559,15 +562,101 @@ fn what_they_just_pressed_is_not_asked() {
 
     // Once it was told, the assistant knows that the step is over.
     l.tell(20 + GRACE);
-    assert_eq!(l.step_to_ask(1), None);
+    assert_eq!(l.step_to_ask(1, 30), None);
     l.ask(other, 21 + GRACE).unwrap();
 
     // One that their press closed is not asked about either.
     let mut l = list(true);
     request(&mut l, 1, finished());
-    assert_eq!((l.step_to_ask(1), l.due(1, 10, |_| true)), (None, None));
+    assert_eq!((l.step_to_ask(1, 30), l.due(1, 10, |_| true)), (None, None));
     assert!(press(&mut l, 1, 20));
     let mut may_i = ask;
     (may_i.stage, may_i.yes) = (None, None);
     assert!(l.ask(may_i, 21).unwrap_err().contains("in a minute"));
+}
+
+/// Their no on the page is an answer to the step as much as their yes.
+#[test]
+fn what_is_missing_answers_the_question_too() {
+    for (middle, stage) in [(true, "you look"), (false, "you look")] {
+        let (mut l, ask) = at_their_look();
+        if !middle {
+            l.about.stages.swap(2, 3);
+            request(&mut l, 1, finished());
+        }
+        // First the word: nothing is asked before it was sorted.
+        let mut first = l.clone();
+        let m = says_missing(&mut first, 1, 20);
+        let mut other = ask.clone();
+        (other.stage, other.yes) = (None, None);
+        for ask in [&ask, &other] {
+            let why = first.ask(ask.clone(), 21).unwrap_err();
+            assert!(why.contains(&format!("(M{m}): sort that first")), "{why}");
+        }
+        first.messages.get_mut(&m).unwrap().sorted_at = Some(22);
+        first.ask(ask.clone(), 23).unwrap();
+
+        // First the question: it is settled with that, and one about something else stays.
+        let mut colour = other.clone();
+        colour.text = "Which colour?".into();
+        l.ask(ask, 10).unwrap();
+        l.ask(colour, 10).unwrap();
+        says_missing(&mut l, 1, 20);
+        assert!(!l.questions[&1].open() && l.questions[&1].settled.is_some());
+        assert!(l.questions[&2].open());
+        assert!(l.still_no(1, stage));
+    }
+}
+
+#[test]
+fn a_question_about_one_part_leaves_the_other_to_be_asked() {
+    let (mut l, ask) = at_their_look();
+    request(&mut l, 1, json!({"begun_at": null}));
+    for n in [2, 3] {
+        request(
+            &mut l,
+            n,
+            json!({"parent": 1, "passed": {"building": built(5)}}),
+        );
+        set(&mut l, n, json!({"live": "pictures"}), 7).unwrap();
+    }
+    let of = |r: &str, text: &str| {
+        let mut a = ask.clone();
+        (a.request, a.text) = (Some(r.into()), text.into());
+        a
+    };
+    let why = |l: &Whole, n| l.due(n, 10, |_| true).map(|d| d.why);
+    l.ask(of("R2", "The first?"), 10).unwrap();
+    assert_eq!(
+        (l.press(1), l.step_to_ask(2, 10), why(&l, 2)),
+        (None, None, None)
+    );
+    assert_eq!(l.step_to_ask(3, 10), Some("you look"));
+    assert_eq!(why(&l, 3), Some(crate::fleet::list::steps::Why::Step));
+    l.ask(of("R3", "The second?"), 11).unwrap();
+    // Nor the whole while a part of it is asked about, or the other way round.
+    let twice = l.ask(of("R1", "All of it?"), 12).unwrap_err();
+    assert!(twice.contains("Q1 asks them"), "{twice}");
+    for q in ["Q1", "Q2"] {
+        l.settle(q, "as one", 13).unwrap();
+    }
+    l.ask(of("R1", "All of it?"), 14).unwrap();
+    assert!(l.ask(of("R2", "The first?"), 15).is_err());
+    assert_eq!((l.step_to_ask(2, 15), why(&l, 2)), (None, None));
+}
+
+#[test]
+fn what_is_announced_about_their_step_is_not_asked_as_well() {
+    let (mut l, ask) = at_their_look();
+    let d = json!({"what": "Take it", "why": "x", "areas": {}, "request": 1, "stage": "you look",
+        "at": 8, "not_before": 100});
+    l.decisions.insert(1, serde_json::from_value(d).unwrap());
+    assert_eq!(l.step_to_ask(1, 10), None);
+    assert!(l
+        .ask(ask.clone(), 10)
+        .unwrap_err()
+        .contains("D1 is announced"));
+    l.call_off("D1", "no", 11).unwrap();
+    assert_eq!(l.step_to_ask(1, 12), Some("you look"));
+    l.ask(ask, 12).unwrap();
 }

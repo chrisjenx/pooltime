@@ -470,7 +470,8 @@ pub fn states(app: &App, read: &Read, now: u64) -> BTreeMap<u64, Stood> {
     }
     let all = || app.snap.sessions.iter().chain(&app.snap.offline_sessions);
     let look = |w: &Who| match all().find(|s| s.info.is(&w.id)) {
-        Some(s) => lives::of(s, now),
+        // Since when it asks its assistant something only its server knows.
+        Some(s) => lives::of(s, None, now),
         None => Session {
             name: w.name.clone(),
             life: Life::Still(Why::Gone, None),

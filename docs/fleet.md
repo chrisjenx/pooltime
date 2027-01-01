@@ -3592,8 +3592,8 @@ The first that fits counts:
 - **`stuck` begins** about when the assistant is told too: after 20 minutes without a sign of life, or 5 after it was told that its session ended. What the assistant has to do
   itself gets an hour first, and is `waiting` for it until then: to take up what you said, a request that nobody is on, or a next step whose time has come (at night until the morning).
 - `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
-- **You are asked once.** After your press the assistant can't ask about that request until it was told of the press, and there is no second question about a step
-  while one is open.
+- **You are asked once.** After your press, or your word on what is missing, the assistant can't ask about that request until it knows of it, and there is no second question about a step
+  while one is open or your answer to it unread. What you say is missing also settles an open question about that step.
 
 ### The page of a list
 
@@ -3903,14 +3903,14 @@ to views and the app with each session (`job`), unless the list is off. The assi
 - stands among your own sessions, not tagged automated, though you never wrote in it. That is only said in its first day, of a session
   of the list's project that is newer than the list and whose machine sends what you write. One whose tag you took off is left alone.
 
-**Following up.** Each open request has a session on it, a question to you, a press of yours on the page, or a next step: what it waits for in words (`for`), what comes then (`what`), and when it is looked at
+**Following up.** Each open request has a session on it, a question to you, your press to close it, or a next step: what it waits for in words (`for`), what comes then (`what`), and when it is looked at
 again or what it waits for: another request, a pull request or issue on GitHub, or the project's next release. The assistant is told of a request, and started for it, when
 
 - that time has come, or what it waited for is closed or out; so is it of a decision it announced, once the 24 hours for your no are over;
 - nobody is on it and it has no next step, an hour after a session was first on it, a stage passed or you answered about it. A machine that has been away for a day
   counts as nobody, and so does a session that ended a week ago and still says what it waits for, or whose process ended at a question;
-- all of its stages passed and it is still open, or it stands at a stage of yours with more after it, and no question asks you, nor did the assistant say where to look: after an hour too, the latter after a
-  day while a session is on it;
+- all of its stages passed and it is still open, or it stands at a stage of yours with more after it, and no question asks you, whether you can press it on the page or not: after an hour too,
+  but after a day while a session is on it and the assistant didn't say where to look;
 - its session has other requests too, and nothing was noted on it for a day.
 
 It is told again, as below, until the request has one of the three. Saying anew how it stands isn't enough, but for the last of these. What is due goes together, at

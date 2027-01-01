@@ -843,12 +843,8 @@ impl Whole {
         }
         if let Some(r) = a.request.as_deref().and_then(some) {
             let n = self.request(r)?;
-            // They may have answered it with that, and can still take it back.
-            if self.just_pressed(n) {
-                return refuse(format!(
-                    "nothing was asked: the owner is at R{n} on their page just now. Look with \
-                     list_show in a minute, and ask then only what is still open"
-                ));
+            if let Some(why) = self.just_answered(n) {
+                return refuse(format!("nothing was asked: {why}"));
             }
         }
         let request = match a.request.as_deref().and_then(some) {
@@ -868,19 +864,9 @@ impl Whole {
                 "`stage` and `yes` go together, with `request`: the option `yes` passes that stage",
             ),
         };
-        // They are asked once: not again beside the first, nor before it was read what they said to that.
-        let same = |q: &Question| q.request == request && q.stage == stage;
-        let mut before = self
-            .questions
-            .iter()
-            .filter(|(_, q)| stage.is_some() && same(q));
-        if let Some((q, x)) = before.find(|(_, q)| q.open() || q.unread()) {
-            return refuse(match x.open() {
-                true => format!(
-                    "Q{q} asks them about that stage already: take it back first (list_settle)"
-                ),
-                false => format!("they answered Q{q} about that stage: read it with list_show"),
-            });
+        let about = request.zip(stage.as_deref());
+        if let Some(why) = about.and_then(|(r, s)| self.asked_already(r, s, now)) {
+            return refuse(why);
         }
         many("pictures", &a.pictures)?;
         if a.pictures.iter().any(|p| !p.path.starts_with(['/', '~'])) {
@@ -1309,7 +1295,10 @@ impl Whole {
             if self.closes_with(n, &s.name) {
                 return None;
             }
-            if self.step_to_ask(n).is_some() {
+            if self.unread(n).is_none() && self.asked_already(n, &s.name, now).is_some() {
+                return None;
+            }
+            if self.step_to_ask(n, now).is_some() {
                 let text = format!(
                     "it is at {:?}, the owner's, and no question asks them: list_ask, with `request`, \
                      `stage` and `yes`",
