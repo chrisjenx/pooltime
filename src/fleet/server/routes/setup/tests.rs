@@ -823,10 +823,13 @@ async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
     assert_eq!((tagged(), pushed()), (false, 1));
     rig.turn(&id, "on").await;
     assert_eq!((tagged(), pushed()), (true, 0));
+    // Its page has what its session asks, so its row says so too.
+    assert_eq!(in_short().await["asks"]["open"], 1);
+    is(SessionState::Working);
     assert_eq!(in_short().await["asks"]["open"], 0);
     let ask = json!({"text": "Which first?", "options": [{"label": "The coupon"}, {"label": "The cart"}], "pick": 1, "why": "it loses money", "kind": "order", "areas": {}});
     rig.tool(&s, false, "list_ask", ask).await.unwrap();
-    let asks = json!({"open": 1, "first": "Which first?"});
+    let asks = json!({"open": 1, "changes": 0, "first": "Which first?"});
     assert_eq!(in_short().await["asks"], asks);
     rig.turn(&id, "off").await;
     assert!(!tagged());

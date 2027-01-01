@@ -14,9 +14,10 @@ use super::{authorize, setup, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Area, Level, Said};
+use crate::fleet::list::open::{Kind, Open};
 use crate::fleet::list::takeover::Files;
 use crate::fleet::list::work::number;
-use crate::fleet::list::{About, Message, Question, Running, Source, Whole, MAX_TEXT};
+use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project, FleetSession, SessionState};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{runs_on, Head, ListError, ListStore, Wish};
@@ -178,6 +179,17 @@ fn area(list: &Whole, a: Area) -> Value {
     })
 }
 
+/// What of `list` waits for the owner, as its assistant's row says it: how many questions are `open`, how
+/// many `changes`, and the `first`. Not what a session of their own asks: that has a row itself.
+fn asks(head: &Head, list: &Whole, here: &[FleetSession]) -> Value {
+    let mut all = list.open(&head.profile, &head.project, here);
+    all.retain(|o| !o.stands_itself);
+    let (questions, changes): (Vec<&Open>, Vec<&Open>) =
+        all.iter().partition(|o| o.kind == Kind::Question);
+    let first = questions.first().or(changes.first()).map(|o| &o.text);
+    json!({ "open": questions.len(), "changes": changes.len(), "first": first })
+}
+
 /// `GET /fleet/v1/lists`: which lists there are.
 pub(super) async fn all(
     State(state): State<Shared>,
@@ -195,12 +207,14 @@ pub(super) async fn all(
     })
     .await?;
     let now = now_ms();
+    let snap = state.snapshot();
     let here: HashSet<String> = {
-        let snap = state.snapshot();
-        let ids = snap.sessions.into_iter().chain(snap.offline_sessions);
-        let ids = ids.map(|s| s.info.session_id);
+        let ids = snap.sessions.iter().chain(&snap.offline_sessions);
+        let ids = ids.map(|s| &s.info.session_id);
         let reg = state.registry();
-        ids.filter(|id| reg.automated(id).is_some()).collect()
+        ids.filter(|id| reg.automated(id).is_some())
+            .cloned()
+            .collect()
     };
     let one = |(head, about, whole): (Head, About, Option<Whole>)| {
         let mut v = json!(head);
@@ -211,8 +225,7 @@ pub(super) async fn all(
             let mut its: Vec<&String> = its.intersection(&here).collect();
             its.sort();
             v["sessions"] = json!(its);
-            let open: Vec<&Question> = whole.questions.values().filter(|q| q.open()).collect();
-            v["asks"] = json!({ "open": open.len(), "first": open.first().map(|q| &q.text) });
+            v["asks"] = asks(&head, &whole, &snap.sessions);
         }
         if let Some(setup) = setup::in_short(&state, &head, &about, now) {
             v["setup"] = setup;

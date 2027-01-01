@@ -517,7 +517,7 @@ pub fn counts_for(
     for s in snap
         .sessions
         .iter()
-        .filter(|s| s.offline_since.is_none() && profile.matches(&s.info))
+        .filter(|s| (s.offline_since.is_none() || waits(s)) && profile.matches(&s.info))
     {
         if group_of(&s.info) == Group::Automated {
             c.automated += 1;

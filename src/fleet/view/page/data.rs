@@ -13,6 +13,7 @@ use super::super::model::{needs_owner, plain, row_age, summary};
 use super::{Key, Row};
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Area, Decision, Level};
+use crate::fleet::list::open::short;
 use crate::fleet::list::setup::Looked;
 pub use crate::fleet::list::stands::Place;
 use crate::fleet::list::work::number;
@@ -35,14 +36,30 @@ pub struct Head {
     /// The sessions that it started and that are still its own, while it works or is paused. `None` from a
     /// server that doesn't say so.
     pub sessions: Option<Vec<String>>,
-    /// How many questions of its list are open, and the first of them.
-    pub asks: (u64, String),
+    /// What of its list waits for them.
+    pub asks: Waits,
+}
+
+/// What waits for the owner, as the server counts it ([`Whole::open`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Waits {
+    pub questions: u64,
+    /// Changes of how the assistant works, for them to approve.
+    pub changes: u64,
+    /// What the first one is.
+    pub first: String,
+}
+
+impl Waits {
+    pub fn any(&self) -> bool {
+        self.questions + self.changes > 0
+    }
 }
 
 impl Head {
-    /// It can't go on without them: its page waits for their yes, or a question of its list for an answer.
+    /// It can't go on without them: its page waits for their yes, or something of its list for them.
     pub fn waits(&self) -> bool {
-        self.is_ready() || (self.running == Running::On && self.asks.0 > 0)
+        self.is_ready() || (self.running == Running::On && self.asks.any())
     }
 
     /// Its page waits for their yes.
@@ -121,10 +138,11 @@ pub fn heads(v: &Value) -> Vec<Head> {
             running: Running::deserialize(&v["about"]["running"]).unwrap_or_default(),
             setup: short(&v["setup"]),
             sessions: Option::deserialize(&v["sessions"]).unwrap_or_default(),
-            asks: (
-                v["asks"]["open"].as_u64().unwrap_or(0),
-                seen(&v["asks"]["first"]),
-            ),
+            asks: Waits {
+                questions: v["asks"]["open"].as_u64().unwrap_or(0),
+                changes: v["asks"]["changes"].as_u64().unwrap_or(0),
+                first: seen(&v["asks"]["first"]),
+            },
         })
     };
     let all = v["lists"].as_array();
@@ -207,12 +225,7 @@ impl Read {
 
     /// A session's name without the project's before it (`Shop: cart`).
     pub fn short(&self, name: &str) -> String {
-        let name = plain(name);
-        let title = self.title();
-        let rest = name
-            .split_once(':')
-            .filter(|(p, rest)| p.trim().eq_ignore_ascii_case(&title) && !rest.trim().is_empty());
-        rest.map_or(name.clone(), |(_, rest)| rest.trim().to_owned())
+        short(&self.whole.about.title, name)
     }
 }
 
@@ -261,19 +274,8 @@ pub fn assistant<'a>(app: &'a App, read: &Read) -> Option<&'a FleetSession> {
 
 /// The sessions of the list's project, and those on what is open, without the assistant.
 pub fn sessions<'a>(app: &'a App, read: &Read) -> Vec<&'a FleetSession> {
-    let on = |s: &FleetSession| {
-        let open = read
-            .whole
-            .requests
-            .values()
-            .filter(|r| r.closed_at.is_none());
-        open.flat_map(|r| &r.who).any(|w| s.info.is(&w.id))
-    };
     let its = |s: &&FleetSession| {
-        let here = !read.project.is_empty() && s.info.project == read.project;
-        s.info.profile.as_deref() == Some(read.profile.as_str())
-            && (here || on(s))
-            && !(read.whole.about.assistant.as_deref()).is_some_and(|a| s.info.is(a))
+        (read.whole).has_session(&read.profile, &read.project, &s.info)
             && !app.pending.removed.contains_key(&s.info.session_id)
     };
     app.snap.sessions.iter().filter(its).collect()

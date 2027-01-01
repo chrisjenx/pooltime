@@ -253,11 +253,14 @@ fn tail(text: &str, width: usize) -> String {
 /// questions there, elsewhere led by what it is, in amber.
 fn flag_text(app: &App, s: &FleetSession, width: usize) -> Option<(String, Style)> {
     use super::model::{fit_what, needs_input, plain, row_group, still_working, STILL_WORKING};
+    use crate::fleet::list::Running;
     let flag = s.info.needs_you.as_ref()?;
     if app.dismissed(s).is_some() {
         return Some((DISMISSED.to_owned(), grey()));
     }
-    let said = app.mode == ViewMode::State && row_group(s) == Group::NeedsInput;
+    // Above an assistant stands only what it is.
+    let assists = app.list_of(s).is_some_and(|h| h.running != Running::Off);
+    let said = app.mode == ViewMode::State && !assists && row_group(s) == Group::NeedsInput;
     let (lead, style) = if said {
         ("", grey())
     } else {
@@ -479,10 +482,24 @@ impl Its {
     }
 }
 
-/// The questions of its list that are open: how many, and the first.
-fn questions((n, first): &(u64, String)) -> String {
-    let of = if *n == 1 { "" } else { "s" };
-    format!("{n} question{of} · {first}")
+/// What of its list waits for its owner: how much, and the first.
+fn waits_for(w: &super::page::Waits) -> String {
+    let of = |n: u64, one: &str, more: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {more}")),
+    };
+    let all = [
+        of(w.questions, "question", "questions"),
+        of(w.changes, "change to approve", "changes to approve"),
+        Some(w.first.clone()).filter(|f| !f.is_empty()),
+    ];
+    all.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+/// It has a flag up, and waits for no answer.
+fn flag_alone(s: &FleetSession) -> bool {
+    s.info.needs_you.is_some() && !super::model::needs_input(&s.info)
 }
 
 /// How it is with the assistant `s`, in `room` columns; `None`: as its session says itself.
@@ -503,20 +520,29 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
                     let why = super::model::offline_words(&s.machine, &app.snap, local);
                     format!("paused · {why}")
                 }
-                (0, _) => app.sessions_say(h).unwrap_or_default(),
-                asks => format!("paused · {}", questions(asks)),
+                asks if asks.any() => format!("paused · {}", waits_for(asks)),
+                _ => app.sessions_say(h).unwrap_or_default(),
             };
             Some(Its::rest(says).sign('‖', grey()))
         }
         Running::On if away => {
             let why = super::model::offline_words(&s.machine, &app.snap, app.local_machine());
-            Some(Its::lead(format!("{why}."), amber, " Waits for it").sign('!', amber))
+            let its = match h.asks.any() {
+                true => Its::lead(format!("{why}. {}", waits_for(&h.asks)), amber, ""),
+                false => Its::lead(format!("{why}."), amber, " Waits for it"),
+            };
+            Some(its.sign('!', amber))
         }
-        // What it needs itself comes first.
-        Running::On if super::model::needs_owner(&s.info) || s.info.moving.is_some() => None,
+        Running::On if s.info.moving.is_some() => None,
+        // A flag of its own says by itself what it needs, and counts as one.
+        Running::On if flag_alone(s) && h.asks.questions + h.asks.changes < 2 => None,
+        // With what it needs itself. What they can do comes first, also where its session is over.
+        Running::On if h.asks.any() => {
+            Some(Its::lead(waits_for(&h.asks), amber, "").sign('✻', amber))
+        }
+        Running::On if super::model::needs_owner(&s.info) => None,
         // It answers to nothing any more, whatever its sessions do.
         Running::On if matches!(s.info.state, SessionState::Failed | SessionState::Stopped) => None,
-        Running::On if h.asks.0 > 0 => Some(Its::rest(questions(&h.asks)).sign('✻', amber)),
         Running::On => match app.pool.as_ref().map(|p| &p.runway) {
             Some(super::pool::Runway::Out { until }) => {
                 let until = until.as_ref().map(|u| format!(" until {u}"));
