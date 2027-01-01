@@ -954,6 +954,10 @@ fn tty_name(fd: &OwnedFd) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
 
+/// How long after a child has ended its process group is still ended with it. Later the number may be
+/// another group's.
+const GROUP_IS_OURS: Duration = Duration::from_secs(10);
+
 /// How many of a child's outputs have bytes that wait for the client to take them.
 #[derive(Clone, Default)]
 struct Giving(Arc<std::sync::atomic::AtomicUsize>);
@@ -1156,6 +1160,7 @@ impl Started {
             return None;
         };
         // The child has ended: what it wrote last still goes out, as fast as the client takes it.
+        let ended = std::time::Instant::now();
         let drain = async {
             for o in outputs.iter_mut() {
                 let _ = o.await;
@@ -1169,19 +1174,20 @@ impl Started {
             }
         };
         let all = tokio::select! {
+            biased;
             () = drain => true,
             () = giving.idle() => false,
             // Nobody is there to take it.
             () = left => false,
             _ = gone.changed() => false,
         };
-        if !all {
+        if !all && ended.elapsed() < GROUP_IS_OURS {
             // Something it started still holds its output: end the rest of its group.
             // SAFETY: plain kill of the group the child led (it may live on in its members).
             unsafe { libc::kill(-guard.pid, libc::SIGKILL) };
-            for o in &outputs {
-                o.abort();
-            }
+        }
+        for o in &outputs {
+            o.abort();
         }
         if let Some(f) = feeder {
             f.abort();
@@ -1508,8 +1514,7 @@ mod tests {
         assert_eq!((got, code), (400_000, Some(0)));
     }
 
-    /// What the command left running holds its output: the end of the command is the end all the same. And
-    /// a client that goes away meanwhile isn't waited for.
+    /// What the command left running holds its output: the end of the command is the end all the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn what_a_command_left_running_holds_nothing_up() {
         let d = tempfile::tempdir().unwrap();

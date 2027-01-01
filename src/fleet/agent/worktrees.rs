@@ -1705,6 +1705,9 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&build).unwrap();
         std::fs::write(build.join("a.o"), "x").unwrap();
         std::fs::write(wt.join("home screen.png"), "x").unwrap();
+        std::fs::write(wt.join("My App/app.txt"), "x").unwrap();
+        g(&wt, &["add", "."]);
+        g(&wt, &["commit", "-qm", "app"]);
         let why = || {
             let now = status(&wt).unwrap();
             assert!(now.contains("\"home screen.png\""), "{now}");
@@ -1713,6 +1716,12 @@ pub(crate) mod tests {
             (local, held)
         };
         assert_eq!(why(), (false, None));
+        // Neither does one that isn't ignored, and it goes with the worktree.
+        std::fs::write(wt.join("My App/.DS_Store"), "x").unwrap();
+        assert_eq!(why(), (false, None));
+        let left = leftover::find(&wt, &wt).unwrap();
+        leftover::remove(&left).unwrap();
+        assert!(!wt.join("My App/.DS_Store").exists());
         std::fs::write(build.join(".env"), "KEY=abc").unwrap();
         assert_eq!(why(), (false, Some(IGNORED_HOLDS)));
         std::fs::remove_file(build.join(".env")).unwrap();

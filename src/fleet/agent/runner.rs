@@ -7441,6 +7441,8 @@ esac
             assert_eq!(relay.send(req.clone()).await, Err(RelayError::Timeout));
             assert!(last_relay_error(&dir.path().join("peers-error.json"))
                 .is_some_and(|e| e.error == "timed out"));
+            let twice = RelayError::Refused("refused: unknown format".into());
+            assert_eq!(twice.to_string(), "refused: unknown format");
 
             let port = crate::test_ports::reserve();
             let gone = HttpRelay::new(

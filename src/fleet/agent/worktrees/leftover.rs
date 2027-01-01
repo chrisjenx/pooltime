@@ -85,7 +85,9 @@ pub(super) fn find(wt: &Path, main: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if uncommitted(wt, main, &status, &mut budget) {
         bail!("uncommitted changes");
     }
-    let untracked = status.lines().filter_map(|l| l.strip_prefix("?? "));
+    let untracked = status
+        .lines()
+        .filter_map(|l| super::plain(l.strip_prefix("?? ")?));
     Ok(untracked
         .map(|p| wt.join(p.trim_end_matches('/')))
         .collect())
