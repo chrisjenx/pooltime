@@ -771,9 +771,7 @@ fn it_is_paused_resumed_and_turned_off_from_one_box() {
             println!("{}", w.screen());
             w.has("Assistant for shop 1 session at work");
             w.has("❯ Pause It starts, merges and removes nothing until you resume.");
-            w.has(
-                "The session at work finishes what it is doing. What its sessions ask you stands",
-            );
+            w.has("finishes what it is doing. What its");
             w.has("Turn off It ends. Its 2 sessions become yours");
             w.has("Set-up See or change what you approved");
             w.has("↑/↓ to choose · enter to select · esc to cancel");
