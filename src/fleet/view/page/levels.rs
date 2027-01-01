@@ -12,7 +12,7 @@ use super::super::input::Input;
 use super::data::Read;
 use super::rows::Row;
 use super::script;
-use super::{Behind, Do, Held, HeldState, Key, Open, Page, Send, Spot, TOO_SOON};
+use super::{Behind, Do, Held, HeldState, Key, Open, Page, Send, Spot, GIVE_UP, TOO_SOON};
 use crate::fleet::list::levels::{Area, Change, Decision, Level, Said, What};
 
 /// What a change can be answered with, before the owner's own words.
@@ -218,6 +218,14 @@ impl Page {
         if self.behind.is_some() {
             return;
         }
+        if self.read.is_none() {
+            // What opens with the list would be hidden behind it.
+            self.to_itself = true;
+            return;
+        }
+        if self.find.is_some() {
+            self.found_nothing();
+        }
         let areas = self.read.as_ref().is_some_and(|r| !r.offered.is_empty());
         let first = if areas {
             Spot::Area(Area::Merge)
@@ -236,6 +244,11 @@ impl Page {
         self.view.loose.set(false);
     }
 
+    /// Whether the list waits, as it was, behind the assistant's own page, with what was open there.
+    pub(super) fn behind_mut(&mut self) -> Option<(&mut Option<Open>, &mut Spot)> {
+        self.behind.as_mut().map(|b| (&mut b.open, &mut b.at))
+    }
+
     /// Back to the list, as it was before.
     pub(super) fn leave_behind(&mut self) {
         let Some(b) = self.behind.take() else {
@@ -244,8 +257,12 @@ impl Page {
         self.open = b.open;
         self.undoing = None;
         self.at = match self.still(b.at) {
-            // Nothing is answered by an `enter` that was meant for the other page.
+            // Nothing is answered by an `enter` that was meant for the other page, and what it asked before
+            // it does something isn't asked any more.
             Spot::Choice(k, _) => Spot::Question(k),
+            Spot::DropYes(n) | Spot::DropNo(n) => Spot::Drop(n),
+            Spot::UndoYes(n) | Spot::UndoNo(n) | Spot::Again(n, _) => Spot::Decision(n),
+            Spot::Back(n) => Spot::Question(Key::Change(n)),
             at => at,
         };
         self.view.top.set(b.top);
@@ -272,7 +289,7 @@ impl Page {
             return;
         };
         let is = read.whole.level(a);
-        (b.area, self.level_was) = (Some(a), is);
+        (b.area, b.step, self.level_was) = (Some(a), None, is);
         self.open = Some(Open::Levels(a));
         (self.undoing, self.came_up) = (None, Some(now));
         self.at = match read.does(a, is) {
@@ -288,9 +305,14 @@ impl Page {
         };
         (self.open, self.undoing) = (None, None);
         self.at = Spot::Area(a);
-        if say {
+        if say && !self.sets(a) {
             self.note(format!("Nothing changed: {}.", self.stays(a)), now);
         }
+    }
+
+    /// Whether a change of `a` is on its way.
+    pub(super) fn sets(&self, a: Area) -> bool {
+        self.setting.as_ref().is_some_and(|s| s.area == a)
     }
 
     /// `Releases stays at “ask about some”`
@@ -314,17 +336,35 @@ impl Page {
 
     /// The level they set is so: the bottom line says what that means.
     pub(super) fn is_set(&mut self, now: Instant) {
-        let Some((a, l)) = self.setting else { return };
-        if self.read.as_ref().is_none_or(|r| r.whole.level(a) != l) {
+        let Some((s, read)) = self.setting.as_ref().zip(self.read.as_ref()) else {
+            return;
+        };
+        let (a, l) = (s.area, s.level);
+        // Another limit is no other level.
+        let same = a == Area::Money && read.whole.moved(a).map(|m| m.at) == s.moved_at;
+        if read.whole.level(a) != l || same {
             return;
         }
-        self.setting = None;
-        let says = match self.what_now(a, l) {
-            Some(t) => format!("Set: from now on {t}."),
-            None => format!("Set: {} is at “{}” now.", a.name(), l.name()),
+        let limit = read.whole.limit().filter(|_| a == Area::Money);
+        let says = match (limit, self.what_now(a, l)) {
+            (Some(most), _) => {
+                format!("Set: from now on it spends up to {most} in 30 days without asking you.")
+            }
+            (_, Some(t)) => format!("Set: from now on {t}."),
+            (_, None) => format!("Set: {} is at “{}” now.", a.name(), l.name()),
         };
+        self.setting = None;
         self.note(says, now);
     }
+}
+
+/// A level that was set here and isn't on the list yet.
+pub(super) struct Setting {
+    area: Area,
+    level: Level,
+    /// When the area was last changed before that.
+    moved_at: Option<u64>,
+    at: Instant,
 }
 
 impl App {
@@ -446,9 +486,16 @@ impl App {
             return Action::None;
         };
         let from = self.lists.page.as_ref().map_or(Level::Ask, |p| p.level_was);
+        let moved_at = read.whole.moved(area).map(|m| m.at);
         let does = read.does(area, level).map(|o| o.does.clone());
         let p = self.page();
         let money = (area, level) == (Area::Money, Level::All);
+        let flies = p.setting.as_ref().filter(|s| s.area == area);
+        if let Some(s) = flies.filter(|s| within(Some(s.at), now, GIVE_UP)) {
+            let text = format!("not changed: “{}” is still on its way", s.level.name());
+            p.note(text, now);
+            return Action::None;
+        }
         if level == from && !money {
             p.fold_area(true, now);
             return Action::None;
@@ -467,7 +514,12 @@ impl App {
         } else {
             p.fold_area(false, now);
         }
-        p.setting = Some((area, level));
+        p.setting = Some(Setting {
+            area,
+            level,
+            moved_at,
+            at: now,
+        });
         p.set("levels".into(), body, "Not changed", now)
     }
 

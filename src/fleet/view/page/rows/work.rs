@@ -2,11 +2,13 @@
 //! row of one in any other part of the page, and all that stands in an opened one.
 
 use std::cmp::Reverse;
+use std::time::Duration;
 
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use super::super::super::app::within;
 use super::super::super::model::{age, plain, summary, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, GREEN, RED};
@@ -21,6 +23,8 @@ use crate::fleet::list::{By, Group, Request, Source};
 /// The columns before what an opened request says: what it is, in a word or two.
 const LABEL: usize = 13;
 const INSIDE: usize = 5;
+/// How long after the last key no request changes its place under the cursor.
+const STEADY: Duration = Duration::from_secs(20);
 
 type Spans = Vec<Span<'static>>;
 
@@ -63,8 +67,8 @@ impl Builder<'_> {
         })
     }
 
-    /// The requests that are no part of another, each with its state, in the order of their rows: as it
-    /// was when the cursor came among them.
+    /// The requests that are no part of another, each with its state, in the order of their rows. While the
+    /// cursor moves among them, those of the work stay where they were.
     pub(super) fn groups(&self) -> Vec<(u64, State)> {
         let l = &self.read.whole;
         let top = l.requests.iter().filter(|(_, r)| r.parent.is_none());
@@ -102,17 +106,27 @@ impl Builder<'_> {
             _ => false,
         };
         let mut pinned = self.page.pinned.borrow_mut();
-        if !among {
+        // For as long as they are at it: a page that is only open shows what is so.
+        if !among || !within(self.page.keyed, self.now, STEADY) {
             *pinned = None;
             return now;
         }
-        let was = pinned.get_or_insert_with(|| now.clone());
-        was.retain(|(n, _)| l.requests.contains_key(n));
-        let new: Vec<_> = (now.into_iter())
-            .filter(|(n, _)| !was.iter().any(|(w, _)| w == n))
+        // Only within the work. What begins to need them, or is over, goes there at once: else it stood
+        // in two places, or in none.
+        let stays = |s: &State| {
+            use State::{Queued, Stuck, Waiting, Working};
+            matches!(s, Stuck | Working | Waiting | Queued)
+        };
+        let was = pinned.take().unwrap_or_else(|| now.clone());
+        let is = |n: u64| now.iter().find(|(m, _)| *m == n).map(|(_, s)| *s);
+        let mut all: Vec<(u64, State)> = (was.into_iter())
+            .filter(|(n, s)| stays(s) && is(*n).is_some_and(|s| stays(&s)))
             .collect();
-        was.extend(new);
-        was.clone()
+        let new = now.iter().filter(|(n, _)| !all.iter().any(|(m, _)| m == n));
+        let new: Vec<_> = new.copied().collect();
+        all.extend(new);
+        *pinned = Some(all.clone());
+        all
     }
 
     pub(super) fn at_state(&self, state: State) -> Vec<u64> {
@@ -387,7 +401,8 @@ impl Builder<'_> {
             Some(n) if !n.is_empty() => format!("its session {n}"),
             _ => "its session".into(),
         };
-        let long = age(self.at, *at);
+        // What it waited for is forgotten: nobody knows since when.
+        let long = age(self.at, at.filter(|at| *at > 0));
         let with = |before: &str, after: &str| match long.is_empty() {
             true => String::new(),
             false => format!("{before}{long}{after}"),
@@ -534,7 +549,9 @@ impl Builder<'_> {
         }
         let about = |m: &&crate::fleet::list::Message| m.about == Some(n) && m.session.is_none();
         for m in l.messages.values().filter(about) {
-            let read = m.read_at.is_some() || m.sorted_at.is_some();
+            // A server of before doesn't say when one was read.
+            let read =
+                m.read_at.is_some() || m.sorted_at.is_some() || !data::stands_by_server(self.read);
             let state = match read {
                 true => String::new(),
                 false => "   not read by the assistant yet".into(),
@@ -612,11 +629,14 @@ impl Builder<'_> {
             self.inside("It says", all, head);
         }
         if let Some(next) = &r.next {
-            let when = data::ahead(next.look, self.at, false, None);
-            let all = vec![
-                Span::raw(plain(&next.what)),
-                small(format!("   looked at again {when}")),
-            ];
+            let when = match next.look <= self.at {
+                true => format!("was due {}", data::ago(self.at, Some(next.look))),
+                false => {
+                    let when = data::ahead(next.look, self.at, false, None);
+                    format!("looked at again {when}")
+                }
+            };
+            let all = vec![Span::raw(plain(&next.what)), small(format!("   {when}"))];
             self.inside("Then", all, head);
         }
     }

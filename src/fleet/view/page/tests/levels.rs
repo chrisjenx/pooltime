@@ -394,7 +394,7 @@ fn undoing_says_first_what_it_takes() {
     let mut p = open(&l, less(&[]).1, (104, 40));
     p.has("▸ it decided without you  2   ");
     // What they set themselves stands on its own page.
-    p.hasnt("your yes,");
+    p.hasnt("” again");
     at(&mut p, Spot::Fold(Fold::Decided));
     p.key(KeyCode::Enter);
     at(&mut p, Spot::Decision(2));

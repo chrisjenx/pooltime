@@ -143,7 +143,10 @@ impl Counted {
             (self.queued, "queued"),
         ];
         let its = all.iter().filter(|(n, _)| *n > 0);
-        its.map(|(n, what)| format!("{n} {what} · ").width()).sum()
+        let its: Vec<usize> = its.map(|(n, what)| format!("{n} {what}").width()).collect();
+        // Between what is theirs to do and the rest is more room.
+        let apart = self.answer + self.close > 0;
+        its.iter().sum::<usize>() + 3 * its.len().saturating_sub(1) + 2 * usize::from(apart)
     }
 }
 

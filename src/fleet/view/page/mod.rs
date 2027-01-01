@@ -419,7 +419,7 @@ struct Page {
     /// The level that the open levels were shown from.
     level_was: Level,
     /// The level that they set, until the list says that it is so.
-    setting: Option<(Area, Level)>,
+    setting: Option<levels::Setting>,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
     /// How reading the dialogs goes that aren't read yet.
@@ -432,6 +432,8 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// When they last did something here.
+    keyed: Option<Instant>,
     dropping: Option<u64>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
@@ -517,6 +519,7 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            keyed: None,
             dropping: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
@@ -591,6 +594,12 @@ impl Page {
         };
         of(&mut self.at);
         of(&mut self.found_from);
+        if let Some((open, at)) = self.behind_mut() {
+            of(at);
+            if *open == Some(Open::Question(was.clone())) {
+                *open = Some(Open::Question(key.clone()));
+            }
+        }
         if let Some(d) = &mut self.digit {
             of(&mut d.was);
         }
@@ -792,8 +801,9 @@ impl App {
                     (None, None) => p.trouble.is_none(),
                     (None, Some(_)) => true,
                     (Some(r), h) => {
-                        let other =
-                            |h: &Head| h.rev > r.rev || (h.mark != r.mark && h.rev == r.rev);
+                        // A head without one says nothing of how its requests stand.
+                        let stands = |h: &Head| h.mark.is_some() && h.mark != r.mark;
+                        let other = |h: &Head| h.rev > r.rev || (h.rev == r.rev && stands(h));
                         h.is_some_and(other) || p.setup_asks(now)
                     }
                 };
@@ -938,6 +948,14 @@ impl App {
             if p.open_question() == Some(&was) {
                 p.open = Some(Open::Question(key.clone()));
                 p.came_up = Some(Instant::now());
+            }
+            if let Some((open, at)) = p.behind_mut() {
+                if *open == Some(Open::Question(was.clone())) {
+                    *open = Some(Open::Question(key.clone()));
+                }
+                if *at == Spot::Question(was.clone()) {
+                    *at = Spot::Question(key.clone());
+                }
             }
             if p.at == Spot::Question(was) {
                 p.at = Spot::Question(key);

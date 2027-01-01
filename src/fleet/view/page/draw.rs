@@ -261,6 +261,7 @@ fn loading(page: &Page) -> Vec<Row> {
 pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     let view = &page.view;
     let jumped = view.jumped.take();
+    let unfolds = view.unfolds.take();
     let last = rows.len().saturating_sub(room);
     let its = |spot: &Spot| {
         let from = rows.iter().position(|r| r.spot.as_ref() == Some(spot))?;
@@ -282,7 +283,6 @@ pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     if jumped {
         top = from.saturating_sub(room / 2);
     }
-    let unfolds = view.unfolds.take();
     if !view.loose.get() {
         let show = |top: &mut usize, from: usize, to: usize| {
             if to > *top + room {
@@ -352,13 +352,19 @@ fn below(page: &Page, rows: &[Row], (top, end): (usize, usize)) -> String {
     let wide = usize::from(page.view.size.get().0) >= WIDE;
     let mut out = Vec::new();
     let open = |r: &Row| page.open.is_some() && r.spot.as_ref().and_then(open_of) == page.open;
-    if page.open_question().is_some() && rest.iter().any(open) {
+    let more = page.open_question().is_some() && rest.iter().any(open);
+    if more {
         out.push("more of this question".to_owned());
     }
+    let rest: Vec<&Row> = rest.iter().filter(|r| !(more && open(r))).collect();
     // One that is in view goes on.
-    let seen = parts(&rows[top..end]);
-    for p in parts(rest) {
-        out.push(match p == "for you" || (seen.contains(&p) && wide) {
+    let seen = parts(rows[top..end].iter());
+    let its = parts(rest.into_iter());
+    let goes_on = |p: &String| seen.contains(p) && p != "for you";
+    // With little room it names what nothing else shows, if there is any.
+    let brief = !wide && its.iter().any(|p| !goes_on(p));
+    for p in its.into_iter().filter(|p| !(brief && goes_on(p))) {
+        out.push(match p == "for you" || goes_on(&p) {
             true => format!("more {p}"),
             false => p,
         });
@@ -371,9 +377,9 @@ fn below(page: &Page, rows: &[Row], (top, end): (usize, usize)) -> String {
 }
 
 /// The parts of the page that `rows` are of, by their names.
-fn parts(rows: &[Row]) -> Vec<String> {
+fn parts<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for r in rows.iter().filter(|r| r.spot.is_some()) {
+    for r in rows.filter(|r| r.spot.is_some()) {
         let Some(name) = r.part.name() else { continue };
         if out.last().is_none_or(|l| l != name) {
             out.push(name.to_owned());

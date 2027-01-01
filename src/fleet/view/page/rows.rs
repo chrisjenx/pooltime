@@ -9,6 +9,8 @@ mod setup;
 mod since;
 mod work;
 
+pub(super) use itself::{first_of_more, NoTurn};
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 
