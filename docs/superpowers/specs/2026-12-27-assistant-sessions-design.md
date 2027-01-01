@@ -695,7 +695,12 @@ A click on a row is that row and `enter`. All else is as in the session list, a 
   the call has to have been in view before Allow can be picked, and words typed on Deny go with it.
 - **Each choice** has under it what the session said about it. *In my own words* is always the last.
 - **Pictures** open in the browser, with what was said around them; the question stays open.
-- **A question that ends without them** keeps its row, with how it ended. Answered and ended rows go when they leave the page.
+- **An answered question leaves by itself** once the assistant, or the session that asked, has the answer: its row says so for 5 seconds
+  first. Until the assistant has read it the row says that the answer waits, and since when, also after they left the page and came
+  back. What it led to stands at the request. An answer in their own words stands under *Just now* until it is sorted, and not before
+  its question has left. A session's question leaves also when that goes on without saying why: mostly it was answered there, and the row
+  could only say that it no longer waits.
+- **A question that ends without them** keeps its row, with how it ended, until they leave the page.
 
 ### A change of what the assistant decides
 
@@ -794,7 +799,7 @@ can know, and a line that deletes could hide among the unchanged ones.
 
 ### What stays still
 
-- Nothing opens, closes or folds by itself. A row that changes its stage moves only while the cursor isn't among the requests, and an open
+- Nothing opens, closes or folds by itself, and only an answered question leaves. A click just after one left does nothing. A row that changes its stage moves only while the cursor isn't among the requests, and an open
   request stays where it is.
 - When rows come in above it, the row the cursor is on stays at its height in the window.
 - How many rows a long stage shows is worked out when the page opens or the window changes. What is in work is never folded; the

@@ -3592,7 +3592,9 @@ assistant without a list opens as any session. The bottom line always says what 
 | `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
 | `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
 
-An answer goes out after 5 seconds, 10 for what can't be undone; until then `Enter` on it opens it again. Leaving the page
+An answer goes out after 5 seconds, 10 for what can't be undone; until then, and until the assistant has read it, `Enter` on it opens it again. Its row says that it waits for the assistant and since when,
+and leaves by itself 5 seconds after that has read it. An answer in your own words then stands under *Just now* until it is sorted. A question that ended without
+you keeps its row, with the reason, until you leave the page. A click within 1.5 seconds after a row left does nothing. Leaving the page
 doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question that waits open [with it in your browser](#answering-in-the-browser), where you can answer it too; those of one that is done open as one page from a private temporary folder. Nothing a session
 wrote runs in either, and neither loads anything from the web.

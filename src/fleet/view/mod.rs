@@ -1015,6 +1015,7 @@ fn ui_turns(
         for s in app.held_due(now, attach.is_some()) {
             answers.push(send_dismissal(rt, client, tx, s));
         }
+        app.answers_leave(now);
         for s in app.answers_due(now, attach.is_some(), false) {
             answers.push(send_answer(rt, client, tx, s));
         }
