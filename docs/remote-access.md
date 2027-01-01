@@ -704,12 +704,17 @@ when a tunnel or relay listens here, and otherwise prints the `ssh -N -L` comman
 `pooltime pool forget-remote` deletes the saved key; `pooltime remote-admin enable --rotate` on
 the pool's machine makes a new one (every managing machine must then run `pool use-remote` again).
 
-Commands reach the pool by the name in that setting only. When the name can't be resolved (a VPN's
-DNS answering first, say), they say so and name the setting, also on a computer whose fleet agent
+Management commands reach the pool by the name in that setting only. When the name can't be resolved
+(a VPN's DNS answering first, say), they say so and name the setting, also on a computer whose fleet agent
 reaches the same machine [directly](fleet.md#the-direct-path): that way is checked by the fleet
 server's certificate and takes only fleet tokens, and nothing at the pool's own port shows who
 answers, so the remote admin key is never sent to an address the name didn't give. Have the DNS in
-use know the name, or run `pool use-remote` again with an address.
+use know the name, or, for an `http` URL, run `pool use-remote` again with the pool's tailnet address
+or one that stays the same (the key goes to whatever holds that address later).
+
+When that pool runs in your fleet server and this computer has an admin view, the view does go the
+direct way: `pooltime view login NAME` signs accounts in, and after `pooltime pool forget-remote`,
+`pooltime keys` manages the pool's client keys through it.
 
 Commands that change something check first that the pool takes this machine's key, before they
 ask anything, name the pool they act on in every question ("… from the pool at

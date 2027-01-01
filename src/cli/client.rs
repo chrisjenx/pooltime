@@ -700,13 +700,20 @@ async fn unresolved(url: &str) -> Option<String> {
     );
     // No answer in time says nothing about the name.
     found.await.ok()?.err()?;
+    // A certificate names a host, so an https pool can't be set by an address instead. An address
+    // that another machine gets later would be sent the key.
+    let instead = match u.scheme() {
+        "http" => format!(
+            ", or run `pooltime pool use-remote http://<address>:{port} --ssh <address>` with its \
+             tailnet address or one that stays the same"
+        ),
+        _ => String::new(),
+    };
     Some(format!(
         "the name {host} can't be resolved on this computer. It is the pool's address in the \
          remote pool setting (`url` in {}), and the DNS in use now doesn't know it (a VPN's may \
-         answer first). Change that, or set the pool again by its address: `pooltime pool \
-         use-remote {}://<address>:{port} --ssh <address>`",
+         answer first). Have that DNS know the name{instead}",
         crate::remote_admin::CLIENT_FILE,
-        u.scheme()
     ))
 }
 
@@ -810,6 +817,17 @@ mod tests {
             "junk",
         ] {
             assert!(!on_this_machine(url, own), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_unknown_name_is_blamed_and_only_http_is_offered_an_address() {
+        let said = unresolved("http://pool-name.invalid:3460").await.unwrap();
+        assert!(said.contains("use-remote http://<address>:3460"), "{said}");
+        let said = unresolved("https://pool-name.invalid").await.unwrap();
+        assert!(!said.contains("use-remote"), "{said}");
+        for url in ["http://127.0.0.1:1", "http://[::1]:1"] {
+            assert_eq!(unresolved(url).await, None, "{url}");
         }
     }
 

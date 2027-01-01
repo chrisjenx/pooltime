@@ -209,7 +209,7 @@ async fn a_remote_pool_by_an_unknown_name_says_so_while_the_direct_path_works() 
     .unwrap();
     // Nothing listens there: no pool of this computer's own.
     let port = free_port().to_string();
-    for args in [&["keys", "add", "ci"][..], &["keys", "list"], &["unlock"]] {
+    for args in [&["keys", "add", "ci"][..], &["keys", "list"], &["status"]] {
         let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
         c.args(args)
             .env_clear()
