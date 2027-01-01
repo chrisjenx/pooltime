@@ -299,14 +299,29 @@ impl Whole {
         steps.iter().any(|(m, _)| *m == n).then_some(closes)
     }
 
-    /// Whether a press passes `stage` of request `n`, now or once those before it are through.
-    pub(super) fn is_pressable(&self, n: u64, stage: &str) -> bool {
-        let Some(r) = self.requests.get(&n) else {
-            return false;
-        };
-        let steps = self.pressable(r.parent.unwrap_or(n));
+    /// The step of request `n` itself that they can press, with more after it. Their page alone doesn't reach
+    /// them, and it stands still: the assistant asks them about it.
+    pub fn step_to_ask(&self, n: u64) -> Option<&str> {
+        let (closes, steps) = self.pressable(self.requests.get(&n)?.parent.unwrap_or(n))?;
+        let (_, its) = steps.into_iter().find(|(m, _)| *m == n && !closes)?;
+        let stage = self.about.stages.iter().find(|s| its.contains(&s.name));
+        stage.map(|s| s.name.as_str())
+    }
+
+    /// Whether only the press that closes it passes `stage` of request `n`.
+    pub(super) fn closes_with(&self, n: u64, stage: &str) -> bool {
+        let top = self.requests.get(&n).map(|r| r.parent.unwrap_or(n));
+        let steps = top.and_then(|t| self.pressable(t));
         let passes = |(m, s): &(u64, Vec<String>)| *m == n && s.iter().any(|s| s == stage);
-        steps.is_some_and(|(_, steps)| steps.iter().any(passes))
+        steps.is_some_and(|(closes, steps)| closes && steps.iter().any(passes))
+    }
+
+    /// Whether the owner pressed that request `n`, its whole or a part of that is fine, and the assistant
+    /// doesn't know yet.
+    pub(super) fn just_pressed(&self, n: u64) -> bool {
+        let top = self.requests.get(&n).and_then(|r| r.parent).unwrap_or(n);
+        let mut its = (self.requests.iter()).filter(|(m, r)| **m == top || r.parent == Some(top));
+        its.any(|(_, r)| r.fine.as_ref().is_some_and(|f| f.told_at.is_none()))
     }
 
     /// Whether what the owner pressed on request `n` is still so.
