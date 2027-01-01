@@ -555,7 +555,7 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     assert!(no_session.ends_with("/mini/-"), "{no_session}");
     for b in [&served, &other, &elsewhere, &no_session] {
         let p: u16 = parts(b).0.parse().unwrap();
-        assert!((20000..=60000).contains(&p), "a random port: {b}");
+        assert!((32000..=60000).contains(&p), "a random port: {b}");
     }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

@@ -31,9 +31,11 @@ import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.AlertsWith
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
@@ -337,6 +339,55 @@ class AssistantsTest {
         tagged(ASSISTANT_PAGE)
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         tagged(ANSWER_BUTTON)
+    }
+
+    /** An alert counts what sessions it looks after wait for: its page leads there. */
+    @Test
+    fun whatItsSessionsWaitForStandsUnderItsQuestions() {
+        val with = AlertsWith("shop", "shop-1", waits = true)
+        server.snapshot = snapshot.copy(
+            sessions = snapshot.sessions.map {
+                when (it.sessionId) {
+                    "cards" -> it.copy(state = SessionState.Blocked, needs = "approve Bash: git push origin cart-card", alertsWith = with.copy(since = ago(5 * minute)))
+                    "coupons" -> it.copy(needsYou = NeedsYou(what = "Plug in the test phone", since = ago(hour)), alertsWith = with.copy(since = ago(hour)))
+                    "shop-1" -> it.copy(alertsWith = with)
+                    else -> it
+                }
+            },
+        )
+        show()
+        // As many as the alert says; what leads through questions counts those alone.
+        rule.onNodeWithText("4 questions").assertIsDisplayed()
+        rule.onNodeWithText("Answer 3 questions").assertIsDisplayed()
+        shot("others-list-light")
+        open("shop")
+        shown("Wants to run a command")
+        rule.onNodeWithText("Plug in the test phone").assertIsDisplayed()
+        fun top(text: String) = rule.onNodeWithText(text).fetchSemanticsNode().boundsInRoot.top
+        val order = listOf("Build the cart card like this?", "Fix these three tickets now?", "Plug in the test phone", "Wants to run a command", "What you asked for")
+        assertEquals(order, order.sortedBy(::top))
+        // The one whose request it isn't stays out.
+        rule.onNodeWithText("Approve: run", substring = true).assertDoesNotExist()
+        shot("others-light")
+        rule.onNodeWithText("Wants to run a command").performClick()
+        gone(ASSISTANT_PAGE)
+        rule.onAllNodesWithText("cart cards").fetchSemanticsNodes().isNotEmpty().let(::assertTrue)
+    }
+
+    /** Nothing of its own is open: the page says all the same that something waits, and of many sessions it shows a few. */
+    @Test
+    fun manySessionsThatWaitAreFoldedAndCount() {
+        server.lists["shop"] = list("shop", emptyMap(), shopWants)
+        val waits = (1..5).map { n -> snapshot.sessions.first { it.sessionId == "cards" }.copy(sessionId = "w$n", name = if (n == 1) "" else "cards $n", project = "acme/shop", state = SessionState.Blocked, needs = "answer: Colour $n?", alertsWith = AlertsWith("shop", "shop-1", waits = true, since = ago(hour - n * minute))) }
+        server.snapshot = snapshot.copy(sessions = snapshot.sessions + waits)
+        show(ThemeMode.Dark)
+        open("shop")
+        shown("Colour 1?")
+        rule.onNodeWithText("Opens the session acme/shop").assertIsDisplayed()
+        rule.onNodeWithText("Colour 4?").assertDoesNotExist()
+        shot("others-many-dark")
+        rule.onNodeWithText("2 more sessions wait").performClick()
+        shown("Colour 5?")
     }
 
     @Test

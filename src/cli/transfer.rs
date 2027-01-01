@@ -829,7 +829,9 @@ async fn write_config(
     daemon: Option<&Client>,
 ) -> anyhow::Result<bool> {
     if let Some(c) = daemon {
-        let cfg: Config = toml::from_str(&m.text).context("parsing the merged config")?;
+        let cfg: Config = toml::from_str(&m.text)
+            .map_err(|e| crate::config::unquoted(&m.text, &e))
+            .context("parsing the merged config")?;
         let r = &cfg.routing;
         let body = json!({
             "five_hour_exp": r.five_hour_exp,

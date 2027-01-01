@@ -14,7 +14,7 @@ use super::fleet_server::{machine, start_in, Fleet};
 use super::view_ends::View;
 
 /// What tool `name` of the list says to the assistant, session `a1` of the machine with `token`.
-async fn tool(f: &Fleet, token: &str, name: &str, args: Value) -> String {
+pub(super) async fn tool(f: &Fleet, token: &str, name: &str, args: Value) -> String {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": name, "arguments": args}});
     let got: Value = f
@@ -176,7 +176,7 @@ async fn what_other_sessions_wait_for_is_answered_on_the_page() {
     let told = std::sync::Arc::default();
     let serve = machine_of(&f, &m, &report, std::sync::Arc::clone(&told));
     let owner = async {
-        let mut view = the_page(&f, 3, "2 to answer").await;
+        let mut view = the_page(&f, "2 to answer").await;
         view.shows("1 of 2").await;
         view.shows("Mails").await;
         let a_while = || tokio::time::sleep(std::time::Duration::from_secs(2));
@@ -248,7 +248,7 @@ async fn what_other_sessions_wait_for_is_answered_on_the_page() {
 }
 
 /// `mini` with the assistant's session on it.
-fn the_assistants_machine() -> MachineReport {
+pub(super) fn the_assistants_machine() -> MachineReport {
     let mut report = machine("mini", &["shop"], 0);
     report.profiles = vec![ProfileInfo {
         id: "claude".into(),
@@ -266,7 +266,7 @@ fn the_assistants_machine() -> MachineReport {
 }
 
 /// The list of that assistant, made by the view with token `v`: its path.
-async fn a_list(f: &Fleet, v: &str) -> String {
+pub(super) async fn a_list(f: &Fleet, v: &str) -> String {
     let lists = "/fleet/v1/lists";
     let new = json!({"profile": "claude", "project": "acme/shop", "title": "shop"});
     let made = f.req("POST", lists, Some(v), Some(new)).await;
@@ -277,9 +277,8 @@ async fn a_list(f: &Fleet, v: &str) -> String {
     list
 }
 
-/// The built view with the assistant's page open, which shows `shows`; it is
-/// `down` rows from the first session.
-async fn the_page(f: &Fleet, down: usize, shows: &str) -> View {
+/// The built view, joined to `f`.
+pub(super) async fn the_view(f: &Fleet) -> View {
     let home = tempfile::tempdir().unwrap();
     let code = f
         .auth
@@ -298,27 +297,36 @@ async fn the_page(f: &Fleet, down: usize, shows: &str) -> View {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
     // The rig's proxy that leads nowhere is not for the server.
     cmd.env("NO_PROXY", "127.0.0.1");
-    let mut view = View::start_by(cmd, home, &f.base);
+    View::start_by(cmd, home, &f.base)
+}
+
+/// The built view with the assistant's page open, which shows `shows`.
+async fn the_page(f: &Fleet, shows: &str) -> View {
+    let mut view = the_view(f).await;
     view.shows("Shop: assistant").await;
-    for _ in 0..down {
-        view.keys(b"\x1b[B");
-    }
-    // Until the view knows of the list this tries to open the session, which no machine here has.
-    crate::support::until(
-        "the page",
-        std::time::Duration::from_secs(60),
-        std::time::Duration::from_secs(2),
-        async || {
-            view.read();
-            let there = view.screen.screen().contents().contains(shows);
-            if !there {
-                view.keys(b"\r");
+    // Until the view knows of the list, enter tries to open the session, which no machine here has.
+    // Then the assistant's row moves to the top: look each time where it and the cursor are.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        view.read();
+        let screen = view.screen.screen().contents();
+        if screen.contains(shows) {
+            return view;
+        }
+        let row = |what: &str| screen.lines().position(|l| l.contains(what));
+        let wait = match (row("❯ "), row("Shop: assistant")) {
+            (Some(at), Some(its)) if at != its => {
+                view.keys(if at < its { b"\x1b[B" } else { b"\x1b[A" });
+                200
             }
-            there.then_some(())
-        },
-    )
-    .await;
-    view
+            _ => {
+                view.keys(b"\r");
+                2000
+            }
+        };
+        assert!(std::time::Instant::now() < end, "no page:\n{screen}");
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -338,7 +346,7 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
         "options": [{"label": "Yes"}, {"label": "Only in the sale"}]});
     tool(&f, &m, "list_ask", ask).await;
 
-    let mut view = the_page(&f, 0, "1 to answer").await;
+    let mut view = the_page(&f, "1 to answer").await;
     view.shows("1 to answer").await;
     view.shows("2 Only in the sale").await;
     // Not taken as an answer within 1.5 seconds.
@@ -417,7 +425,7 @@ async fn an_answered_question_leaves_the_page_once_the_assistant_has_read_the_an
     }
 
     let a_while = || tokio::time::sleep(std::time::Duration::from_secs(2));
-    let mut view = the_page(&f, 0, "3 to answer").await;
+    let mut view = the_page(&f, "3 to answer").await;
     for (left, key) in [("2 to answer", b"1"), ("1 to answer", b"2")] {
         a_while().await;
         view.keys(key);

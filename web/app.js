@@ -53,6 +53,9 @@
     data: null,
     skew: 0, // server clock minus local clock, so countdowns follow the server's "now"
     lastOk: 0,
+    tab: null, // the view whose tab was last scrolled to
+    painted: 0, // when the view was last painted
+    asked: 0, applied: 0, // status requests are numbered: an older one's answer never replaces a newer one's
     error: null,
     drafts: {}, // unsaved form values, keyed per field, survive re-renders
     msgs: {}, // per-form result messages
@@ -81,10 +84,6 @@
     filter: { q: "", state: "all", provider: "all" },
   };
   const SORT_STORE = "pooltime-sort";
-  try {
-    const saved = JSON.parse(localStorage.getItem(SORT_STORE) || "null");
-    if (saved && typeof saved.key === "string") ui.sort = migrateSort(saved);
-  } catch (_) { /* private mode or junk: keep the default */ }
   // The sort menu used to order by headroom left ("left7", "left5": most left first). Those saved
   // values keep their order under the used keys: least used first is "used" ascending, which is the
   // reverse of the menu's natural direction.
@@ -93,6 +92,10 @@
     const key = OLD_SORT_KEYS[saved.key];
     return key ? { key, reversed: !saved.reversed } : { key: saved.key, reversed: !!saved.reversed };
   }
+  try {
+    const saved = JSON.parse(localStorage.getItem(SORT_STORE) || "null");
+    if (saved && typeof saved.key === "string") ui.sort = migrateSort(saved);
+  } catch (_) { /* private mode or junk: keep the default */ }
   function setSort(next) {
     ui.sort = next;
     try { localStorage.setItem(SORT_STORE, JSON.stringify(next)); } catch (_) { /* private mode */ }
@@ -122,6 +125,12 @@
     if (Array.isArray(c)) { c.forEach((x) => append(el, x)); return; }
     el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
   }
+  // A table that scrolls sideways by itself where the window is too narrow for it.
+  function wideTable(...kids) { return h("div", { class: "table-wrap" }, h("table", null, ...kids)); }
+  // A short list, whose words (`td.words`) go under the rest of their row on a phone.
+  function listTable(rows) { return h("div", { class: "table-wrap" }, h("table", { class: "list" }, h("tbody", null, rows))); }
+  // Text in such a table: it keeps a readable width, where the table would squeeze it to a word a line.
+  function fit(text) { return h("span", { class: "fit", "data-text": text, text }); }
   function $(id) { return document.getElementById(id); }
 
   // ---- time & number formatting -------------------------------------------------------------
@@ -130,8 +139,10 @@
   function compact(n) {
     if (typeof n !== "number") return "—";
     if (n < 1000) return String(n);
-    if (n < 1e6) return (n / 1000).toFixed(n < 10000 ? 1 : 0) + "k";
-    return (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + "M";
+    // What would round up to 1000 of a unit is 1.0 of the next.
+    const [unit, name] = n < 999500 ? [1e3, "k"] : n < 999.5e6 ? [1e6, "M"] : [1e9, "B"];
+    const x = n / unit;
+    return x.toFixed(x < 9.95 ? 1 : 0) + name;
   }
   function dur(ms) {
     let s = Math.round(Math.abs(ms) / 1000);
@@ -152,9 +163,10 @@
   function clock(ts) {
     if (!ts) return "—";
     const d = new Date(ts);
-    const sameDay = Math.abs(d.getTime() - now()) < 20 * 3600 * 1000;
     const opts = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
-    if (!sameDay) { opts.month = "short"; opts.day = "numeric"; }
+    if (d.toDateString() !== new Date(now()).toDateString()) { opts.month = "short"; opts.day = "numeric"; }
+    // Only where a date without a year could be read as the wrong one.
+    if (Math.abs(d.getTime() - now()) > 300 * 86400 * 1000) opts.year = "numeric";
     return d.toLocaleString(undefined, opts);
   }
   function pct(x) { return Math.round(x * 100) + "%"; }
@@ -170,6 +182,8 @@
   function isDead(a) { return a.status === "needs_login"; }
   // A dead account never shows leftover usage as headroom (spec §4): its windows are ignored
   // even if a stale snapshot is present.
+  // An account that cannot be used shows no usage in any view: what it has left is out of reach.
+  function unusable(a) { return ["needs_login", "billing", "access_denied"].includes(a.status); }
   function windowsOf(a) { return isDead(a) ? [] : (a.windows || []); }
   // ---- usage as "used" (pure): shares are 0-1, null = unknown / not shown ----------------------
   function clamp01(x) { return Math.max(0, Math.min(1, x)); }
@@ -238,6 +252,7 @@
     return w && typeof w.utilization === "number" ? clamp01(w.utilization) : null;
   }
   function sortValue(a, key, t) {
+    if (unusable(a) && ["reset7", "used7", "used5"].includes(key)) return null; // not shown either
     switch (key) {
       case "reset7": { const r = nextReset(accountWindow(a, "7d"), t); return r ? r.at : null; }
       case "used7": return sevenDayUsed(a);
@@ -249,7 +264,7 @@
     }
   }
   // Comparator for `sort` = { key, reversed }. Accounts without a value (no known 7-day reset,
-  // needs login, ...) always go after those with one, then by name; ties break on the soonest
+  // cannot be used, ...) always go after those with one, then by name; ties break on the soonest
   // 7-day reset, then the name.
   function compareAccounts(sort, t) {
     const key = SORTS[sort.key] ? sort.key : "reset7";
@@ -419,7 +434,7 @@
     const rows = sortLines(lines, sort).map((l) => h("tr", null,
       projects
         ? h("td", { class: "nowrap" }, h("strong", { text: l.project }))
-        : h("td", { class: "mono", text: l.key }),
+        : h("td", { class: "mono" }, fit(l.key)),
       projects ? null : h("td", { class: "nowrap", text: l.project }),
       h("td", { class: "num", text: num(l.requests) }),
       h("td", { class: "num", text: compact(l.input_tokens) }),
@@ -429,7 +444,7 @@
       h("td", { class: "num", text: compact(l.tokens) }),
       h("td", { class: "sharecell" }, h("div", { class: "share" }, scoreBar(l.share, best), h("span", { class: "num", text: pct(l.share || 0) }))),
       h("td", { class: "num", text: typeof l.est_subs === "number" ? l.est_subs.toFixed(3) : "—" }),
-      h("td", { class: "small", text: accountsText(l) }),
+      h("td", { class: "small" }, fit(accountsText(l))),
       projects ? h("td", { class: "num", text: num(l.sessions) }) : null,
       h("td", { class: "nowrap dim", text: rel(l.last_seen) })));
     return h("div", { class: "table-wrap" }, h("table", { class: "usage" },
@@ -499,13 +514,12 @@
       const ov = f.weight_override;
       const ex = a.excluded;
       // Like everywhere else: an account that cannot be used shows no (stale) usage.
-      const unusable = ["needs_login", "billing", "access_denied"].includes(a.status);
-      const usage = (x) => (typeof x === "number" && !unusable ? pct(x) : "—");
+      const usage = (x) => (typeof x === "number" && !unusable(a) ? pct(x) : "—");
       return h("tr", { class: a.eligible ? (a.next ? "next" : "") : "excluded" },
         h("td", { class: "nowrap" }, h("strong", { text: a.id }), " ", h("span", { class: "dim small", text: a.provider })),
         h("td", null, a.eligible
           ? h("span", { class: "pill ready", text: "Eligible" })
-          : h("span", { class: "small", title: ex ? ex.reason : null, text: ex ? ex.detail : "—" })),
+          : h("span", { class: "small", title: ex ? ex.reason : null }, fit(ex ? ex.detail : "—"))),
         h("td", { class: "num", text: usage(f.five_hour_used) }),
         h("td", { class: "num", text: usage(f.seven_day_used) }),
         h("td", { class: "num", text: resets(f) }),
@@ -590,7 +604,7 @@
     });
     const cap = n ? [
       s("line", { class: "cap", x1: padL, x2: W - padR, y1: y(n), y2: y(n) }),
-      s("text", { class: "axis", x: W - padR, y: y(n) - 4, "text-anchor": "end", text: n + " subs" }),
+      s("text", { class: "axis", x: W - padR, y: y(n) - 4, "text-anchor": "end", text: n + (n === 1 ? " sub" : " subs") }),
     ] : null;
     return s("svg", { class: "burn", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Subscriptions used per week" },
       ticks, cap, marks);
@@ -644,7 +658,7 @@
     const f = b.forecast || {};
     const idle = b.idle_accounts || [];
     const pace = typeof f.projected === "number"
-      ? "On pace for ~" + subs(f.projected) + " of " + f.accounts + " subs this week"
+      ? "On pace for ~" + subs(f.projected) + " of " + f.accounts + (f.accounts === 1 ? " sub" : " subs") + " this week"
       : "This week just started: no forecast yet";
     return h("div", { class: "panel" }, title,
       ui.burnError ? h("p", { class: "msg err", text: "Stale: the last refresh failed (" + ui.burnError + ")" }) : null,
@@ -674,7 +688,7 @@
       try { json = await resp.json(); } catch (_) { /* empty body */ }
       if (!resp.ok) {
         const msg = (json && json.error && json.error.message) || "HTTP " + resp.status;
-        if (resp.status === 401 && method !== "GET") lostSession();
+        if (resp.status === 401) lostSession();
         const err = new Error(msg);
         err.status = resp.status;
         throw err;
@@ -821,34 +835,54 @@
     render();
   }
 
+  async function loadStatus() {
+    const n = ++ui.asked;
+    const data = await api("GET", "/api/v1/status");
+    if (n < ui.applied) return;
+    ui.applied = n;
+    ui.data = data;
+    if (data && data.now) ui.skew = Date.parse(data.now) - Date.now();
+  }
+
   async function poll() {
     try {
-      const data = await api("GET", "/api/v1/status");
-      ui.data = data;
+      await loadStatus();
       ui.error = null;
       ui.lastOk = Date.now();
-      if (data && data.now) ui.skew = Date.parse(data.now) - Date.now();
+      render(true); // what follows may take long
       await loadJournal();
       await loadBurn();
       await loadRouting();
       await loadUsage();
       await loadKeys();
-      render();
+      render(true);
     } catch (e) {
       ui.error = e.message;
-      renderConn();
+      if (ui.data) renderConn();
+      else render();
     } finally {
       setTimeout(poll, POLL_MS);
     }
   }
 
   // ---- rendering ----------------------------------------------------------------------------
+  // Typing in a field that a repaint would disturb. A checkbox holds no draft, and the search box
+  // keeps its text, focus and caret.
   function editing() {
     const el = document.activeElement;
-    return !!el && $("main").contains(el) && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName);
+    return !!el && $("main").contains(el) && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) &&
+      el.type !== "checkbox" && el.type !== "search";
   }
 
-  function render() {
+  // Text is selected in the view (an id to copy). Holds the polls' repaints off for a minute at most.
+  const SELECTING_MS = 60000;
+  function selecting() {
+    const s = window.getSelection();
+    return !!s && !s.isCollapsed && $("main").contains(s.anchorNode) && Date.now() - ui.painted < SELECTING_MS;
+  }
+
+  // `polled`: nobody asked for this repaint.
+  function render(polled) {
     renderConn();
     renderNav();
     if (!ui.data) {
@@ -858,13 +892,36 @@
     }
     renderBanner();
     // Leave the view alone while the user is typing in it; drafts survive the next render.
-    if (editing() || routingPicking()) return;
+    if (editing() || routingPicking() || (polled === true && selecting())) return;
     paintView();
   }
 
+  // What stays the same of a control across repaints: its id, or its words and those of its row.
+  function controlKey(el) {
+    if (el.id) return el.id;
+    if (el.dataset.key) return el.dataset.key;
+    const row = el.closest("tr, .card");
+    const name = row && row.querySelector("strong, h3");
+    return [el.tagName, el.getAttribute("aria-label") || (el.closest("label") || el).textContent, name ? name.textContent : ""].join("|");
+  }
+
+  // Repaints the view. The keyboard focus and how far tables are scrolled sideways stay.
   function paintView() {
     const fn = VIEWS[ui.view] || VIEWS.overview;
-    $("view-" + ui.view).replaceChildren(...[].concat(fn(ui.data)));
+    const view = $("view-" + ui.view);
+    const at = document.activeElement;
+    const key = at && at !== view && view.contains(at) ? controlKey(at) : null;
+    const caret = key && at.type === "search" ? [at.selectionStart, at.selectionEnd] : null;
+    const scrolled = [...view.querySelectorAll(".table-wrap")].map((w) => w.scrollLeft);
+    view.replaceChildren(...[].concat(fn(ui.data)));
+    ui.painted = Date.now();
+    const wraps = view.querySelectorAll(".table-wrap");
+    if (wraps.length === scrolled.length) scrolled.forEach((x, i) => { if (x) wraps[i].scrollLeft = x; });
+    if (key === null || view.contains(document.activeElement)) return;
+    const same = [...view.querySelectorAll("a, button, input, select, [tabindex]")].filter((el) => controlKey(el) === key);
+    if (same.length !== 1) return;
+    same[0].focus({ preventScroll: true });
+    if (caret) try { same[0].setSelectionRange(caret[0], caret[1]); } catch (_) { /* type=search */ }
   }
 
   // Sort and filter bar over an account list (Overview table, Accounts cards). Changes repaint
@@ -885,13 +942,7 @@
         onclick: () => { setSort({ key: ui.sort.key, reversed: !ui.sort.reversed }); paintView(); } },
         ui.sort.reversed ? "Reversed" : "Reverse"),
       h("input", { id: searchId, type: "search", placeholder: "Search name or email", value: f.q, "aria-label": "Search accounts",
-        oninput: (ev) => {
-          const pos = ev.target.selectionStart;
-          f.q = ev.target.value;
-          paintView();
-          const el = $(searchId);
-          if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (_) { /* type=search */ } }
-        } }),
+        oninput: (ev) => { f.q = ev.target.value; paintView(); } }),
       h("select", { "aria-label": "Account state", onchange: pick((x) => { f.state = x; }) },
         h("option", { value: "all", text: "All states" }),
         h("option", { value: "unavailable", selected: f.state === "unavailable", text: "Unavailable" }),
@@ -928,6 +979,10 @@
   function renderNav() {
     document.querySelectorAll(".tabs a").forEach((a) => a.classList.toggle("active", a.dataset.view === ui.view));
     document.querySelectorAll(".view").forEach((s) => s.classList.toggle("active", s.dataset.view === ui.view));
+    if (ui.tab === ui.view) return;
+    ui.tab = ui.view;
+    // The row of tabs scrolls on a phone.
+    document.querySelectorAll(".tabs a").forEach((a) => { if (a.dataset.view === ui.view) a.scrollIntoView({ block: "nearest", inline: "nearest" }); });
   }
 
   // "N accounts need login · M expire today [Re-login all]" from the status `counts`.
@@ -982,7 +1037,7 @@
         h("h2", { text: "7-day picture" }),
         h("div", { class: "hero" },
           h("div", null,
-            h("div", { class: "big" }, Math.max(0, total).toFixed(2), " ", h("small", { text: "of " + n + " subscriptions used this week" })),
+            h("div", { class: "big" }, Math.max(0, total).toFixed(2), " ", h("small", { text: "of " + n + (n === 1 ? " subscription" : " subscriptions") + " used this week" })),
             h("div", { class: "sub", text: heroSub(accts, pool, n) })),
           bar(n ? total / n : null)),
         h("div", { class: "counts" },
@@ -1004,14 +1059,14 @@
         h("td", { class: "nowrap" }, h("strong", { text: a.id })),
         h("td", null, pill(a.status)),
         h("td", { class: "dim nowrap", text: a.status_since ? "for " + dur(now() - Date.parse(a.status_since)) : "—" }),
-        h("td", { text: [statusDetail(a), usageWarning(a) ? usageCheckText(a) : ""].filter(Boolean).join(" · ") }),
+        h("td", { class: "words" }, fit([statusDetail(a), usageWarning(a) ? usageCheckText(a) : ""].filter(Boolean).join(" · "))),
         h("td", { class: "nowrap" }, (isDead(a) || loginExpiringSoon(a)) && manage
           ? h("button", { type: "button", class: "small", onclick: () => relogin.start([a.id]) }, "Re-login")
           : null)));
       const list = h("div", { class: "panel" },
         h("h2", { text: "Needs attention" }),
         attention.length
-          ? h("table", null, h("tbody", null, attention))
+          ? listTable(attention)
           : h("p", { class: "empty", text: accts.length ? "Nothing: every account is ready." : "—" }));
       return [hero, list, table, manage ? burnPanel() : lockedPanel("Weekly burn")];
     },
@@ -1036,9 +1091,9 @@
         const ov = a.weight_override;
         return h("tr", null,
           h("td", { class: "nowrap" }, h("strong", { text: a.id }), " ", pill(a.status)),
-          h("td", null, h("input", { type: "number", min: 0, step: 1, value: dr.priority ?? a.priority, disabled: ro, "aria-label": "priority", oninput: set("priority") })),
-          h("td", null, h("input", { type: "number", min: 0, step: 0.1, value: dr.weight ?? a.weight, disabled: ro, "aria-label": "weight", oninput: set("weight") })),
-          h("td", null, h("input", { type: "datetime-local", class: "until-input", value: dr.until ?? "", disabled: ro, "aria-label": "until", oninput: set("until") })),
+          h("td", null, h("input", { type: "number", min: 0, step: 1, value: dr.priority ?? a.priority, disabled: ro, "aria-label": "priority of " + a.id, oninput: set("priority") })),
+          h("td", null, h("input", { type: "number", min: 0, step: 0.1, value: dr.weight ?? a.weight, disabled: ro, "aria-label": "weight of " + a.id, oninput: set("weight") })),
+          h("td", null, h("input", { type: "datetime-local", class: "until-input", value: dr.until ?? "", disabled: ro, "aria-label": "until of " + a.id, oninput: set("until") })),
           h("td", { class: "nowrap" }, ov
             ? h("span", null, "weight " + ov.weight + " until " + clock(ov.until) + " ",
               manage ? h("button", { type: "button", class: "small ghost", onclick: () => saveRouting(a, { until: null }) }, "Cancel") : null)
@@ -1050,7 +1105,7 @@
       const table = h("div", { class: "panel" },
         h("h2", { text: "Priority & weight" }),
         h("p", { class: "section-note", text: "Lower priority number is preferred. With “until”, the weight is a temporary override that reverts by itself at that time." }),
-        h("table", null,
+        wideTable(
           h("thead", null, h("tr", null, ["Account", "Priority", "Weight", "Until (optional)", "Active override", ""].map((t) => h("th", { text: t })))),
           h("tbody", null, rows)));
 
@@ -1084,7 +1139,7 @@
           h("td", { class: "mono", text: row.from }),
           h("td", null, h("input", { value: ui.drafts[key] ?? row.to, disabled: ro, "aria-label": "target for " + row.from,
             oninput: (ev) => { ui.drafts[key] = ev.target.value; } })),
-          h("td", { class: "dim", text: effort || "—" }),
+          h("td", { class: "dim" }, fit(effort || "—")),
           h("td", { class: "nowrap" },
             manage ? h("button", { type: "button", class: "small", onclick: () => saveMapping(row, ui.drafts[key] ?? row.to, key) }, "Save") : null,
             " ", msgEl(key)));
@@ -1104,12 +1159,12 @@
         h("h2", { text: "Model mappings" }),
         h("div", { class: "inline" },
           h("label", { class: "inline" },
-            h("input", { type: "checkbox", checked: !!m.enabled, disabled: ro, onchange: (ev) => setMappingEnabled(ev.target.checked) }),
+            h("input", { type: "checkbox", checked: ui.drafts["map:enabled"] ?? !!m.enabled, disabled: ro, onchange: (ev) => setMappingEnabled(ev.target.checked) }),
             "Route mapped Claude families to their targets"),
           h("span", { class: "pill " + (m.enabled ? "ready" : "badge"), text: m.enabled ? "On" : "Off" }),
           msgEl("map:enabled")),
         h("p", { class: "section-note", text: "Requests for a mapped family go to the target route instead." }),
-        h("table", null,
+        wideTable(
           h("thead", null, h("tr", null, ["From", "To", "Effort", ""].map((t) => h("th", { text: t })))),
           h("tbody", null, rows, addRow)));
     },
@@ -1160,26 +1215,26 @@
         h("h2", { text: "Accounts, last 24 hours" }),
         h("p", { class: "section-note", text: "Attempts per account; latency is attempt start to first byte (or failure)." }),
         statRows.length
-          ? h("table", null,
+          ? wideTable(
             h("thead", null, h("tr", null, ["Account", "Provider", "Attempts", "Errors", "p50", "p95"].map((t) => h("th", { text: t })))),
             h("tbody", null, statRows))
-          : h("p", { class: "empty", text: j.stats ? "No requests in the last 24 hours." : "Loading…" }));
+          : h("p", { class: "empty", text: j.stats ? "No requests in the last 24 hours." : j.error ? "—" : "Loading…" }));
 
       const rows = [];
       (j.requests || []).forEach((r) => {
         const open = !!j.open[r.id];
-        rows.push(h("tr", { class: "clickable" + (open ? " open" : ""), tabindex: 0, title: "Show the attempt chain",
+        rows.push(h("tr", { class: "clickable" + (open ? " open" : ""), tabindex: 0, "data-key": "request " + r.id, title: "Show the attempt chain",
           onclick: () => toggleRequest(r.id),
           onkeydown: (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleRequest(r.id); } } },
           h("td", { class: "nowrap dim", text: clock(r.time) }),
-          h("td", { class: "mono", text: r.model || r.path || "—" }),
+          h("td", { class: "mono" }, fit(r.model || r.path || "—")),
           h("td", null, outcomePill(r.outcome)),
           h("td", { class: "num", text: r.status == null ? "—" : String(r.status) }),
           h("td", { class: "nowrap", text: r.account || "—" }),
           h("td", { class: "num", text: String(r.attempts || 0) }),
           h("td", { class: "num", text: ms(r.ttfb_ms) }),
           h("td", { class: "num", text: ms(r.total_ms) }),
-          h("td", { class: "dim", text: r.reason || "" })));
+          h("td", { class: "dim" }, fit(r.reason || ""))));
         if (open) rows.push(h("tr", { class: "chain-row" }, h("td", { colspan: 9 }, chainView(j.details[r.id]))));
       });
       const list = h("div", { class: "panel" },
@@ -1191,10 +1246,10 @@
           clientPicker(j),
           j.error ? h("span", { class: "msg err", text: j.error }) : null),
         rows.length
-          ? h("table", null,
+          ? wideTable(
             h("thead", null, h("tr", null, ["Time", "Model", "Outcome", "Status", "Account", "Attempts", "TTFB", "Total", "Reason"].map((t) => h("th", { text: t })))),
             h("tbody", null, rows))
-          : h("p", { class: "empty", text: !j.requests ? "Loading…" : j.client || j.errorsOnly ? "No requests match." : "No requests recorded." }));
+          : h("p", { class: "empty", text: !j.requests ? (j.error ? "" : "Loading…") : j.client || j.errorsOnly ? "No requests match." : "No requests recorded." }));
 
       const s = st.storage || {};
       const kv = (k, v) => [h("dt", { text: k }), h("dd", null, v)];
@@ -1214,16 +1269,16 @@
         h("td", { class: "nowrap dim", text: clock(e.time) + " (" + rel(e.time) + ")" }),
         h("td", { class: "nowrap" }, h("strong", { text: e.account })),
         h("td", { class: "nowrap" }, e.from_state ? pill(e.from_state) : h("span", { class: "dim", text: "—" }), " → ", e.to_state ? pill(e.to_state) : "—"),
-        h("td", { text: reasonText(e.reason) || "" })));
+        h("td", null, fit(reasonText(e.reason) || ""))));
       return h("div", { class: "panel" },
         h("h2", { text: "Events" }),
         h("p", { class: "section-note", text: "Every account state change, newest first." }),
         j.error ? h("p", { class: "msg err", text: j.error }) : null,
         rows.length
-          ? h("table", null,
+          ? wideTable(
             h("thead", null, h("tr", null, ["When", "Account", "Change", "Reason"].map((t) => h("th", { text: t })))),
             h("tbody", null, rows))
-          : h("p", { class: "empty", text: j.events ? "No events recorded." : "Loading…" }));
+          : h("p", { class: "empty", text: j.events ? "No events recorded." : j.error ? "" : "Loading…" }));
     },
 
     keys() {
@@ -1232,7 +1287,7 @@
       const draft = "keys:new";
       const top = h("div", { class: "panel" },
         h("h2", { text: "Client keys" }),
-        h("p", { class: "section-note", text: "A client key lets something outside the fleet (a CI job, a script) send requests through this pool. " +
+        h("p", { class: "section-note", text: "A client key lets Claude Code outside the fleet, in a CI job for example, send requests through this pool. Anthropic refuses requests from other programs. " +
           "It can only run requests: it cannot manage the pool or see accounts. A key is shown once, when it is added. Lost it? Remove it and add a new one." }),
         h("form", { class: "inline", onsubmit: (ev) => { ev.preventDefault(); addKey(); } },
           h("input", { placeholder: "name, e.g. ci-app", value: ui.drafts[draft] ?? "", "aria-label": "name of the new key",
@@ -1260,12 +1315,12 @@
       const prof = h("div", { class: "panel" },
         h("h2", { text: "Connected Claude Code profiles" }),
         profiles.length
-          ? h("table", null, h("tbody", null, profiles.map((p) => h("tr", null,
-              h("td", null, h("strong", { text: p.id })),
-              h("td", { class: "mono dim", text: p.settings_dir }),
+          ? listTable(profiles.map((p) => h("tr", null,
+              h("td", { class: "nowrap" }, h("strong", { text: p.id })),
+              h("td", { class: "words mono dim" }, fit(p.settings_dir)),
               h("td", { class: "nowrap" }, manage
                 ? h("button", { type: "button", class: "small ghost", onclick: () => profileAction("disconnect", [p.id]) }, "Disconnect")
-                : null)))))
+                : null))))
           : h("p", { class: "empty", text: d.profiles === undefined ? "Not shown in the read-only view."
               : d.profiles === null ? "Profiles unavailable (config.toml could not be read)." : "No profiles connected." }),
         manage ? h("div", { class: "inline card-actions" },
@@ -1442,7 +1497,7 @@
   function heroSub(accts, pool, n) {
     const sum = (k) => accts.reduce((t, a) => t + (a[k] || 0), 0);
     const warned = accts.filter(usageWarning).length;
-    return [(pool.available ?? 0) + " of " + n + " accounts ready",
+    return [(pool.available ?? 0) + " of " + n + (n === 1 ? " account" : " accounts") + " ready",
       sum("in_flight") + " in flight",
       sum("sessions") + (sum("sessions") === 1 ? " active session" : " active sessions"),
       warned ? warned + (warned === 1 ? " usage check failing" : " usage checks failing") : null,
@@ -1473,9 +1528,11 @@
     return "resets " + when + (r.assumed ? ", assumed (awaiting usage check)" : w.reset_estimated ? ", estimated" : "");
   }
 
+  function usedText(w) { return pct(w.utilization) + " used · " + resetText(w, true); }
+
   // One row of the Overview accounts table.
   function accountRow(a) {
-    const used5 = fiveHourUsed(a), used7 = sevenDayUsed(a);
+    const used5 = unusable(a) ? null : fiveHourUsed(a), used7 = unusable(a) ? null : sevenDayUsed(a);
     const w5 = accountWindow(a, "5h"), w7 = accountWindow(a, "7d");
     const r7 = nextReset(w7, now());
     const meter = (used, w) => h("div", { class: "meter" }, bar(used),
@@ -1524,16 +1581,18 @@
     const tokens = c.window && (win.input_tokens || win.output_tokens || win.cache_read || win.cache_write)
       ? compact(win.input_tokens) + " in · " + compact(win.output_tokens) + " out · " + compact(win.cache_read) + " cache read · " + compact(win.cache_write) + " cache write" + since
       : null;
-    const used7 = sevenDayUsed(a);
+    const used7 = unusable(a) ? null : sevenDayUsed(a);
     const w7 = accountWindow(a, "7d");
     const week = used7 === null ? "—" : pct(used7) + " used" + (w7 ? " · " + resetText(w7) : "");
-    const wins = windowsOf(a);
-    const windows = dead || !wins.length
-      ? h("p", { class: "dim usage-none", text: dead ? "— (no usage shown while logged out)" : "—" })
-      : h("div", { class: "windows" }, wins.map((w) => [
+    const wins = unusable(a) ? [] : windowsOf(a);
+    const windows = !wins.length
+      ? h("p", { class: "dim usage-none", text: dead ? "— (no usage shown while logged out)"
+          : unusable(a) ? "— (no usage shown while it cannot be used)" : "—" })
+      // Words too long for the room beside a bar go under it, in the whole card: its bars stay comparable.
+      : h("div", { class: "windows" + (wins.some((w) => usedText(w).length > 40) ? " under" : "") }, wins.map((w) => [
           h("span", { class: "label", text: windowLabel(w.key, w.model) }),
-          bar(w.utilization),
-          h("span", { class: "val", text: pct(w.utilization) + " used · " + resetText(w, true) }),
+          h("div", { class: "fill" }, bar(w.utilization)),
+          h("span", { class: "val", text: usedText(w) }),
         ]));
     const fresh = [
       a.usage_updated_at ? "snapshot " + rel(a.usage_updated_at) : null,
@@ -1582,14 +1641,15 @@
     const m = ui.msgs[key];
     return h("span", { class: "msg row-msg" + (m ? (m.ok ? " ok" : " err") : ""), text: m ? m.text : "" });
   }
-  function setMsg(key, ok, text) {
-    ui.msgs[key] = { ok, text };
-    if (ok) setTimeout(() => { if (ui.msgs[key] && ui.msgs[key].text === text) { delete ui.msgs[key]; render(); } }, 4000);
+  function setMsg(key, ok, text, lasts) {
+    const msg = ui.msgs[key] = { ok, text };
+    if (ok || lasts) setTimeout(() => { if (ui.msgs[key] === msg) { delete ui.msgs[key]; render(); } }, lasts || 4000);
   }
-  async function mutate(key, method, path, body) {
+  // `say` reads the answer where it can be one that saved nothing: [done, text, how long it shows].
+  async function mutate(key, method, path, body, say) {
     try {
       const out = await api(method, path, body);
-      setMsg(key, true, "Saved");
+      setMsg(key, ...(say ? say(out) : [true, "Saved"]));
       await refresh();
       return out;
     } catch (e) {
@@ -1600,9 +1660,7 @@
   }
   async function refresh() {
     try {
-      const data = await api("GET", "/api/v1/status");
-      ui.data = data;
-      if (data && data.now) ui.skew = Date.parse(data.now) - Date.now();
+      await loadStatus();
     } catch (_) { /* the poll loop reports it */ }
     if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
     render();
@@ -1644,11 +1702,24 @@
     if (await mutate(key, "POST", "/api/v1/mappings", { mappings: [m] })) delete ui.drafts[key];
     render();
   }
-  function setMappingEnabled(on) { mutate("map:enabled", "POST", "/api/v1/mappings", { enabled: on }); }
+  async function setMappingEnabled(on) {
+    const key = "map:enabled";
+    ui.drafts[key] = on; // shown until the pool has answered
+    await mutate(key, "POST", "/api/v1/mappings", { enabled: on });
+    if (ui.drafts[key] === on) delete ui.drafts[key]; // else pressed again meanwhile
+    render();
+  }
+  function profilesSaid(out) {
+    const not = ((out && out.profiles) || []).filter((p) => p.outcome === "gave_up").map((p) => p.id);
+    return not.length
+      ? [false, "Not all was written for " + not.join(", ") + ": Claude Code kept changing its settings. Try again."]
+      : [true, "Saved"];
+  }
   async function profileAction(kind, names) {
     const body = names === null ? { all: true } : { profiles: names.filter((n) => n.trim()) };
     if (body.profiles && !body.profiles.length) { setMsg("profiles", false, "enter a profile id or directory"); render(); return; }
-    if (await mutate("profiles", "POST", "/api/v1/profiles/" + kind, body)) delete ui.drafts.profiles;
+    const out = await mutate("profiles", "POST", "/api/v1/profiles/" + kind, body, profilesSaid);
+    if (out && profilesSaid(out)[0]) delete ui.drafts.profiles;
     render();
   }
   async function copyFrom(input, msg) {
@@ -1706,7 +1777,16 @@
     await loadKeys(true);
     await refresh();
   }
-  function recheck(id) { mutate("acct:" + id, "POST", "/api/v1/accounts/" + encodeURIComponent(id) + "/recheck", {}); }
+  function recheckSaid(out) {
+    if (!out) return [true, "Checked"];
+    if (out.status === "billing") return [false, "Checked: still a billing problem", 15000];
+    // The pool lifts the block before it asks; only the answer to that says whether billing is fine.
+    const why = out.refresh && out.refresh !== "ok" ? out.refresh : out.poll;
+    if (!why || why === "ok") return [true, "Checked"];
+    return why === "not_supported" ? [true, "Billing block lifted; not checked (usage checks are off)", 15000]
+      : [false, "Billing block lifted, but its usage could not be read (" + why + ")", 15000];
+  }
+  function recheck(id) { mutate("acct:" + id, "POST", "/api/v1/accounts/" + encodeURIComponent(id) + "/recheck", {}, recheckSaid); }
 
   // ---- re-login flow ------------------------------------------------------------------------
   // POST /accounts/{id}/login -> open authorize_url in a new tab -> poll GET /signin/{id} until
@@ -1717,6 +1797,8 @@
     index: 0,
     signin: null,
     timer: null,
+    run: 0, // counts sign-ins begun and the dialog's closing: a late answer to an older one is dropped
+    busy: false, // a code or a confirmation is on its way: a second press would be refused
 
     start(ids) {
       this.queue = ids.slice();
@@ -1747,6 +1829,8 @@
     async begin() {
       clearTimeout(this.timer);
       this.signin = null;
+      this.busy = false;
+      const run = ++this.run;
       const id = this.current();
       // Open the tab now, inside the click, so popup blockers allow it; navigate it once the
       // URL is known. The opener link is cut so the sign-in page cannot script this tab.
@@ -1755,12 +1839,14 @@
       this.show({ status: "Starting sign-in…" });
       try {
         const out = await api("POST", "/api/v1/accounts/" + encodeURIComponent(id) + "/login", { mode: "callback" });
+        if (run !== this.run) { if (tab) tab.close(); return; }
         this.signin = out.signin_id;
         if (tab) tab.location.href = out.authorize_url;
         this.show({ status: "Waiting for you to sign in in the new tab…", link: out.authorize_url, code: true });
         this.timer = setTimeout(() => this.check(), SIGNIN_POLL_MS);
       } catch (e) {
         if (tab) tab.close();
+        if (run !== this.run) return;
         this.show({ status: "Could not start sign-in: " + e.message, err: true, retry: true });
       }
     },
@@ -1772,6 +1858,7 @@
       try {
         v = await api("GET", "/api/v1/signin/" + encodeURIComponent(sid));
       } catch (e) {
+        if (sid !== this.signin) return;
         if (e.status === 404) { this.show({ status: "The sign-in expired.", err: true, retry: true }); return; }
         this.timer = setTimeout(() => this.check(), SIGNIN_POLL_MS);
         return;
@@ -1802,31 +1889,44 @@
     },
 
     async bind() {
+      if (!this.signin || this.busy) return;
+      const run = this.run;
+      this.busy = true;
       try {
         const out = await api("POST", "/api/v1/signin/" + encodeURIComponent(this.signin) + "/bind", {});
+        if (run !== this.run) { refresh(); return; }
         this.done("Bound to " + ((out.identity && out.identity.email) || "this sign-in") + ". Saved.");
       } catch (e) {
-        this.show({ status: "Could not bind: " + e.message, err: true, retry: true });
+        if (run === this.run) this.show({ status: "Could not bind: " + e.message, err: true, retry: true });
+      } finally {
+        if (run === this.run) this.busy = false;
       }
     },
 
     async submitCode(code) {
-      if (!this.signin || !code.trim()) return;
+      if (!this.signin || this.busy || !code.trim()) return;
+      const run = this.run;
+      this.busy = true;
       try {
         await api("POST", "/api/v1/signin/" + encodeURIComponent(this.signin) + "/code", { code: code.trim() });
+        if (run !== this.run) return;
         $("relogin-code-input").value = "";
         this.show({ status: "Code accepted, finishing…" });
         clearTimeout(this.timer);
         this.timer = setTimeout(() => this.check(), 300);
       } catch (e) {
+        if (run !== this.run) return;
         $("relogin-status").textContent = "Code rejected: " + e.message;
         $("relogin-status").className = "status-line bad-text";
+      } finally {
+        if (run === this.run) this.busy = false;
       }
     },
 
     close() {
       clearTimeout(this.timer);
       this.signin = null;
+      this.run++;
       const d = $("relogin");
       if (d.open) d.close();
     },

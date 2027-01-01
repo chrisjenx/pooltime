@@ -2,6 +2,7 @@
 //! each thing on it, with a history. Nothing is cached, so two generations of the server never
 //! disagree. The text is the owner's own: it is in no log, and an error never repeats it.
 
+pub(super) mod asking;
 mod checks;
 mod closings;
 mod heard;
@@ -12,7 +13,7 @@ mod takeover;
 
 pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
-pub(super) use news::{assistants, at_work};
+pub(super) use news::{assistants, at_work, is_ours};
 pub use takeover::{TakenOver, Wish};
 
 use std::collections::BTreeMap;
@@ -530,6 +531,7 @@ pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListEr
 /// ([`news`]). Needs a tokio runtime.
 pub fn spawn(state: &Arc<FleetState>) {
     news::spawn(state);
+    asking::spawn(state);
     super::routes::setup::spawn(state);
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {

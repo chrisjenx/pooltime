@@ -25,10 +25,14 @@ import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.AttachmentUi
 import dev.pooltime.core.drafts.DraftFile
+import dev.pooltime.core.drafts.PlanDraft
 import dev.pooltime.core.drafts.QuestionDraft
+import dev.pooltime.core.drafts.clearPlanDraft
 import dev.pooltime.core.drafts.clearQuestionDraft
+import dev.pooltime.core.drafts.planDraft
 import dev.pooltime.core.drafts.questionDraft
 import dev.pooltime.core.drafts.questionDraftStale
+import dev.pooltime.core.drafts.savePlanDraft
 import dev.pooltime.core.drafts.saveQuestionDraft
 import dev.pooltime.core.drafts.UPLOAD_INTERRUPTED
 import dev.pooltime.core.drafts.attachmentsOf
@@ -50,6 +54,7 @@ import dev.pooltime.core.transcript.BackgroundItem
 import dev.pooltime.core.transcript.backgroundWork
 import dev.pooltime.core.transcript.Suggestion
 import dev.pooltime.core.transcript.ToolCall
+import dev.pooltime.core.transcript.ToolKind
 import dev.pooltime.core.transcript.Trigger
 import dev.pooltime.core.transcript.apply
 import dev.pooltime.core.transcript.buildItems
@@ -58,6 +63,8 @@ import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.mentionSuggestions
 import dev.pooltime.core.transcript.sessionCommands
 import dev.pooltime.core.transcript.openPlan
+import dev.pooltime.core.transcript.questionsOf
+import dev.pooltime.core.transcript.openQuestion
 import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.onlyInSession
 import dev.pooltime.core.transcript.questionNow
@@ -79,6 +86,7 @@ import dev.pooltime.core.outbox.Surroundings
 import dev.pooltime.core.outbox.answeredElsewhere
 import dev.pooltime.core.outbox.arrivals
 import dev.pooltime.core.outbox.PLAN_APPROVED
+import dev.pooltime.core.outbox.PLAN_REFUSED
 import dev.pooltime.core.outbox.asksOwner
 import dev.pooltime.core.outbox.heldByQuestion
 import dev.pooltime.core.outbox.mayBeThere
@@ -111,6 +119,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -328,6 +337,8 @@ class SessionDetailViewModel(
             Built(items, rows, subs, md, backgroundWork(items), entries)
         }
         .flowOn(compute)
+        // Made once for all who read it.
+        .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
 
     val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, outbox.messages, repo.state, tick) { t, b, all, sessions, _ ->
         // Offline: what it was doing is not known now, so nothing runs and no card or chip is offered.
@@ -397,16 +408,7 @@ class SessionDetailViewModel(
         .conflate()
         .stateIn(viewModelScope, SharingStarted.Eagerly, TranscriptUi())
 
-    init {
-        viewModelScope.launch {
-            transcript.collect { t ->
-                for (i in t.items) if (i is Item.UserText) i.kept?.let { outbox.unseen(it.id, it.delivery == Delivery.NotSeen) }
-            }
-        }
-        viewModelScope.launch { combine(built, outbox.messages, transcriptRepo.state, repo.state, tick) { b, all, t, _, _ -> Triple(b, mine(all), t) }.collect { (b, sent, t) -> settle(b, sent, t) } }
-    }
-
-    /** The messages whose time to show up is being waited for. */
+    /** The messages whose time to show up is being waited for. Above what follows: [settle] can run before the rest of this is there. */
     private val timed = HashSet<String>()
 
     /** The rows last looked through for the words of kept messages, and those messages. */
@@ -416,11 +418,21 @@ class SessionDetailViewModel(
     /** Older pages loaded to find a kept message. */
     private var lookedBack = 0
 
+    init {
+        viewModelScope.launch {
+            transcript.collect { t ->
+                for (i in t.items) if (i is Item.UserText) i.kept?.let { outbox.unseen(it.id, it.delivery == Delivery.NotSeen) }
+            }
+        }
+        viewModelScope.launch { combine(built, outbox.messages, transcriptRepo.state, repo.state, tick) { b, all, t, _, _ -> Triple(b, mine(all), t) }.collect { (b, sent, t) -> settle(b, sent, t) } }
+    }
+
     /** Let go of the kept messages the conversation shows, and look further back for the others. */
     private fun settle(b: Built, sent: List<OutMessage>, t: TranscriptState) {
         val items = b.items
         val open = openCard(items)
         outbox.shows(currentId, open.takeIf { current(b, t) })
+        if (current(b, t)) forget(items)
         if (sent.isEmpty()) return
         val arrived = arrivals(sent, items)
         for ((session, of) in sent.filter { it.id in arrived }.groupBy { it.session }) outbox.arrived(session, of.associate { it.id to arrived.getValue(it.id) })
@@ -445,6 +457,20 @@ class SessionDetailViewModel(
                 tick.update { it + 1 }
             }
         }
+    }
+
+    /**
+     * Picks for a question, and words about a plan, that [items] no longer have open (answered elsewhere,
+     * the turn ended, or another one came) go. Only by the server's word, with the rows built from it. Also
+     * while a card is away because an answer to it is kept, they stay: that can be taken back.
+     */
+    private fun forget(items: List<Item>) {
+        drafts.planDraft(sessionId)?.let { if (questionDraftStale(it.callId, openPlan(items)?.id, settled = true)) drafts.clearPlanDraft(sessionId) }
+        val saved = drafts.questionDraft(sessionId) ?: return
+        // Only the session's own word tells of one the conversation doesn't have.
+        // It doesn't while something is in front of that.
+        val known = !standsIn(saved.callId) || sessionNow()?.let { it.question != null || !asks(it) } == true
+        if (questionDraftStale(saved.callId, questionNow(sessionNow(), items)?.id, settled = known)) drafts.clearQuestionDraft(sessionId)
     }
 
     /** The screen is visible: the transcript follows then, unless the session's machine is offline. */
@@ -541,14 +567,24 @@ class SessionDetailViewModel(
         }
         for (i in cur.images) if (i.id !in present) removed[i.id] = Removed(i, null, expireLater(i.id))
         for (f in cur.files) if (f.id !in present) removed[f.id] = Removed(null, f, expireLater(f.id))
-        local.update {
+        val change: (SessionDetailUi) -> SessionDetailUi = {
             it.copy(
                 reply = text, selStart = selStart, selEnd = selEnd,
                 images = (it.images.filter { i -> i.id in present } + back.values.mapNotNull { r -> r.image }).sortedBy { i -> i.id },
                 files = (it.files.filter { f -> f.id in present } + back.values.mapNotNull { r -> r.file }).sortedBy { f -> f.id },
-                replyEdit = if (bump) it.replyEdit + 1 else it.replyEdit,
             )
         }
+        if (bump) edit(change) else local.update(change)
+    }
+
+    /**
+     * Change the reply from here, not by typing: the field takes it over. The suggestions were for the
+     * text as it was typed and go, so that none is put into a text it doesn't fit.
+     */
+    private fun edit(change: (SessionDetailUi) -> SessionDetailUi) {
+        trigger = null
+        lookup?.cancel()
+        local.update { change(it).copy(suggestions = emptyList(), replyEdit = it.replyEdit + 1) }
     }
 
     private fun expireLater(id: Int): Job = viewModelScope.launch {
@@ -682,37 +718,37 @@ class SessionDetailViewModel(
     /** A chip of an option Claude listed: it goes in the reply (on a line of its own after any text). */
     fun useChoice(choice: String) {
         val text = withChoice(local.value.reply, choice)
-        local.update { it.copy(reply = text, selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
+        edit { it.copy(reply = text, selStart = text.length, selEnd = text.length) }
         saveDraft()
     }
 
     /**
-     * Answer the open question (or plan) with [text]; [answers] is what was picked for each of the
-     * question's questions. Kept until the conversation shows it, as a message is ([Outbox]).
+     * Answer question (or plan) [card] with [text]; [answers] is what was picked for each of the
+     * question's questions. Kept until the conversation shows it, as a message is ([Outbox]). It is for
+     * the card it was given on and no other: another may have come this very moment.
      */
-    fun answer(text: String, answers: List<DialogAnswer> = emptyList()) {
+    fun answer(card: ToolCall, text: String, answers: List<DialogAnswer> = emptyList()) {
         if (text.isBlank()) return
-        // The picks stay with the card, for when the answer is taken back.
+        // The picks (or the words about a plan) stay with the card, for when the answer is taken back.
         drafts.flush()
-        keep(text.trim(), emptyList(), answers)
+        keep(text.trim(), emptyList(), answers, card)
     }
 
-    /** Put [text] in the outbox, for the question or plan open now if one is; false when it can't be kept. */
-    private fun keep(text: String, images: List<PastedImage>, answers: List<DialogAnswer> = emptyList()): Boolean {
+    /** Put [text] in the outbox, for question or plan [card], else for the one open now if one is; false when it can't be kept. */
+    private fun keep(text: String, images: List<PastedImage>, answers: List<DialogAnswer> = emptyList(), card: ToolCall? = null): Boolean {
         val t = transcript.value
         val items = shown()
         val s = ui.value.session
         // One that takes no message as its answer holds it back until it is over.
-        val message = answers.isEmpty() && t.takesNoText
-        val question = t.question?.takeUnless { message }
-        val plan = t.plan?.takeIf { t.question == null }
+        val message = card == null && t.takesNoText
+        val of = card?.let { inConversation(it, items) } ?: if (message) null else t.question ?: t.plan
         return keeping {
             // Nothing is taken from the composer or the card when it fails.
             outbox.add(
                 OutMessage(
                     outbox.id(), currentId, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(),
-                    card = question?.id ?: plan?.id, plan = plan != null,
-                    dialog = question?.id ?: plan?.id, answers = answers,
+                    card = of?.id, plan = of?.kind == ToolKind.ExitPlanMode,
+                    dialog = of?.id, answers = answers,
                     asked = !message && s?.let(::asksOwner) == true,
                     // This device's own copy may lack what came since: the time tells then.
                     known = saying(items, text), after = items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached },
@@ -720,6 +756,13 @@ class SessionDetailViewModel(
                 images,
             )
         }
+    }
+
+    /** [card], or its own call where it came into the conversation [items] after it was shown. */
+    private fun inConversation(card: ToolCall, items: List<Item>): ToolCall {
+        if (!standsIn(card.id)) return card
+        fun asked(c: ToolCall) = questionsOf(c.input).map { it.question }
+        return openQuestion(items)?.takeIf { asked(it) == asked(card) } ?: card
     }
 
     /** Send kept message [id] again, or now if it waits. */
@@ -770,9 +813,14 @@ class SessionDetailViewModel(
         val m = outbox.messages.value.firstOrNull { it.id == id } ?: return
         if (m.state == OutState.Sending || (mayBeThere(m) && !neverShown(id))) return tooLate()
         val kept = Outbox.Kept(m, outbox.imagesOf(id))
-        // The card still has the picks; an approval has no words to edit.
-        val onCard = if (m.plan) m.text == PLAN_APPROVED else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null
-        if (onCard && m.card == openCard(shown())) return outbox.delete(id)
+        // The card still has the picks, or the words about a plan; an approval has none to edit.
+        val words = if (m.plan) planDraft(m.card.orEmpty())?.takeIf { m.text == (PLAN_REFUSED + it.text).trim() } else null
+        val onCard = if (m.plan) m.text == PLAN_APPROVED || words != null else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null
+        if (onCard && m.card == openCard(shown())) {
+            // Where they can be edited at once.
+            words?.let { savePlan(it.copy(open = true)) }
+            return outbox.delete(id)
+        }
         val before = local.value
         var next = nextAttachmentId(before.images.map { it.id }, before.files.map { it.id }, setAside())
         var text = m.text
@@ -783,10 +831,10 @@ class SessionDetailViewModel(
         }.reversed()
         for (i in images) text = text.replace("\u0000${i.id}\u0000", imageToken(i.id))
         val typed = before.reply
-        local.update {
+        edit {
             it.copy(
                 reply = if (typed.isBlank()) text else "$text\n\n$typed", selStart = text.length, selEnd = text.length,
-                images = (it.images + images).sortedBy { i -> i.id }, replyEdit = it.replyEdit + 1,
+                images = (it.images + images).sortedBy { i -> i.id },
             )
         }
         // In the draft first, so it is on the disk all the time.
@@ -799,7 +847,7 @@ class SessionDetailViewModel(
                 // Sent, or written on, since.
                 if (local.value.reply != after) return@Undo
                 if (!keeping { outbox.putBack(kept) }) return@Undo
-                local.update { it.copy(reply = before.reply, selStart = before.selStart, selEnd = before.selEnd, images = before.images, files = before.files, replyEdit = it.replyEdit + 1) }
+                edit { it.copy(reply = before.reply, selStart = before.selStart, selEnd = before.selEnd, images = before.images, files = before.files) }
                 saveNow()
             },
         )
@@ -818,21 +866,10 @@ class SessionDetailViewModel(
         if (!draft.empty) repo.answerBegun(currentId, callId)
     }
 
-    init {
-        // Picks for a question that is no longer open (answered elsewhere, the turn ended, or
-        // another question came) go.
-        viewModelScope.launch {
-            transcript.collect { t ->
-                val saved = drafts.questionDraft(sessionId) ?: return@collect
-                // Also while its card is away because an answer to it is kept: that can be taken back.
-                val open = questionNow(sessionNow(), t.items.filterNot { it is Item.UserText && it.pending })?.id
-                // Only the session's own word tells of one the conversation doesn't have.
-                // It doesn't while something is in front of that.
-                val known = !standsIn(saved.callId) || sessionNow()?.let { it.question != null || !asks(it) } == true
-                if (questionDraftStale(saved.callId, open, settled = t.loaded && !t.cached && known)) drafts.clearQuestionDraft(sessionId)
-            }
-        }
-    }
+    /** What was written about plan [callId], kept as [questionDraft] is; null when nothing was. */
+    fun planDraft(callId: String): PlanDraft? = drafts.planDraft(sessionId)?.takeIf { it.callId == callId }
+
+    fun savePlan(draft: PlanDraft) = drafts.savePlanDraft(sessionId, draft)
 
     /** A file the transcript links to, from the session's machine. */
     suspend fun loadFile(path: String): ByteArray {
@@ -846,10 +883,10 @@ class SessionDetailViewModel(
      * was (in place of a selection), in line with the text, and the cursor goes after it.
      */
     fun addImage(ext: String, base64: String) {
-        local.update {
+        edit {
             val id = nextAttachmentId(it.images.map { i -> i.id }, it.files.map { f -> f.id }, setAside())
             val put = insertInline(it.reply, it.selStart, it.selEnd, imageToken(id))
-            it.copy(images = it.images + PastedImage(id, ext, base64), reply = put.text, selStart = put.cursor, selEnd = put.cursor, replyEdit = it.replyEdit + 1)
+            it.copy(images = it.images + PastedImage(id, ext, base64), reply = put.text, selStart = put.cursor, selEnd = put.cursor)
         }
         saveDraft()
     }
@@ -925,7 +962,7 @@ class SessionDetailViewModel(
         // One place at a time: it leaves the composer once it is kept, and is a bubble from then on.
         if (!keep(text, l.images)) return
         forgetAll()
-        local.update { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), files = emptyList(), replyEdit = it.replyEdit + 1) }
+        edit { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), files = emptyList()) }
         drafts.clear(draftKey)
     }
 
@@ -1000,7 +1037,7 @@ class SessionDetailViewModel(
     private val uploadComposer = object : UploadComposer {
         override fun add(name: String, mime: String, size: Long?): Int {
             val (put, id) = local.value.toDraft().withUpload(name, mime, size, after = setAside())
-            local.update { it.withDraft(put).copy(replyEdit = it.replyEdit + 1) }
+            edit { it.withDraft(put) }
             saveNow()
             return id
         }
@@ -1019,7 +1056,7 @@ class SessionDetailViewModel(
 
         override fun shared(s: dev.pooltime.core.Shared) {
             val put = local.value.toDraft().withShared(s, session = true, after = setAside())
-            local.update { it.withDraft(put).copy(replyEdit = it.replyEdit + 1) }
+            edit { it.withDraft(put) }
             saveNow()
         }
     }

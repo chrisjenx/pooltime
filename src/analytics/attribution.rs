@@ -404,6 +404,12 @@ impl ProjectCache {
         Some(hash)
     }
 
+    /// Forget what was mapped: labels were pruned ([`crate::store::prune`]), so the next request
+    /// of each directory writes its label again.
+    pub fn clear(&self) {
+        lock(&self.known).clear();
+    }
+
     #[cfg(test)]
     fn seen(&self, hash: &str) -> Option<Seen> {
         lock(&self.known).get(hash).copied()

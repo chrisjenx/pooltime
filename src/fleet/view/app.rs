@@ -35,6 +35,7 @@ pub const LEFT_INTO_MOVE: Duration = Duration::from_secs(10);
 const MOVE_UNLISTED_FOR: Duration = Duration::from_secs(30);
 /// How long a first ctrl+x (or Esc on typed text) waits for the second.
 const CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
+const QUIT_AGAIN: &str = "Press Ctrl-C again to exit";
 /// How long a new session to open waits to be listed when its answer did not carry its row
 /// (an older agent or server).
 const ATTACH_WAIT: Duration = Duration::from_secs(30);
@@ -58,7 +59,7 @@ pub const STARTING_ID: &str = "\u{2}starting";
 pub fn is_starting(id: &str) -> bool {
     id.starts_with(STARTING_ID)
 }
-/// How long that row waits for the fleet to list the session.
+/// How long that row waits for the fleet to list the session, once it is said to have started.
 const STARTING_MAX: Duration = Duration::from_secs(90);
 /// How far another machine's clock may be behind this one's, for a new session's `created_at`.
 const CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
@@ -418,6 +419,8 @@ pub(super) struct Pending {
     automated: HashMap<String, (Option<Automated>, Instant)>,
     untagged: HashMap<String, Option<Automated>>,
     names: HashMap<String, (String, Instant)>,
+    /// The name each of those replaces (put back when the fleet refuses).
+    renamed: HashMap<String, String>,
     orders: HashMap<String, (u64, Instant)>,
     pin_orders: HashMap<String, (u32, Instant)>,
     stopped: HashMap<String, Instant>,
@@ -928,6 +931,20 @@ impl App {
         let (filter, mode) = (self.filter(), self.mode);
         let mut all = entries(&self.snap, &filter, mode, collapsed, &hidden, assists);
         let key = GroupKey::State(Group::Assistants);
+        // Folded, the group says how many wait.
+        if matches!(all.first(), Some(Entry::Header(h)) if h.key == key && h.collapsed) {
+            let open = entries(&self.snap, &filter, mode, &HashSet::new(), &hidden, assists);
+            let its = open.iter().skip(1);
+            let its = its.take_while(|e| !matches!(e, Entry::Header(_)));
+            let waits = its.filter(|e| match e {
+                Entry::Session(i) => self.assistant_waits(&self.snap.sessions[*i]),
+                _ => false,
+            });
+            let n = waits.count();
+            if let (Entry::Header(h), 1..) = (&mut all[0], n) {
+                h.inside = format!("{n} waiting");
+            }
+        }
         // Those that wait for their owner come first.
         if matches!(all.first(), Some(Entry::Header(h)) if h.key == key) {
             let end = all[1..].iter().position(|e| matches!(e, Entry::Header(_)));
@@ -959,11 +976,16 @@ impl App {
         all
     }
 
-    /// Whether the assistant `s` waits for its owner. One that is paused waits for nothing but to go on.
-    fn assistant_waits(&self, s: &FleetSession) -> bool {
-        let h = self.list_of(s);
-        let paused = h.is_some_and(|h| h.running == Running::Paused);
-        !paused && (h.is_some_and(|h| h.waits()) || needs_owner(&s.info))
+    /// Whether the assistant `s` waits for its owner, by what its row says. One that is paused waits for
+    /// nothing but to go on, and with its machine offline only what of its list is open can be done.
+    pub(super) fn assistant_waits(&self, s: &FleetSession) -> bool {
+        let Some(h) = self.list_of(s).filter(|h| h.running != Running::Paused) else {
+            return false;
+        };
+        match s.offline_since {
+            Some(_) => h.waits() && !h.is_ready(),
+            None => h.waits() || needs_owner(&s.info),
+        }
     }
 
     /// Every list row the cursor can rest on (headers too), with the section it belongs to.
@@ -1093,6 +1115,12 @@ impl App {
         }
         self.keep_starting(Instant::now());
         self.flags_seen(Instant::now());
+        // The names to go back to are those the fleet has now.
+        for s in &self.snap.sessions {
+            if let Some(had) = self.pending.renamed.get_mut(&s.info.session_id) {
+                had.clone_from(&s.info.name);
+            }
+        }
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
@@ -1127,6 +1155,7 @@ impl App {
         keep_pending(&mut p.automated, all, now, |i| &mut i.automated);
         p.untagged.retain(|id, _| p.automated.contains_key(id));
         keep_pending(&mut p.names, all, now, |i| &mut i.name);
+        p.renamed.retain(|id, _| p.names.contains_key(id));
         keep_pending(&mut p.orders, all, now, |i| &mut i.order);
         keep_pending(&mut p.pin_orders, all, now, |i| &mut i.pin_order);
         p.stopped.retain(|id, at| match info(all, id) {
@@ -1274,9 +1303,12 @@ impl App {
     }
 
     pub fn status_now(&self, now: Instant) -> Option<&Status> {
+        // It is only true as long as a second press would quit.
+        let quits = self.input.is_empty() && within(self.quit_armed, now, CONFIRM_WINDOW);
         self.status
             .as_ref()
             .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
+            .filter(|s| quits || s.text != QUIT_AGAIN)
             .or(self.waiting_open.as_ref().map(|w| &w.status))
             .or_else(|| self.reply_back())
     }
@@ -1336,7 +1368,10 @@ impl App {
                 ));
                 return false;
             }
-            now.duration_since(st.since) <= STARTING_MAX
+            // Until the answer comes, however long that takes (a repo is cloned first): it may be that
+            // the start failed, and what was typed is only here.
+            let answered = st.job.is_some() || st.session_id.is_some();
+            !answered || now.duration_since(st.since) <= STARTING_MAX
         });
         for st in &self.starting {
             self.snap.sessions.push(st.row.clone());
@@ -1357,6 +1392,12 @@ impl App {
                 self.pending_select = Some(awaited);
             }
         }
+    }
+
+    /// As when a list comes at `now`.
+    #[cfg(test)]
+    pub(super) fn keep_started(&mut self, now: Instant) {
+        self.refresh_starting(now);
     }
 
     /// Take the starting rows out of the snapshot and put back those still waiting.
@@ -1416,6 +1457,7 @@ impl App {
         let mut open = new.attach;
         if let Some(st) = at.map(|i| &mut self.starting[i]) {
             st.job = Some((new.machine.clone(), new.job_id.clone()));
+            st.since = now;
             st.session_id = new.session_id.clone();
             st.real = new.row.clone();
             open |= st.open;
@@ -1840,6 +1882,8 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        // Most terminals paste a line's end as Enter sends it.
+        let text = &text.replace("\r\n", "\n").replace('\r', "\n");
         if self.on_start() {
             self.start_paste(text);
             return Action::None;
@@ -1918,14 +1962,28 @@ impl App {
         }
     }
 
+    /// The session under the cursor, to change it; none, and why, while it is still being started: no
+    /// machine has it yet.
+    fn session_to_change(&mut self, now: Instant) -> Option<FleetSession> {
+        let s = self.selected_session()?.clone();
+        if is_starting(&s.info.session_id) {
+            let why = format!("{} is still starting: try again in a moment", s.info.name);
+            self.set_status(why, false, now);
+            return None;
+        }
+        Some(s)
+    }
+
     fn toggle_pin(&mut self, now: Instant) -> Action {
-        let Some(s) = self.selected_session().cloned() else {
+        let Some(s) = self.session_to_change(now) else {
             return Action::None;
         };
         let want = !s.info.pinned;
-        self.pending
-            .pins
-            .insert(s.info.session_id.clone(), (want, now));
+        // One that is offline is refused, so nothing changes.
+        if s.offline_since.is_none() {
+            let id = s.info.session_id.clone();
+            self.pending.pins.insert(id, (want, now));
+        }
         self.apply_pending(now);
         self.fix_selection();
         self.reply_left(now);
@@ -1934,7 +1992,7 @@ impl App {
 
     /// Alt+A: tag the selected session automated, or untag it.
     fn toggle_automated(&mut self, now: Instant) -> Action {
-        let Some(s) = self.selected_session().cloned() else {
+        let Some(s) = self.session_to_change(now) else {
             return Action::None;
         };
         if !self.can_automate() {
@@ -1943,10 +2001,20 @@ impl App {
             return Action::None;
         }
         let (id, had) = (s.info.session_id.clone(), s.info.automated.clone());
-        let want = had.is_none();
-        let tag = want.then(Automated::default);
-        self.pending.untagged.insert(id.clone(), had);
-        self.pending.automated.insert(id, (tag, now));
+        // A paused assistant's that waits for the owner is listed as theirs, tagged all the same.
+        let want = had.is_none() && !s.info.handed_over;
+        if s.info.handed_over {
+            let text = format!(
+                "{} stays yours, also once its assistant goes on",
+                s.info.name
+            );
+            self.set_status(text, false, now);
+        }
+        if s.offline_since.is_none() {
+            let tag = want.then(Automated::default);
+            self.pending.untagged.insert(id.clone(), had);
+            self.pending.automated.insert(id, (tag, now));
+        }
         self.apply_pending(now);
         self.fix_selection();
         self.reply_left(now);
@@ -1975,6 +2043,7 @@ impl App {
         p.automated.remove(session_id);
         let tag = p.untagged.remove(session_id);
         p.names.remove(session_id);
+        let name = p.renamed.remove(session_id);
         p.orders.remove(session_id);
         p.pin_orders.remove(session_id);
         p.stopped.remove(session_id);
@@ -1987,6 +2056,12 @@ impl App {
                 .find(|s| s.info.session_id == session_id)
             {
                 s.info.pinned = !want;
+            }
+        }
+        if let Some(name) = name {
+            let all = self.snap.sessions.iter_mut();
+            for s in all.filter(|s| s.info.session_id == session_id) {
+                s.info.name.clone_from(&name);
             }
         }
         if let Some(had) = tag {
@@ -2063,6 +2138,10 @@ impl App {
                 };
                 Action::None
             }
+            // The cursor stays on the session whose name is being typed.
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if self.renaming.is_some() => {
+                Action::None
+            }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let delta = if kind == MouseEventKind::ScrollDown {
                     1
@@ -2135,6 +2214,11 @@ impl App {
                 self.close_place_pick();
                 return Action::None;
             }
+            KeyCode::Char('c') if ctrl && self.move_pick.is_some() => {
+                self.move_pick = None;
+                return Action::None;
+            }
+            KeyCode::Char('c') if ctrl && self.clear_typed() => return Action::None,
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             // Claude Code's agent view closes on ctrl+z too, rather than suspending.
             KeyCode::Char('z') if ctrl => return Action::Quit,
@@ -2205,8 +2289,13 @@ impl App {
                 if name.is_empty() || name == s.info.name || name == self.rename_from.trim() {
                     return Action::None;
                 }
-                self.pending.names.insert(id, (name.clone(), now));
-                self.apply_pending(now);
+                if s.offline_since.is_none() {
+                    // Of two quick ones, the name before the first.
+                    let had = self.pending.renamed.entry(id.clone());
+                    had.or_insert_with(|| s.info.name.clone());
+                    self.pending.names.insert(id, (name.clone(), now));
+                    self.apply_pending(now);
+                }
                 Action::Rename(s, name)
             }
             _ => self.edit_key(key).unwrap_or(Action::None),
@@ -2242,6 +2331,12 @@ impl App {
                     let why = format!(
                         "not sent: {name} waits at a permission prompt · your reply is kept"
                     );
+                    self.set_status(why, true, now);
+                    return Some(Action::None);
+                }
+                if is_starting(&s.info.session_id) {
+                    let name = &s.info.name;
+                    let why = format!("not sent: {name} is still starting · your reply is kept");
                     self.set_status(why, true, now);
                     return Some(Action::None);
                 }
@@ -2482,11 +2577,11 @@ impl App {
         self.files.answers.insert(key, files);
     }
 
-    /// Whether the text before byte `start` of the input is empty or only `@machine`/`@repo`
+    /// Whether the text before character `start` of the input is empty or only `@machine`/`@repo`
     /// targets, so a word at `start` is the first word of the prompt the session gets.
     fn only_targets_before(&self, start: usize) -> bool {
-        let before = self.input.text.get(..start).unwrap_or_default();
-        let req = NewSession::parse(before, &Targets::of(&self.snap));
+        let before: String = self.input.text.chars().take(start).collect();
+        let req = NewSession::parse(&before, &Targets::of(&self.snap));
         req.prompt.is_empty()
     }
 
@@ -2574,7 +2669,7 @@ impl App {
                 self.toggle_dismissed(now);
                 Action::None
             }
-            KeyCode::Char('l') if ctrl => match self.selected_session().cloned() {
+            KeyCode::Char('l') if ctrl => match self.session_to_change(now) {
                 Some(s) if self.can_respawn() => Action::Respawn(s),
                 Some(_) => {
                     let why = "the fleet server can't respawn sessions: update pooltime there";
@@ -2584,7 +2679,7 @@ impl App {
                 None => Action::None,
             },
             KeyCode::Char('r') if ctrl => {
-                if let Some(s) = self.selected_session() {
+                if let Some(s) = self.session_to_change(now) {
                     let mut name = Input::default();
                     name.set(&s.info.name);
                     let (id, from) = (s.info.session_id.clone(), s.info.name.clone());
@@ -2653,7 +2748,14 @@ impl App {
                 self.help = !self.help;
                 Action::None
             }
-            KeyCode::Char('p') if !ctrl && !alt && self.input.is_empty() && !self.finding => {
+            // With nothing to switch between it is a letter as any other.
+            KeyCode::Char('p')
+                if !ctrl
+                    && !alt
+                    && self.input.is_empty()
+                    && !self.finding
+                    && self.profiles().len() > 1 =>
+            {
                 self.cycle_profile();
                 Action::None
             }
@@ -2691,6 +2793,26 @@ impl App {
         true
     }
 
+    /// ctrl+c in another field than the prompt: what is typed there goes, and a new name or the search
+    /// ends. ctrl+y brings a reply back. Whether there was anything.
+    fn clear_typed(&mut self) -> bool {
+        let field = self.renaming.is_some() || self.finding || self.peek;
+        // A permission prompt is in the box's place, with no words being typed for it.
+        let asked = self.renaming.is_none() && matches!(self.ask_words(), Some(None));
+        if !field || asked || (self.renaming.is_none() && self.editing().is_empty()) {
+            return false;
+        }
+        if self.renaming.take().is_none() {
+            self.editing().clear();
+            if !self.peek {
+                self.finding = false;
+                self.fix_selection();
+            }
+        }
+        self.quit_armed = None;
+        true
+    }
+
     /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit.
     pub(super) fn interrupt(&mut self, now: Instant) -> Action {
         if !self.input.is_empty() {
@@ -2703,7 +2825,7 @@ impl App {
             return Action::Quit;
         }
         self.quit_armed = Some(now);
-        self.set_status("Press Ctrl-C again to exit", false, now);
+        self.set_status(QUIT_AGAIN, false, now);
         Action::None
     }
 
@@ -2815,6 +2937,11 @@ impl App {
             } else {
                 ids
             };
+            // One that is still starting is no session yet.
+            let ids: Vec<String> = ids.into_iter().filter(|id| !is_starting(id)).collect();
+            if ids.is_empty() {
+                return Action::None;
+            }
             self.armed = Some((ids, now));
             return Action::None;
         }
@@ -2822,7 +2949,7 @@ impl App {
             self.hide_set_up(now);
             return Action::None;
         }
-        let Some(s) = self.selected_session().cloned() else {
+        let Some(s) = self.session_to_change(now) else {
             return Action::None;
         };
         if self.ask_to_stop(&s, now) || self.ask_to_turn(&s, now) {
@@ -2889,6 +3016,17 @@ impl App {
         else {
             return Action::None;
         };
+        let by_age = matches!(sec, GroupKey::Project(_) | GroupKey::Folder { .. });
+        if by_age {
+            let why =
+                "by folder, sessions stand by age: ctrl+s twice for the list by state, to reorder them";
+            self.set_status(why, false, now);
+            return Action::None;
+        }
+        if [&s, &n].iter().any(|x| is_starting(&x.info.session_id)) {
+            self.set_status("not moved: a session is still starting", false, now);
+            return Action::None;
+        }
         // Those that wait for their owner stand above the others, whatever their order.
         let assists = *sec == GroupKey::State(Group::Assistants);
         if assists && self.assistant_waits(&s) != self.assistant_waits(&n) {
@@ -2910,11 +3048,13 @@ impl App {
             (true, false) => (b + 1, b),
         };
         let mut out = Vec::new();
+        let away = [&s, &n].iter().any(|x| x.offline_since.is_some());
         for (x, v) in [(s, mine), (n, theirs)] {
             if x.info.order != Some(v) {
-                self.pending
-                    .orders
-                    .insert(x.info.session_id.clone(), (v, now));
+                if !away {
+                    let id = x.info.session_id.clone();
+                    self.pending.orders.insert(id, (v, now));
+                }
                 out.push((x, v));
             }
         }
@@ -2935,10 +3075,11 @@ impl App {
         let (Some(a), Some(b)) = (s.info.pin_order, n.info.pin_order) else {
             return Action::None;
         };
-        for (x, v) in [(&s, b), (&n, a)] {
-            self.pending
-                .pin_orders
-                .insert(x.info.session_id.clone(), (v, now));
+        if s.offline_since.is_none() {
+            for (x, v) in [(&s, b), (&n, a)] {
+                let id = x.info.session_id.clone();
+                self.pending.pin_orders.insert(id, (v, now));
+            }
         }
         self.apply_pending(now);
         self.fix_selection();
@@ -4844,6 +4985,7 @@ mod tests {
         }
 
         // A reply numbers its own images from 1; one whose tag was deleted is not sent.
+        a.select(&RowId::session("1"));
         a.handle_key(key(KeyCode::Char(' ')), now);
         assert!(a.peek);
         a.add_image(shot.clone(), now);
@@ -4882,6 +5024,7 @@ mod tests {
         ));
 
         // The quick reply box.
+        a.select(&RowId::session("1"));
         a.handle_key(key(KeyCode::Char(' ')), now);
         assert!(a.peek);
         type_text(&mut a, "go", now);

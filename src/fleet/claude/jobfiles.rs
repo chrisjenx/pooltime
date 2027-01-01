@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
+use crate::fleet::proto::FOLDER_GONE;
 use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
 
 const RETRIES: u8 = 5;
@@ -113,7 +114,8 @@ pub fn forget_worktree(config_dir: &Path, job_id: &str) -> Result<()> {
 /// Make a job that has no process able to start again when the folder Claude Code recorded for it is
 /// gone: Claude Code refuses that, though the conversation is whole. A removed worktree
 /// (`<project>/.claude/worktrees/<name>`, which a moved session is recorded in, and removes once its
-/// work is done) gives way to the project's folder: that is recorded, and returned. Any other folder
+/// work is done) gives way to the project's folder, and a folder gone from a worktree that is there to
+/// that worktree: that is recorded, and returned. Any other folder
 /// is an error that says what to do. `None`: nothing stands in the way, as far as can be told.
 pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathBuf>> {
     let recorded = super::state::read(config_dir, job_id).and_then(|s| s.cwd);
@@ -122,7 +124,7 @@ pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathB
     };
     let Some(project) = project_left(&cwd) else {
         bail!(
-            "its folder is gone. Make it again on the session's machine, then open it: mkdir -p {}",
+            "{FOLDER_GONE}. Make it again on the session's machine, then try again: mkdir -p {}",
             crate::util::shell_quote(&cwd)
         );
     };
@@ -141,17 +143,47 @@ pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathB
     Ok(Some(project.into()))
 }
 
+/// Where a job recorded in `cwd` starts: there, or in its project's folder once that worktree is gone
+/// ([`leave_gone_folder`]). `None`: nowhere.
+pub(crate) fn starts_in(cwd: &str) -> Option<&str> {
+    match Path::new(cwd).is_dir() {
+        true => Some(cwd),
+        false => project_left(cwd),
+    }
+}
+
+/// Where worktrees are, in the folder they were made in.
+const TREES: &str = "/.claude/worktrees/";
+
+/// Whether a job that was in `cwd` and goes on in `at` ([`starts_in`]) may be among others there: always,
+/// but where `at` is its own worktree, of which only a folder is gone.
+pub(crate) fn left_worktree(cwd: &str, at: &str) -> bool {
+    let tree = at
+        .rsplit_once(TREES)
+        .is_some_and(|(_, name)| !name.is_empty() && !name.contains('/'));
+    // Not in one that was made in that.
+    let inside = Path::new(cwd)
+        .strip_prefix(at)
+        .is_ok_and(|rest| !format!("/{}", rest.display()).contains(TREES));
+    !(tree && inside)
+}
+
 /// Whether nothing is at `folder`. One that can't be looked at (no permission) is not known gone.
 pub(crate) fn is_gone(folder: &Path) -> bool {
     folder.is_absolute()
         && std::fs::metadata(folder).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// The nearest folder still there that the worktree `cwd` is (in) was made in: a worktree can itself
-/// be in another's folder.
+/// The nearest folder still there that `cwd` belongs to: its worktree, where only a folder in that is
+/// gone, or else what the worktree was made in, which can itself be another worktree.
 fn project_left(cwd: &str) -> Option<&str> {
     let mut at = cwd;
-    while let Some((project, _)) = at.rsplit_once("/.claude/worktrees/") {
+    while let Some((project, inside)) = at.rsplit_once(TREES) {
+        let name = inside.split('/').next().unwrap_or_default();
+        let tree = &cwd[..project.len() + TREES.len() + name.len()];
+        if !name.is_empty() && Path::new(tree).is_dir() {
+            return Some(tree);
+        }
         if Path::new(project).is_dir() {
             return Some(project);
         }
@@ -254,6 +286,52 @@ pub fn set_read_only(config_dir: &Path, job_id: &str, only: Option<&[String]>) -
         let flags = super::read_only::changed(flags.unwrap_or_default(), only);
         obj.insert("respawnFlags".into(), Value::Array(flags));
     })
+}
+
+/// pooltime's file in `jobs/<id>/` of a session that can only read: the flags that make it so. They hold
+/// whatever becomes of those in `state.json`, which Claude Code rewrites. It goes with the job.
+pub(super) const READ_ONLY: &str = "pooltime-read-only.json";
+
+/// Note that job `job_id` can only read, with the flags `only`; without them, that it no longer is so.
+pub fn note_read_only(config_dir: &Path, job_id: &str, only: Option<&[String]>) -> Result<()> {
+    let file = job_path(config_dir, job_id).context("invalid job id")?;
+    let file = file.join(READ_ONLY);
+    let clear = || match std::fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let is_link = || std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink());
+    let done = match only {
+        None => clear(),
+        // Not through a link, to where that leads.
+        Some(_) if is_link() => clear(),
+        Some(_) => Ok(()),
+    };
+    let write = |only| crate::fsutil::atomic_write(&file, &serde_json::to_vec(only)?, 0o600);
+    done.and_then(|()| only.map_or(Ok(()), write))
+        .with_context(|| format!("noting in {} what the session can do", file.display()))
+}
+
+/// The flags that [`note_read_only`] noted; `None`: there is no note, so the session isn't to be held to
+/// reading. An error is always of a note that is there: nothing else that goes wrong may hold a session.
+pub fn noted_read_only(config_dir: &Path, job_id: &str) -> Result<Option<Vec<String>>> {
+    let file = job_path(config_dir, job_id).map(|d| d.join(READ_ONLY));
+    let Some(file) = file.filter(|f| std::fs::symlink_metadata(f).is_ok()) else {
+        return Ok(None);
+    };
+    let text = match crate::fsutil::read_own_file(&file) {
+        // Let work just now.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(anyhow::Error::from),
+    };
+    text.and_then(|t| Ok(serde_json::from_str(&t)?))
+        .map(Some)
+        .with_context(|| {
+            format!(
+                "the session may only read, by {}, and how can't be read there",
+                file.display()
+            )
+        })
 }
 
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
@@ -507,6 +585,11 @@ mod tests {
                 format!("{app}/.claude/worktrees/gone/web"),
                 Some(Some(app.clone())),
             ),
+            // Only a folder in it is gone: the worktree has its work still.
+            (
+                format!("{app}/.claude/worktrees/kept/web/src"),
+                Some(Some(format!("{app}/.claude/worktrees/kept"))),
+            ),
             (
                 format!("{app}/.claude/worktrees/kept/.claude/worktrees/gone"),
                 Some(Some(format!("{app}/.claude/worktrees/kept"))),
@@ -549,5 +632,34 @@ mod tests {
         assert_eq!(leave_gone_folder(none.path(), "abc").unwrap(), None);
         let odd = config_with_state("[]");
         assert_eq!(leave_gone_folder(odd.path(), "abc").unwrap(), None);
+    }
+
+    /// One that is out of its worktree is told, as it would go on in a folder that others use.
+    #[test]
+    fn a_session_is_in_its_worktree_still_only_inside_of_that() {
+        for (cwd, at, left) in [
+            (
+                "/r/app/.claude/worktrees/a/web",
+                "/r/app/.claude/worktrees/a",
+                false,
+            ),
+            ("/r/app/.claude/worktrees/a", "/r/app", true),
+            // Worktrees kept in other places.
+            ("/r/app-fix", "/r/app", true),
+            ("/r/app/.worktrees/fix", "/r/app", true),
+            (
+                "/r/app/.claude/worktrees/ab",
+                "/r/app/.claude/worktrees/a",
+                true,
+            ),
+            // One made in another.
+            (
+                "/r/app/.claude/worktrees/a/web/.claude/worktrees/b",
+                "/r/app/.claude/worktrees/a",
+                true,
+            ),
+        ] {
+            assert_eq!(left_worktree(cwd, at), left, "{cwd} in {at}");
+        }
     }
 }

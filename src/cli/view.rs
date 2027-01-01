@@ -167,6 +167,9 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
     let before = interactive.then(|| view::upgrade::take(&dir)).flatten();
     let _screen = view::upgrade::GiveBack;
     let cfg = ViewConfig::load(&dir)?;
+    if interactive && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        anyhow::bail!("the view needs a terminal: `pooltime view --json` prints the sessions");
+    }
     if let Some(ViewCmd::AttachPty {
         machine,
         session,

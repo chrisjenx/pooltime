@@ -409,6 +409,10 @@ impl HttpRelay {
 impl super::peers::Relay for HttpRelay {
     async fn send(&self, req: super::peers::SendRequest) -> Result<(), super::peers::RelayError> {
         let r = self.post(&req).await;
+        if r.is_ok() {
+            // It works again: nothing for doctor to warn about.
+            let _ = std::fs::remove_file(&self.error_file);
+        }
         if let Err(e) = &r {
             let record =
                 serde_json::json!({"at_ms": crate::util::now_ms(), "error": e.to_string()});
@@ -424,18 +428,19 @@ impl super::peers::Relay for HttpRelay {
     }
 }
 
-/// The last relay failure recorded in `file` ([`RELAY_ERROR_FILE`]), with its age.
+/// A relay failure older than this says nothing about now, even when no message went out since.
+const RELAY_ERROR_FOR: Duration = Duration::from_secs(3600);
+
+/// The relay failure recorded in `file` ([`RELAY_ERROR_FILE`]), with its age, when it is recent and no
+/// message got through since.
 pub(crate) fn last_relay_error(file: &Path) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let error = v.get("error")?.as_str()?;
     let ago = v
         .get("at_ms")
         .and_then(serde_json::Value::as_u64)
-        .map(|at| crate::util::now_ms().saturating_sub(at) / 1000);
-    Some(match ago {
-        Some(s) => format!("{error} ({s} s ago)"),
-        None => error.to_owned(),
-    })
+        .map(|at| Duration::from_millis(crate::util::now_ms().saturating_sub(at)))?;
+    (ago < RELAY_ERROR_FOR).then(|| format!("{error} ({} ago)", crate::util::human_duration(ago)))
 }
 
 /// Drives the stand-ins: re-applies the snapshot every [`PEERS_TICK`] and relays each line a
@@ -1224,6 +1229,14 @@ async fn report_loop(
                             .iter()
                             .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
                     );
+                }
+                // Sessions that can only read, and lost the flags for it.
+                for p in profiles.all() {
+                    let default = profiles.default().id.as_str();
+                    let its = |s: &&SessionInfo| s.profile.as_deref().unwrap_or(default) == p.id;
+                    if !listing.failed.contains(&p.id) {
+                        p.cli.hold_pass(sessions.iter().filter(its));
+                    }
                 }
                 // Sessions on an older Claude Code than their profile's: marked, and respawned
                 // when asked for or idle.
@@ -7439,8 +7452,13 @@ esac
                 Err(RelayError::Refused("not allowed".into()))
             );
             assert_eq!(relay.send(req.clone()).await, Err(RelayError::Timeout));
-            assert!(last_relay_error(&dir.path().join("peers-error.json"))
-                .is_some_and(|e| e.contains("timed out")));
+            let recorded = dir.path().join("peers-error.json");
+            assert!(last_relay_error(&recorded).is_some_and(|e| e.contains("timed out")));
+            // An old one is no news.
+            let old = crate::util::now_ms() - 2 * 3_600_000;
+            let text = serde_json::json!({"at_ms": old, "error": "timed out"}).to_string();
+            std::fs::write(&recorded, text).unwrap();
+            assert_eq!(last_relay_error(&recorded), None);
 
             let port = crate::test_ports::reserve();
             let gone = HttpRelay::new(

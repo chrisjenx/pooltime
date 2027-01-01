@@ -3,6 +3,7 @@
 //! owner uses their own Firebase project (`docs/push.md`). Logs carry counts and outcomes only:
 //! never device tokens, access tokens or the service account.
 
+pub mod asks;
 pub mod fcm;
 pub mod gate;
 mod news_store;
@@ -21,12 +22,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use self::asks::{Alerts, Item, Look, Pace};
 use self::fcm::{Fcm, Outcome};
 use self::gate::{Held, News, Still};
 use self::remind::{Reminders, Wait};
 use self::watch::{Detector, Limiter, Transition};
 use super::auth::FleetAuth;
 pub use super::auth::PushToken;
+use super::lists::asking::Asking;
 use super::FleetState;
 use crate::config::{AndroidPushCfg, PushCfg, PushEvent};
 use crate::fleet::proto::{FleetSession, NewsOutcome, Snapshot};
@@ -81,6 +84,7 @@ struct Sender {
     limiter: Limiter,
     dispatcher: Dispatcher,
     held: Held,
+    alerts: Alerts,
 }
 
 impl Push {
@@ -102,6 +106,7 @@ impl Push {
                         limiter: Limiter::new(cfg.min_interval),
                         dispatcher: Dispatcher::new(Arc::new(f)),
                         held: Held::default(),
+                        alerts: Alerts::default(),
                     }))
                 }
                 Err(e) => {
@@ -118,10 +123,13 @@ impl Push {
         Push { cfg, sender }
     }
 
-    /// Keep the news that waits in `db`, and take up what waited there when the server stopped.
-    /// Without pushes of news, forget it.
-    pub fn keep_news_in(mut self, db: Option<&std::path::Path>) -> Push {
+    /// Keep the news that waits in `db`, and take up what waited there when the server stopped; and
+    /// what assistants' alerts told of. Without pushes of news, forget that.
+    pub fn keep_in(mut self, db: Option<&std::path::Path>) -> Push {
         let Some(db) = db else { return self };
+        if let Some(sender) = self.sender.as_mut() {
+            sender.get_mut().alerts = Alerts::open(Some(db));
+        }
         let tells = self.cfg.enabled && self.cfg.events.contains(&PushEvent::NeedsInput);
         let kept = news_store::NewsStore::open(db).and_then(|s| match self.sender.as_mut() {
             _ if !tells => s.clear(),
@@ -137,6 +145,11 @@ impl Push {
 
     pub fn active(&self) -> bool {
         self.sender.is_some()
+    }
+
+    /// Whether what sessions and assistants wait for is pushed.
+    pub fn tells_of_waits(&self) -> bool {
+        self.active() && self.cfg.events.contains(&PushEvent::NeedsInput)
     }
 }
 
@@ -689,6 +702,8 @@ pub struct Dispatcher {
     /// The sessions a push said ask their owner something, likewise
     /// ([`Detector::told_question`]).
     told_questions: Vec<String>,
+    /// The assistants' alerts that are still true ([`Alerts::standing`]), by the session whose notification each is.
+    standing: HashMap<String, String>,
     /// Devices owed a "clear the finished" (the owner came to a view): retried until it goes.
     owed_finished: HashSet<String>,
     /// Failed clears per (device token, session): given up after [`CLEAR_TRIES`].
@@ -708,6 +723,10 @@ pub enum Shown {
     Flag,
     /// Finished: removed when the owner comes to a view.
     Finished,
+    /// What is open at an assistant ([`asks`]): removed once none of that is, wherever its session is.
+    Asks,
+    /// What such a session itself waits for, or a move of it, in that alert's place: removed once both are over.
+    AsksAndWaiting,
     /// A move: removed only with its session.
     Other,
 }
@@ -734,6 +753,7 @@ impl Dispatcher {
             asked: HashSet::new(),
             told: Vec::new(),
             told_questions: Vec::new(),
+            standing: HashMap::new(),
             owed_finished: HashSet::new(),
             clear_failures: HashMap::new(),
         }
@@ -754,8 +774,13 @@ impl Dispatcher {
             .shown
             .iter()
             .filter(|((_, id), kind)| {
-                !known(id)
+                (!known(id) && !matches!(kind, Shown::Asks | Shown::AsksAndWaiting))
                     || match kind {
+                        Shown::Asks => !self.standing.contains_key(id.as_str()),
+                        Shown::AsksAndWaiting => {
+                            !self.standing.contains_key(id.as_str())
+                                && !(known(id) && (waiting(id) || !live(id)))
+                        }
                         Shown::Waiting => live(id) && !waiting(id),
                         Shown::Flag => !flagged(id) && !self.asked.contains(id),
                         Shown::Finished | Shown::Other => false,
@@ -818,6 +843,25 @@ impl Dispatcher {
 
     /// Send `notice` to one device and handle the answer.
     pub async fn send(&mut self, auth: &FleetAuth, notice: &Notice, device: &PushToken) -> Outcome {
+        // It takes the place of an assistant's alert, so it says too what that said, and goes with it.
+        // Not on a phone that gets no questions.
+        let has_it = !notice.clear && device.wants(Category::NeedsInput);
+        let alert =
+            (notice.session.as_ref().filter(|_| has_it)).and_then(|id| self.standing.get(id));
+        let in_place = alert.is_some();
+        let both = alert.map(|a| Notice {
+            body: format!("{} · {a}", notice.body),
+            ..match notice.category {
+                // Those go when the owner comes to a view.
+                Category::Finished => Notice {
+                    category: Category::NeedsInput,
+                    event: PushEvent::NeedsInput.as_str().into(),
+                    ..notice.clone()
+                },
+                _ => notice.clone(),
+            }
+        });
+        let notice = both.as_ref().unwrap_or(notice);
         let outcome = self.fcm.send(&notice.message(device)).await;
         match &outcome {
             Outcome::Sent => {
@@ -834,6 +878,14 @@ impl Dispatcher {
                     }
                 }
                 match (&notice.session, notice.clear) {
+                    (Some(id), false) if in_place => {
+                        let key = (device.token.clone(), id.clone());
+                        let kind = match notice.event == NEWS {
+                            true => Shown::Asks,
+                            false => Shown::AsksAndWaiting,
+                        };
+                        self.shown.insert(key, kind);
+                    }
                     // It stays, whatever becomes of the session or of a wait it took the place of.
                     (Some(id), false) if notice.event == NEWS => self.forget(&device.token, id),
                     (Some(id), false) => {
@@ -906,7 +958,11 @@ impl Dispatcher {
         }
         if t.flag_alone() {
             let key = (token.to_owned(), t.session_id.clone());
-            self.shown.insert(key, Shown::Flag);
+            // In the place of an assistant's alert it goes with that one too.
+            let in_place = self.shown.get(&key) == Some(&Shown::AsksAndWaiting);
+            if !in_place {
+                self.shown.insert(key, Shown::Flag);
+            }
         }
     }
 
@@ -1002,16 +1058,38 @@ pub fn spawn(state: &Arc<FleetState>) {
         let mut reminders = Reminders::default();
         // Whether the owner was at a view on the previous tick.
         let mut was_active = false;
+        // The alerts that the server before this one left on the phones go once they are over.
+        if let Some(state) = weak.upgrade() {
+            if let Some(sender) = state.push.sender.as_ref() {
+                let mut sender = sender.lock().await;
+                let left = sender.alerts.standing();
+                for token in clear_devices(&state.auth) {
+                    let of = |id: &String| ((token.clone(), id.clone()), Shown::Asks);
+                    sender.dispatcher.shown.extend(left.keys().map(of));
+                }
+            }
+        }
         loop {
             {
                 let Some(state) = weak.upgrade() else { return };
                 let Some(sender) = state.push.sender.as_ref() else {
                     return;
                 };
+                let lists = super::lists::asking::see(&state).await;
                 let snap = state.snapshot();
                 let now = Instant::now();
                 let mut transitions = detector.next(&snap, now);
-                transitions.retain(|t| cfg.events.contains(&t.event));
+                let open: Vec<OpenAt> = (lists.iter())
+                    .filter(|a| a.is_on())
+                    .map(|a| OpenAt::of(a, &snap, now))
+                    .collect();
+                let mut look = Look::of(&snap, &lists);
+                // Its notification is of what is open there.
+                let asks = |id: &str| open.iter().any(|o| o.shown_as == id && !o.items.is_empty());
+                transitions.retain(|t| {
+                    let covers = t.event == PushEvent::Finished && asks(&t.session_id);
+                    cfg.events.contains(&t.event) && !covers
+                });
                 // The presence gate: while the owner is at a view nothing goes, and what still
                 // matters goes once they have been away `idle_after`.
                 let active = state.presence.active(now, cfg.idle_after);
@@ -1022,12 +1100,21 @@ pub fn spawn(state: &Arc<FleetState>) {
                         limiter,
                         dispatcher,
                         held,
+                        alerts,
                     } = &mut *sender;
+                    let at: Vec<_> = (open.iter())
+                        .map(|o| (o.list.head.id.as_str(), o.items.as_slice()))
+                        .collect();
+                    alerts.look(&mut look, &at, now);
+                    dispatcher.standing = alerts.standing();
+                    for id in alerts.told_of(&look) {
+                        detector.told_question(id);
+                    }
                     dispatcher.forget_answered(&needs);
                     dispatcher
                         .asked
                         .extend(detector.told_by_flag().iter().cloned());
-                    held.retain_news(|id| state.registry().automated(id).is_none());
+                    held.retain_news(|id| may_say(&state, id));
                     // A flag raised during a wait goes too, unless the owner was told of the wait.
                     if cfg.events.contains(&PushEvent::NeedsInput) {
                         for t in detector.late_flags() {
@@ -1087,6 +1174,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                         .iter()
                         .map(|s| s.info.session_id.as_str())
                         .collect();
+                    let mut sounded = HashSet::new();
                     if !active && !held.is_empty() {
                         // With no cool-off a view's input says nothing.
                         let seen = |at| !cfg.idle_after.is_zero() && state.presence.input_after(at);
@@ -1099,7 +1187,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                         let mut due = held.release(
                             now,
                             |t| still_waits(t, &needs, &live),
-                            |id| finished_now(&snap, id),
+                            |id| finished_now(&snap, id) && may_say(&state, id) && !asks(id),
                             seen,
                         );
                         due.iter_mut().for_each(|t| t.look(&snap));
@@ -1115,7 +1203,6 @@ pub fn spawn(state: &Arc<FleetState>) {
                             .into_iter()
                             .partition(|t| t.event == PushEvent::Finished);
                         let profiles = profile_count(&snap);
-                        let mut sounded = HashSet::new();
                         let c = CatchUp {
                             held,
                             reminders: &mut reminders,
@@ -1155,11 +1242,32 @@ pub fn spawn(state: &Arc<FleetState>) {
                             );
                         }
                     }
+                    let looks = state.presence.looks(now, cfg.idle_after);
+                    if !looks && cfg.events.contains(&PushEvent::NeedsInput) {
+                        let out = AsksRound {
+                            alerts,
+                            held,
+                            limiter,
+                            dispatcher,
+                            sounded: &mut sounded,
+                        };
+                        let tally = tell_asks(&state, &snap, &open, out, now).await;
+                        if tally.sent > 0 {
+                            tracing::info!(
+                                sent = tally.sent,
+                                dropped = tally.dropped,
+                                failed = tally.failed,
+                                skipped = tally.skipped,
+                                "fleet push: what is open at an assistant"
+                            );
+                        }
+                    }
                     // Remove from the phones what no longer matters: a wait that ended, a
                     // session that is gone, and the finishes once the owner is at a view.
                     let gone = dispatcher.ended(&snap, &needs);
                     for id in dispatcher.told_questions.drain(..) {
                         detector.told_question(&id);
+                        alerts.told_itself(&look, &id);
                     }
                     for (id, what) in dispatcher.told.drain(..) {
                         detector.told(&id, &what);
@@ -1212,6 +1320,146 @@ pub fn spawn(state: &Arc<FleetState>) {
     });
 }
 
+/// An assistant with all that is open there.
+struct OpenAt<'a> {
+    list: &'a Asking,
+    /// The assistant's session, whose notification the alert is.
+    shown_as: String,
+    items: Vec<Item>,
+}
+
+impl<'a> OpenAt<'a> {
+    fn of(list: &'a Asking, snap: &Snapshot, now: Instant) -> OpenAt<'a> {
+        OpenAt {
+            list,
+            shown_as: list.goes_by(snap.sessions.iter().chain(&snap.offline_sessions)),
+            items: asks::items(list, snap, now),
+        }
+    }
+}
+
+/// What a round of assistants' alerts works with.
+struct AsksRound<'a> {
+    alerts: &'a mut Alerts,
+    held: &'a mut Held,
+    limiter: &'a mut Limiter,
+    dispatcher: &'a mut Dispatcher,
+    /// The devices that this batch of pushes made a sound on.
+    sounded: &'a mut HashSet<String>,
+}
+
+/// Tell the owner, who is away, of what came up at their assistants: one alert for each, with all that is
+/// open there. What a limit, a backoff or a failure holds back goes on a later tick.
+async fn tell_asks(
+    state: &FleetState,
+    snap: &Snapshot,
+    open: &[OpenAt<'_>],
+    out: AsksRound<'_>,
+    now: Instant,
+) -> Tally {
+    let AsksRound {
+        alerts,
+        held,
+        limiter,
+        dispatcher,
+        sounded,
+    } = out;
+    let cfg = &state.push.cfg;
+    let mut tally = Tally::default();
+    let wants = |o: &&OpenAt| {
+        let list = &o.list.head.id;
+        let due = alerts.due(list, Pace::of(cfg), now) || !alerts.owed(list).is_empty();
+        due && !o.items.is_empty()
+    };
+    let open: Vec<&OpenAt> = open.iter().filter(wants).collect();
+    if open.is_empty() {
+        return tally;
+    }
+    let mut devices = match state.auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return tally;
+        }
+    };
+    devices.retain(|d| d.wants(Category::NeedsInput));
+    for o in open {
+        let list = &o.list.head.id;
+        let due = alerts.due(list, Pace::of(cfg), now);
+        let owed = alerts.owed(list);
+        let label = (listed(snap, &o.shown_as)).and_then(watch::profile_label_of);
+        let label = label.filter(|_| profile_count(snap) >= 2);
+        let notice = asks::notice(o.list, &o.shown_as, &o.items, cfg.include_names, label);
+        let tries = format!("asks {list}");
+        let (mut left, mut sent) = (HashSet::new(), false);
+        // This is the alert itself.
+        let stood = dispatcher.standing.remove(&o.shown_as);
+        for device in devices.iter().filter(|d| due || owed.contains(&d.token)) {
+            if limiter.retry_waits(&device.token, &tries, now) {
+                left.insert(device.token.clone());
+                continue;
+            }
+            if dispatcher.backing_off() || !limiter.allow_catch_up(&device.token, now) {
+                tally.skipped += 1;
+                left.insert(device.token.clone());
+                continue;
+            }
+            let n = Notice {
+                silent: !sounded.insert(device.token.clone()),
+                ..notice.clone()
+            };
+            let came = dispatcher.send(&state.auth, &n, device).await;
+            count(&mut tally, &came);
+            match came {
+                Outcome::Sent => {
+                    sent = true;
+                    limiter.reached(&device.token);
+                    let key = (device.token.clone(), o.shown_as.clone());
+                    dispatcher.shown.insert(key, Shown::Asks);
+                }
+                Outcome::RetryLater(_) => {
+                    left.insert(device.token.clone());
+                }
+                Outcome::Failed(_) => {
+                    limiter.give_back(&device.token);
+                    limiter.flag_failed(&device.token, &tries, now);
+                    left.insert(device.token.clone());
+                }
+                Outcome::Unregistered => limiter.forget(&device.token),
+            }
+        }
+        if !due {
+            for token in owed.difference(&left) {
+                alerts.settled(list, token);
+            }
+        } else if sent {
+            alerts.told(list, &o.shown_as, &o.items, left, now);
+            // Nor does one alert again by itself, should its assistant no longer speak for it.
+            for (id, flag) in (o.items.iter()).filter_map(|i| Some((i.session.as_ref()?, &i.flag)))
+            {
+                dispatcher.told_questions.push(id.clone());
+                let flag = flag.iter().map(|what| (id.clone(), what.clone()));
+                dispatcher.told.extend(flag);
+            }
+        }
+        if sent {
+            held.news_behind_wait(&o.shown_as, now);
+        }
+        dispatcher
+            .standing
+            .extend(stood.map(|s| (o.shown_as.clone(), s)));
+    }
+    dispatcher.standing = alerts.standing();
+    tally
+}
+
+/// Whether session `id` alerts its owner of anything by itself: it is not automated, and no assistant
+/// looks after it.
+fn may_say(state: &FleetState, id: &str) -> bool {
+    let reg = state.registry();
+    reg.automated(id).is_none() && reg.looked_after(id).is_none()
+}
+
 /// The agent of session `session_id` (the id it is reported under) has news for its owner, in its
 /// own words. The views show it on the session's row until they say it was seen
 /// ([`super::told_news`]), and until then it goes to the phones ([`push_news`]).
@@ -1249,10 +1497,12 @@ async fn push_news(state: &FleetState, session_id: &str, message: String, at: u6
         limiter,
         dispatcher,
         held,
+        ..
     } = &mut *sender;
     // Read under the lock: an older one would call a question the push loop just told of ended.
     let snap = state.snapshot();
-    if !cfg.events.contains(&PushEvent::NeedsInput) || !may_tell(state, &snap, session_id) {
+    let may = may_tell(state, &snap, session_id) && may_say(state, session_id);
+    if !cfg.events.contains(&PushEvent::NeedsInput) || !may {
         return NewsOutcome::Off;
     }
     let Some(session) = listed(&snap, session_id) else {
@@ -1496,11 +1746,17 @@ pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
         return;
     }
     let notice = move_notice(rec, state.push.cfg.include_names);
+    // One that got stuck nobody else would tell of.
+    let went_well = notice.category == Category::Finished;
+    if went_well && state.registry().looked_after(&rec.session_id).is_some() {
+        return;
+    }
     let mut sender = sender.lock().await;
     let Sender {
         limiter,
         dispatcher,
         held,
+        ..
     } = &mut *sender;
     // The owner is at a view: it goes once they have left ("Moved to" only if not seen there).
     let Some(notice) = (match state.owner_active() {
@@ -1654,6 +1910,8 @@ struct Needs<'a> {
     early: HashSet<&'a str>,
     /// The sessions of machines that are offline.
     away: HashSet<&'a str>,
+    /// The sessions whose waits an assistant's alert tells of.
+    spoken_for: HashSet<&'a str>,
 }
 
 impl<'a> Needs<'a> {
@@ -1680,6 +1938,9 @@ impl<'a> Needs<'a> {
         for s in &snap.sessions {
             if s.info.automated.is_some() {
                 continue;
+            }
+            if s.info.alerts_with.is_some() {
+                needs.spoken_for.insert(&s.info.session_id);
             }
             if !watch::needs_owner(s) {
                 continue;
@@ -1711,6 +1972,10 @@ impl<'a> Needs<'a> {
 /// that is started again.
 fn still_waits(t: &mut Transition, needs: &Needs<'_>, live: &HashSet<&str>) -> Still {
     let id = t.session_id.as_str();
+    // Its assistant's alert tells of it.
+    if needs.spoken_for.contains(id) {
+        return Still::Done;
+    }
     let live = live.contains(id);
     let listed = live || needs.away.contains(id);
     let ended = needs.ended.contains(id);
@@ -1897,6 +2162,7 @@ async fn remind_round(
         limiter,
         dispatcher,
         held,
+        ..
     } = &mut *sender;
     let c = CatchUp {
         held,
@@ -2723,6 +2989,7 @@ mod tests {
                 focused: Some(true),
                 idle_ms: 0,
                 view: None,
+                app: false,
             },
         );
     }
@@ -2835,6 +3102,7 @@ mod tests {
                 focused: Some(true),
                 idle_ms: 600_000,
                 view: None,
+                app: false,
             },
         );
         let w = info("s0", SessionState::Working, "claude-work", "Work");
@@ -2872,6 +3140,7 @@ mod tests {
             limiter,
             dispatcher,
             held,
+            ..
         } = &mut *sender;
         for id in ids {
             assert!(held.hold(needs(id), now).is_none());
@@ -4203,6 +4472,7 @@ mod tests {
                 limiter,
                 dispatcher,
                 held,
+                ..
             } = &mut *sender;
             let due = held.release(now, |_| Still::Waits, |_| true, |_| false);
             let c = CatchUp {
@@ -4677,6 +4947,7 @@ mod tests {
             limiter,
             dispatcher,
             held,
+            ..
         } = &mut *sender;
         let due = held.release(now, |_| Still::Waits, |_| false, |_| false);
         let c = CatchUp {
@@ -4719,6 +4990,7 @@ mod tests {
             limiter,
             dispatcher,
             held,
+            ..
         } = &mut *sender;
         let c = CatchUp {
             held,
@@ -5314,7 +5586,7 @@ mod tests {
                 events: events.to_vec(),
                 ..fake.cfg(d.path())
             };
-            let push = Push::from_cfg(&cfg).keep_news_in(Some(&db));
+            let push = Push::from_cfg(&cfg).keep_in(Some(&db));
             push.sender.unwrap().into_inner().held
         };
         let all = [PushEvent::NeedsInput];
@@ -5358,7 +5630,7 @@ mod tests {
             events: all.to_vec(),
             ..fake.cfg(d.path())
         };
-        let push = Push::from_cfg(&broken).keep_news_in(Some(&db));
+        let push = Push::from_cfg(&broken).keep_in(Some(&db));
         assert!(!push.active());
         assert!(start(&all).has_news("s0"));
         // Without news among the events, it is forgotten.

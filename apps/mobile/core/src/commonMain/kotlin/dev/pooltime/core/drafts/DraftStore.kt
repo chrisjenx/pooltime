@@ -6,6 +6,8 @@ import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -57,6 +59,9 @@ object DraftKeys {
 
     /** The picks on a session's open question card ([QuestionDraft]). */
     fun question(sessionId: String) = "question:$sessionId"
+
+    /** What is written about a session's open plan ([PlanDraft]). */
+    fun plan(sessionId: String) = "plan:$sessionId"
 
     /** What was typed and answered on the board of job [job] and is not known to have arrived. */
     fun board(job: String) = "board:$job"
@@ -110,6 +115,17 @@ class DraftStore(
             delay(debounceMs)
             write(key)
         }
+    }
+
+    private val _replaced = MutableSharedFlow<String>(extraBufferCapacity = 8)
+
+    /** The keys of drafts changed from outside their composer: an open one takes the new draft over. */
+    val replaced: SharedFlow<String> = _replaced
+
+    /** As [update], from outside the draft's composer (something shared into the app). */
+    fun replace(key: String, draft: Draft) {
+        update(key, draft)
+        _replaced.tryEmit(key)
     }
 
     /** Write every pending draft now; false when one couldn't be (a full disk): it stays pending. */

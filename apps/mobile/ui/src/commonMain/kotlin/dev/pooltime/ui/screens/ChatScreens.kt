@@ -60,6 +60,8 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import dev.pooltime.ui.components.focusOnShow
@@ -241,10 +243,10 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
     LaunchedEffect(Unit) { vm.loadModels() }
     // Follow the answer as it grows while the user is at the bottom; scrolled up, a "Jump to latest"
     // button brings them back instead of yanking the list.
-    var follow by remember { mutableStateOf(true) }
+    var follow by rememberSaveable { mutableStateOf(true) }
     val dragged by list.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragged) { if (dragged && list.canScrollForward) follow = false }
-    LaunchedEffect(list) { snapshotFlow { list.canScrollForward }.collect { if (!it) follow = true } }
+    LaunchedEffect(list) { snapshotFlow { list.canScrollForward || list.layoutInfo.totalItemsCount == 0 }.collect { if (!it) follow = true } }
     LaunchedEffect(messages.size, streaming?.text?.length?.div(200)) {
         if (follow && messages.isNotEmpty()) list.animateScrollToItem(messages.size - 1, scrollOffset = Int.MAX_VALUE / 2)
     }
@@ -385,7 +387,7 @@ private fun MessageRow(
         if (m.role == "user") {
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer, modifier = mod.widthIn(max = 330.dp)) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    if (m.images.isNotEmpty()) Text("${m.images.size} image(s)", style = MaterialTheme.typography.labelMedium)
+                    if (m.images.isNotEmpty()) Text(if (m.images.size == 1) "1 image" else "${m.images.size} images", style = MaterialTheme.typography.labelMedium)
                     Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 }
             }
@@ -458,7 +460,7 @@ private fun ChatComposer(
                 },
                 end = {
                     if (streaming) {
-                        FilledIconButton(onClick = onStop, modifier = Modifier.size(40.dp)) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
+                        FilledIconButton(onClick = onStop, modifier = Modifier.size(40.dp).semantics { contentDescription = "Stop" }) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
                     } else {
                         FilledIconButton(onClick = onSend, enabled = canSend, modifier = Modifier.size(40.dp)) { Icon(Icons.AutoMirrored.Filled.Send, "Send", Modifier.size(20.dp)) }
                     }

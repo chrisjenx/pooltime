@@ -56,6 +56,11 @@ pub fn ask(s: &FleetSession) -> Option<String> {
     question(&text, listed)
 }
 
+/// A question of an assistant's list.
+pub fn asked(text: &str) -> Option<String> {
+    question(text, 0)
+}
+
 /// What the finished session came to. Of one that failed only its state: a result may be of the turn
 /// before.
 pub fn result(s: &FleetSession) -> Option<String> {

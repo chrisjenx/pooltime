@@ -473,4 +473,17 @@ class SessionListTest {
         assertEquals(listOf("example/app", "tools"), choices.map { it.target })
         assertEquals(listOf("mini-1"), choices[0].machines)
     }
+
+    /** The line under a session's name is plain text: marks for code and bold stood in it. */
+    @Test
+    fun aRowsLineHasNoMarks() {
+        val s = sess("fix", SessionState.Blocked, 1)
+        assertEquals("Should next win over the default?", summary(s.copy(needs = "Should `next` win over the **default**?", status = SessionStatus.Waiting)).substringAfterLast(" · "))
+        fun row(text: String) = summary(s.copy(needs = text, status = SessionStatus.Waiting)).substringAfterLast(" · ")
+        assertEquals("Should I change src/**/*.kt and lib/**/*.ts?", row("Should I change `src/**/*.kt` and `lib/**/*.ts`?"))
+        for (same in listOf("src/**/*.kt and lib/**/*.ts", "**/*.kt and **/*.ts", "2**3 or 2**4", "f(**a) or f(**b)", "2 ** 3 ** 4")) assertEquals(same, row(same))
+        assertEquals("Check next", flagLine(s.copy(needsYou = NeedsYou(what = "Check `next`", since = 1)), underNeedsInput = true)?.text?.substringBefore(" · "))
+        // The search finds what the row shows.
+        assertTrue(Filter.parse("check next").matches(s.copy(needsYou = NeedsYou(what = "Check `next`", since = 1))))
+    }
 }

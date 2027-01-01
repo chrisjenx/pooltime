@@ -507,7 +507,12 @@ write to it. With that the three points of #453 are settled: own words are the l
 field for the assistant. What sessions ask by themselves, and their approvals, stay under *Needs input*, as in the approved picture.
 
 **Left:** changes of what an assistant decides and its scripts on the phone (pictures 14 and 21 of the list's page), what happened since the owner was last
-there, and set-up (#658). Later: a chat without the steps, a push for each question.
+there, and set-up (#658). Later: a chat without the steps.
+
+**The alert** (#798): the phone tells once of what waits at an assistant, its own questions and what only the owner can settle for the
+sessions it looks after, and those alert no more themselves ([push.md](../../push.md#one-alert-for-an-assistant)). Decided: no reminders, as a new question alerts again; the
+phone app in use counts as looking; the sessions' own dialogs stand on the assistant's page in the app, so that the alert leads to all it counts; what the
+assistant proposes to change doesn't alert.
 
 ### Starting again
 
@@ -1005,6 +1010,8 @@ Ids are for the server; the words are what people see. A level that isn't descri
 - The box opens on its first choice; `enter` counts only after 1.5 seconds. *Set-up* leads to the assistant's page, to change what was approved.
 - **As proposed**, in the way that can be changed later: a paused assistant's session loses the tag only in what views and pushes get, and only while it
   waits for its owner. The stored tag stays, so after *Resume* all is as before.
+- What waits for the owner is amber on the row, not only its star (1 January, after they had missed five questions in the list), and counts proposals and what
+  the assistant's own sessions ask: `3 questions · 1 change to approve · May I close #188?`. One that stopped or is offline says it too.
 - A turned-off assistant's own session stays among the completed ones, as *turned off*: removing it would lose what was said.
 - **Proposed:** a paused assistant's session can't call `fleet_needs_you`, as no automated one can. It asks in a dialog, which is pushed.
 

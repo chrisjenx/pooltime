@@ -6,6 +6,7 @@ import dev.pooltime.core.lists.SetUpState
 import dev.pooltime.core.lists.parseChecked
 import dev.pooltime.core.lists.parseHeads
 import dev.pooltime.core.lists.parseList
+import dev.pooltime.core.lists.plain
 import dev.pooltime.core.lists.reason
 import dev.pooltime.core.lists.settingUp
 import dev.pooltime.core.lists.typedProject
@@ -46,6 +47,14 @@ internal object SetUpLists {
 }
 
 class SetUpTest {
+    @Test
+    fun aTitleKeepsItsEmojiAndNothingHidden() {
+        assertEquals("👩‍💻 at work 🏳️‍🌈", plain(" 👩‍💻 at\nwork 🏳️‍🌈"))
+        // Marks that show nothing: a joiner between letters, and tag characters, both halves of each.
+        assertEquals("a b c", plain("a\u200Db\uDB40\uDC61c"))
+        assertEquals("👩", plain("👩\u200D"))
+    }
+
     private fun page(of: String) = parseList(SetUpLists.text(SetUpLists.ready(of))).setUp!!.page
 
     @Test

@@ -604,7 +604,7 @@ which can allow it too.
   `Deploy` holds **non-production keys only**. Production credentials stay in GitHub Actions
   secrets, where only a reviewed workflow uses them.
 
-**Removing them.** Delete the 18 `permissions.deny` entries and the 14 `autoMode` entries
+**Removing them.** Delete the 18 `permissions.deny` entries and the 15 `autoMode` entries
 from the profile's `settings.json` (and the `"$defaults"` entries pooltime added, if you don't
 want them), or put back `settings.json.pooltime-bak` if nothing else changed since. Delete the
 backup when you no longer need it. With config

@@ -994,7 +994,7 @@ fn a_new_code_for_a_joined_machine_is_dropped() {
     );
 }
 
-/// Views attach with what the script set: said, with how to change it, and with no --ssh it is
+/// The ssh target is said, with what it is for and how to change it; views don't need it, so nothing is
 /// left to check.
 #[test]
 fn the_ssh_target_is_said_and_how_to_change_it() {
@@ -1003,11 +1003,13 @@ fn the_ssh_target_is_said_and_how_to_change_it() {
     let (status, out) = sb.run(&opts());
     assert_eq!(status, 0, "{out}");
     assert!(
-        out.contains("views attach to sessions here with ssh "),
+        out.contains("note: ssh target ") || out.contains("ssh target "),
         "{out}"
     );
-    let left = &out[out.find("Left for you").expect(&out)..];
-    assert!(left.contains("agent set --ssh USER@HOST"), "{left}");
+    assert!(out.contains("agent set --ssh USER@HOST"), "{out}");
+    if let Some(left) = out.find("Left for you") {
+        assert!(!out[left..].contains("--ssh USER@HOST"), "{out}");
+    }
 
     let sb = Sandbox::new("Linux");
     sb.with_brew();
@@ -1018,10 +1020,9 @@ fn the_ssh_target_is_said_and_how_to_change_it() {
     let (status, out) = sb.run(&o);
     assert_eq!(status, 0, "{out}");
     assert!(
-        out.contains("views attach to sessions here with ssh me@mini-1.example.lan; to change it:"),
+        out.contains("ssh target me@mini-1.example.lan, used only when"),
         "{out}"
     );
-    assert!(!out.contains("check views reach this machine"), "{out}");
 }
 
 /// A failing `agent set` stops with its error showing, rather than exiting silently.

@@ -754,9 +754,10 @@ async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
 }
 
 /// While it is paused nobody but the owner answers its sessions: one that asks is among theirs and is
-/// pushed, and only as long as it waits. Turned off, all of them are theirs.
+/// pushed, and only as long as it waits. Turned off, all of them are theirs, and what one still asks is pushed.
 #[tokio::test]
 async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
+    use crate::fleet::server::lists::asking::see;
     use crate::fleet::server::push::watch::Detector;
     let rig = Rig::new().await;
     let (id, s) = rig.approved().await;
@@ -823,14 +824,28 @@ async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
     assert_eq!((tagged(), pushed()), (false, 1));
     rig.turn(&id, "on").await;
     assert_eq!((tagged(), pushed()), (true, 0));
+    // Its page has what its session asks, so its row says so too.
+    assert_eq!(in_short().await["asks"]["open"], 1);
+    is(SessionState::Working);
     assert_eq!(in_short().await["asks"]["open"], 0);
     let ask = json!({"text": "Which first?", "options": [{"label": "The coupon"}, {"label": "The cart"}], "pick": 1, "why": "it loses money", "kind": "order", "areas": {}});
     rig.tool(&s, false, "list_ask", ask).await.unwrap();
-    let asks = json!({"open": 1, "first": "Which first?"});
-    assert_eq!(in_short().await["asks"], asks);
+    let asks = in_short().await["asks"].clone();
+    let said = (&asks["open"], &asks["changes"], &asks["first"]);
+    assert_eq!(said, (&json!(1), &json!(0), &json!("Which first?")));
+    assert!(asks["since"].as_u64().is_some_and(|t| t > 0), "{asks}");
+    // The assistant's alert spoke for it until then, so it says now itself what it waits for.
+    is(SessionState::Blocked);
+    see(&rig.state).await;
+    assert_eq!(pushed(), 0);
     rig.turn(&id, "off").await;
+    is(SessionState::Blocked);
+    // However often the lists were looked at before the push looks.
+    see(&rig.state).await;
+    see(&rig.state).await;
     assert!(!tagged());
-    assert_eq!(pushed(), 0, "theirs as by their own hand");
+    assert_eq!(pushed(), 1, "nobody else tells of it");
+    assert_eq!(pushed(), 0, "once");
     assert_eq!(in_short().await.get("sessions"), None);
 }
 
@@ -892,7 +907,13 @@ async fn a_pause_that_crosses_the_yes_holds_it() {
     let shown = rig.list(&id).await["setup"]["page"].clone();
     rig.mini.lock().unwrap().takes = Duration::from_millis(200);
     let pause = async {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // While its machine is at what the yes asks of it.
+        for _ in 0..1000 {
+            if rig.list(&id).await["running"] == "on" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         rig.turn(&id, "paused").await
     };
     let (yes, pause) = tokio::join!(rig.yes(&id, &shown), pause);

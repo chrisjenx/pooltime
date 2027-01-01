@@ -168,7 +168,7 @@ impl Due {
             |t: u64| u128::from(crate::util::now_ms().saturating_sub(t)) >= self.idle.as_millis();
         row.claude.as_ref().is_some_and(old)
             && row.needs.is_none()
-            // Its folder gone, `claude respawn` refuses it.
+            // Its folder gone, it would be taken to another one, and nobody asked for that.
             && Path::new(&row.cwd).is_dir()
             && last_active(dir, &row.job_id).is_some_and(quiet)
     }
@@ -388,6 +388,11 @@ impl ClaudeCli {
             if !due.holds(&dir, &row)
                 || super::peek::attached_known(&dir, &job, &row.session_id).await != Some(false)
             {
+                return Ok(Tried::NotNow);
+            }
+            // That one may only read and can't be held to it says nothing about the new version.
+            if let Err(e) = self.before_start(&job).await {
+                tracing::debug!(session = %session_id, error = %format!("{e:#}"), "not respawned");
                 return Ok(Tried::NotNow);
             }
         }

@@ -41,6 +41,10 @@ pub enum KeysCmd {
     },
 }
 
+/// What a client that is no Claude Code runs into (#648).
+const CLAUDE_CODE_ONLY: &str =
+    "only Claude Code gets answers with it: Anthropic refuses other requests (429)";
+
 pub async fn run(paths: &Paths, cmd: KeysCmd) -> anyhow::Result<i32> {
     let c = client::find_for_keys(paths).await?;
     c.check_manage().await?;
@@ -127,12 +131,14 @@ fn after_add(name: &str, base_url: Option<&str>, shown: bool) -> String {
              ANTHROPIC_BASE_URL={url}\n  \
              ANTHROPIC_API_KEY=<the key above>{unknown}\n\
              to keep a key off the screen, pipe it:\n  \
-             pooltime keys add NAME | gh secret set POOLTIME_KEY --repo OWNER/REPO\n"
+             pooltime keys add NAME | gh secret set POOLTIME_KEY --repo OWNER/REPO\n\
+             {CLAUDE_CODE_ONLY}\n"
         )
     } else {
         format!(
             "the key went to the pipe and is not shown again\n\
              the client also needs ANTHROPIC_BASE_URL={url}{unknown}\n\
+             {CLAUDE_CODE_ONLY}\n\
              if the command after the pipe failed: `pooltime keys remove {name}`, then add it again\n"
         )
     }
@@ -308,7 +314,7 @@ mod tests {
         for shown in [true, false] {
             let s = after_add("ci", Some(url), shown);
             assert!(s.contains(&format!("ANTHROPIC_BASE_URL={url}")), "{s}");
-            assert!(!s.contains("ptc_"));
+            assert!(!s.contains("ptc_") && s.contains("only Claude Code"), "{s}");
             let s = after_add("ci", None, shown);
             assert!(s.contains("join-url"), "{s}");
         }

@@ -524,7 +524,7 @@ impl PromptsChange {
     /// `text` (an `agent.toml`) with these keys of `[prompts]` set and nothing else touched: every other
     /// setting, comment and blank line stays as it is, and so does a comment beside a key that is replaced.
     pub fn edit(&self, text: &str) -> anyhow::Result<String> {
-        use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+        use toml_edit::{Array, Item, Table, TableLike, Value};
         fn put(table: &mut dyn TableLike, key: &str, mut new: Value) {
             match table.get_mut(key) {
                 Some(old) => {
@@ -538,7 +538,7 @@ impl PromptsChange {
                 }
             }
         }
-        let mut doc: DocumentMut = text.parse().context("parse agent.toml")?;
+        let mut doc = crate::config::parse_to_edit(text).context("parse agent.toml")?;
         let root = doc.as_table_mut();
         if !root.contains_key("prompts") {
             root.insert("prompts", Item::Table(Table::new()));
@@ -1031,14 +1031,17 @@ impl AgentConfig {
         // a link on the way points at later.
         let dir = std::fs::canonicalize(fleet_dir).unwrap_or_else(|_| fleet_dir.to_path_buf());
         let path = Self::path(&dir);
-        let text = crate::fsutil::read_own_file(&path).with_context(|| {
-            format!(
-                "read {} (run `pooltime agent join CODE` first)",
+        let text = match crate::fsutil::read_own_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+                "this machine is not in a fleet yet: run `pooltime agent join CODE` with a code from `pooltime server add-machine NAME` on \
+                 the fleet server (no {})",
                 path.display()
-            )
-        })?;
-        let mut cfg: AgentConfig =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+            ),
+            r => r.with_context(|| format!("read {}", path.display()))?,
+        };
+        let mut cfg: AgentConfig = toml::from_str(&text)
+            .map_err(|e| crate::config::unquoted(&text, &e))
+            .with_context(|| format!("parse {}", path.display()))?;
         cfg.loaded_from = LoadedFrom(Some(dir));
         Ok(cfg)
     }
@@ -1057,6 +1060,7 @@ impl AgentConfig {
         let next = change.edit(&text)?;
         // The result must still be a config this agent can load.
         toml::from_str::<AgentConfig>(&next)
+            .map_err(|e| crate::config::unquoted(&next, &e))
             .with_context(|| format!("{} would not parse after the edit", path.display()))?;
         // 0600 as `save` writes it: the file holds this machine's token.
         atomic_write(&path, next.as_bytes(), 0o600).context("write agent.toml")
