@@ -10,7 +10,11 @@ use pooltime_plugin::Question;
 use tokio::sync::watch;
 
 use super::super::app::App;
+use super::super::ask_page::Waiting;
+use super::super::model::plain;
+use super::rows::Builder;
 use super::{Asks, Go, Held, HeldState, Key, Reply, Send};
+use crate::fleet::list::state::State;
 
 /// An answer from a page in the browser.
 #[derive(Clone, Debug)]
@@ -172,6 +176,50 @@ impl App {
             go: watch::channel(Go::Back).1,
         };
         self.answer_sent(&sent, Ok(rev), now);
+    }
+
+    /// What stands under "Needs you" on the assistant's page that is open, in its order, with the list of that
+    /// page: where a page in the browser goes on to.
+    pub(in crate::fleet::view) fn waiting_here(&self) -> Option<(String, Vec<Waiting>)> {
+        let p = self.lists.page.as_ref()?;
+        let read = p.read.as_ref()?;
+        let open = |k: &Key| self.waits(k) && self.held(k).is_none();
+        let mut all = Vec::new();
+        for r in p.rows.iter().filter(|r| open(&r.key)) {
+            // One whose machine is away can't be answered before that is back.
+            let away = matches!(self.shut_now(&r.key), Some(super::Shut::Offline(_)));
+            let of = p.in_browser(&r.key).or_else(|| self.on_board(&r.key));
+            all.push(Waiting {
+                key: Some(r.key.clone()),
+                of: of.filter(|_| !away),
+                title: r.title.clone(),
+            });
+        }
+        let only = |title: String| Waiting {
+            key: None,
+            of: None,
+            title,
+        };
+        for n in p.changes.iter().filter(|n| open(&Key::Change(**n))) {
+            let title = read.whole.changes.get(n).map(|c| plain(&c.why));
+            all.extend(title.map(only));
+        }
+        let mut b = Builder::new(self, p, read, (100, 100, 50), Instant::now(), {
+            let since = crate::util::now_ms().saturating_sub(read.at);
+            read.now.saturating_add(since)
+        });
+        b.counts();
+        let over = |n: &u64| p.is_settled(*n) || b.only_stays(*n);
+        for n in b.at_state(State::Pass).into_iter().filter(|n| !over(n)) {
+            let title = read.whole.requests.get(&n).map(|r| plain(&r.title));
+            all.extend(title.map(only));
+        }
+        match b.at_state(State::Close).iter().filter(|n| !over(n)).count() {
+            0 => {}
+            1 => all.push(only("A finished request to close".into())),
+            n => all.push(only(format!("{n} finished requests to close"))),
+        }
+        Some((p.list.clone(), all))
     }
 
     /// What was answered here and the fleet may not have yet.
