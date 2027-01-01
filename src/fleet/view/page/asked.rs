@@ -17,7 +17,7 @@ use super::super::allow;
 use super::super::app::{within, App};
 use super::super::input::Input;
 use super::super::model::{needs_input, plain};
-use super::{data, pictures, put_back, Held, HeldState, Key, Lists, Send, Spot, AGAIN, HOLD};
+use super::{data, pictures, put_back, Held, HeldState, Key, Lists, Send, Spot, AGAIN};
 use crate::fleet::claude::peek::HIDDEN;
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::dialog::{distinct, DialogAnswer, Shown, ShownOption};
@@ -240,6 +240,7 @@ impl Asks {
             settled_at: None,
             areas: Default::default(),
             rule: None,
+            need: None,
             settled: None,
             more: Map::new(),
         }
@@ -439,7 +440,7 @@ impl App {
     /// Whether what `key` is of a session waits for the owner.
     pub(super) fn session_waits(&self, key: &Key) -> bool {
         let s = key.session().and_then(|id| data::session(self, id));
-        let Some(s) = s.filter(|s| data::asks(s)) else {
+        let Some(s) = s.filter(|s| data::asks(self.page_read(), s)) else {
             return false;
         };
         match key {
@@ -692,8 +693,8 @@ impl App {
         }
     }
 
-    /// Answer the open question of the dialog `key`: the next one opens, and after the last the reply is
-    /// held for a moment.
+    /// Answer the open question of the dialog `key`: the next one opens, and after the last the reply
+    /// goes.
     pub(super) fn answer_dialog(&mut self, key: &Key, given: Given, now: Instant) {
         let (Key::Dialog(session, id), Some(p)) = (key, &mut self.lists.page) else {
             return;
@@ -702,7 +703,6 @@ impl App {
             return;
         }
         let own = p.words.own.remove(key).unwrap_or_default();
-        p.lifted = None;
         let asks = p.words.asks.get_mut(id).expect("it was read");
         if !asks.give(given, own.text) {
             let begun = asks.begun();
@@ -724,9 +724,8 @@ impl App {
             reply: Some(asks.reply(session, id)),
             asks: Some(asks),
             tried: None,
-            for_good: false,
-            due: now + HOLD,
-            state: HeldState::Holding,
+            due: now,
+            state: HeldState::New,
             go: None,
             web: None,
         });

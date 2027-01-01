@@ -120,9 +120,9 @@ pub struct ForDialog {
 pub struct Target<'a> {
     /// The id of its call, empty for a reply that is for none.
     pub id: &'a str,
-    /// It is a question dialog, and the words go into it or nowhere: they never wait for the session
-    /// to start, and don't go while something else is open in front of the dialog (a permission
-    /// prompt, say), which Claude Code would queue them behind.
+    /// The words go into the process it has or nowhere: they never wait for the session to start, nor
+    /// start it. For a question dialog they don't go either while something else is open in front of it
+    /// (a permission prompt, say), which Claude Code would queue them behind.
     pub or_nowhere: bool,
 }
 
@@ -141,7 +141,7 @@ impl ForDialog {
         let d = self.clone();
         let is = move || {
             let at = (&*d.config_dir, &*d.session_id, &*d.job_id);
-            match d.or_nowhere {
+            match d.or_nowhere && !d.id.is_empty() {
                 true => super::peek::waits_at(at, &d.id),
                 false => super::peek::dialog_is(at.0, at.1, at.2, &d.id),
             }
@@ -541,6 +541,37 @@ async fn send(
         last = Some(error);
         tokio::time::sleep(retry_every).await;
     }
+}
+
+/// A background service on `sock` whose job takes the words it is given when `takes(job, words)`, and
+/// runs no other (tests). Answers what was taken.
+#[cfg(test)]
+pub(crate) fn fake_service(
+    sock: &Path,
+    takes: impl Fn(&str, &str) -> bool + Send + 'static,
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    let log = taken.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            let _ = BufReader::new(read).read_line(&mut line).await;
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            let of = |k: &str| req[k].as_str().unwrap_or_default().to_owned();
+            let answer = match of("op").as_str() {
+                "reply" if takes(&of("short"), &of("text")) => {
+                    log.lock().unwrap().push(of("text"));
+                    json!({"ok": true})
+                }
+                "reply" => json!({"ok": false, "code": "ENOJOB", "error": "no such job"}),
+                _ => json!({"ok": false, "code": "EUNKNOWN", "error": "malformed request"}),
+            };
+            let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+        }
+    });
+    taken
 }
 
 #[cfg(test)]

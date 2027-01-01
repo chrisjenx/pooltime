@@ -461,6 +461,8 @@ impl ProfileSet {
                     default_model: (!missing)
                         .then(|| default_model(&p.dir.join("settings.json")))
                         .flatten(),
+                    takes_messages: (!missing)
+                        .then(|| super::peer_settings::accepts(&p.dir.join("settings.json"))),
                 }
             })
             .collect()
@@ -1399,7 +1401,7 @@ mod tests {
         let f = FakeProfiles::new(&[".claude-work", ".claude-b"]);
         std::fs::write(
             f.dir(1).join("settings.json"),
-            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3456"}}"#,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3456"},"crossSessionInbound":"accept"}"#,
         )
         .unwrap();
         let set = f.set();
@@ -1426,9 +1428,14 @@ mod tests {
         assert!(w.commands.is_empty());
         assert_eq!(b.commands[0].name, "only-b");
         assert!(!w.missing && !b.missing);
+        assert_eq!(
+            (w.takes_messages, b.takes_messages),
+            (Some(false), Some(true))
+        );
         std::fs::remove_dir_all(f.dir(1)).unwrap();
         let infos = set.infos(&versions, &commands, &endpoints);
         assert!(infos[1].missing && !infos[1].pooled);
+        assert_eq!(infos[1].takes_messages, None);
         // In the report: the machine's command is the default profile's.
         let mut r = crate::fleet::proto::MachineReport::default();
         super::super::report::add_profiles(&mut r, &set, infos);

@@ -228,18 +228,13 @@ fn levels_shots(s: &mut Shots) {
         );
 
         let mut p = open(&l, fleet.clone(), (w, h));
-        at(&mut p, Spot::Decides);
+        at(&mut p, Spot::Assistant);
         s.take(&format!("06{tag}"), "The line that leads there", &mut p);
         p.key(KeyCode::Enter);
-        s.take(&format!("13{tag}"), "What it decides", &mut p);
+        s.take(&format!("13{tag}"), "The assistant's own page", &mut p);
         p.key(KeyCode::Enter);
-        p.quick(KeyCode::Down);
         s.take(&format!("13{tag}"), "Merging opened", &mut p);
-        p.key(KeyCode::Enter);
-        s.take(&format!("13{tag}"), "Change the level…", &mut p);
         at(&mut p, Spot::Area(Area::Money));
-        p.key(KeyCode::Enter);
-        p.quick(KeyCode::Down);
         p.key(KeyCode::Enter);
         p.key(KeyCode::Down);
         assert_eq!(p.page().at, Spot::Level(Area::Money, Level::All));
@@ -326,7 +321,6 @@ fn scripts_shots(s: &mut Shots) {
             let mut p = asked(&mut l, proposal("announced", NEWS), size);
             p.key(KeyCode::Char('1'));
             p.key(KeyCode::Enter);
-            p.now += HOLD_FOR_GOOD;
             let sent = p.app.answers_due(p.now, false, false).remove(0);
             replaced(&mut l, &blog());
             l["rev"] = json!(6);
@@ -365,15 +359,8 @@ fn scripts_shots(s: &mut Shots) {
         s.take(&format!("19{tag}"), "Right after", &mut p);
         let mut p = open(&l, less(&["Q2"]).1, (w, 44));
         p.quick(KeyCode::Esc);
-        at(&mut p, Spot::Ways);
-        s.take(
-            &format!("19{tag}"),
-            "Later: the line that leads there",
-            &mut p,
-        );
         p.size = size;
-        p.key(KeyCode::Enter);
-        p.key(KeyCode::Enter);
+        p.ctrl('x');
         s.take(&format!("19{tag}"), "How work gets done here", &mut p);
 
         let mut c = proposal("announced", NEWS);
@@ -547,7 +534,7 @@ fn shots() {
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('2'));
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.app
         .answer_sent(&sent, Err(anyhow::anyhow!("no route")), p.now);
     l["rev"] = json!(6);
@@ -612,7 +599,7 @@ fn shots() {
         s.take(tag, "A session's question, just answered", &mut p);
         of(&mut f, "sale").offline_since = Some(NOW);
         p.app.set_snapshot(f);
-        let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+        let sent = p.app.answers_due(p.now, false, false).remove(0);
         p.app
             .answer_sent(&sent, Err(anyhow::anyhow!("no route")), p.now);
         p.app.lists.held[0].tried = None;

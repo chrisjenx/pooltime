@@ -28,6 +28,7 @@ use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use super::push::watch::info_busy;
 use super::told_news::{Doing, Told};
+use crate::fleet::list::listed::Listed;
 use crate::fleet::proto::{
     capability, server_capability, ActivityKind, AlertsWith, Automated, Command, CommandResult,
     FlagSource, FleetSession, Job, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry,
@@ -327,6 +328,8 @@ pub struct Registry {
     alerts: HashMap<String, AlertsWith>,
     /// The sessions of assistants that were stopped ([`Registry::set_alerts`]).
     let_go: HashSet<String>,
+    /// What sessions need that stands on an assistant's list, and whose that is ([`Registry::set_listed`]).
+    listed: HashMap<String, Vec<(Listed, With)>>,
     /// The flags agents raised for their sessions, by session id.
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
@@ -492,6 +495,7 @@ impl Registry {
             paused: HashSet::new(),
             alerts: HashMap::new(),
             let_go: HashSet::new(),
+            listed: HashMap::new(),
             needs_you: HashMap::new(),
             news: HashMap::new(),
             passed_on: HashMap::new(),
@@ -693,6 +697,16 @@ impl Registry {
         changed
     }
 
+    /// What sessions need that their assistant asks on its list: it stands there. Whether that changed.
+    pub fn set_listed(&mut self, listed: HashMap<String, Vec<(Listed, With)>>) -> bool {
+        let changed = self.listed != listed;
+        if changed {
+            self.listed = listed;
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
+    }
+
     /// The sessions whose waits the alerts of `which` lists tell of.
     pub fn alerts_of(&self, which: impl Fn(&str) -> bool) -> Vec<String> {
         let its = self.alerts.iter().filter(|(_, a)| which(&a.list));
@@ -817,6 +831,12 @@ impl Registry {
                 self.note_news(&id);
             }
         }
+    }
+
+    /// The sessions with a flag of their agent's (or pooltime's own), and what each says.
+    pub fn flags(&self) -> impl Iterator<Item = (&str, &str)> {
+        let all = self.needs_you.iter();
+        all.map(|(id, f)| (id.as_str(), f.what.as_str()))
     }
 
     /// The flag `session_id`'s agent raised.
@@ -952,8 +972,10 @@ impl Registry {
         let waits = std::mem::take(&mut info.shell_waits);
         let (flag, has_flag) = self.flag(info, &waits, boards);
         info.needs_you = flag;
+        info.alerts_with = self.alerts.get(&info.session_id).cloned();
         info.with = match covers::asks(info) {
-            true => covers::question(info, boards, self.dialog_age(&info.session_id, now)),
+            true => covers::question(info, boards, self.dialog_age(&info.session_id, now))
+                .or_else(|| self.text_listed(info)),
             false => has_flag,
         };
         info.guessed = covers::guessed(info);
@@ -967,7 +989,6 @@ impl Registry {
         info.handed_over = is_theirs && tag.is_some();
         info.automated = tag.filter(|_| !is_theirs).cloned();
         info.own_again = is_theirs || (for_owner && self.let_go.contains(&info.session_id));
-        info.alerts_with = self.alerts.get(&info.session_id).cloned();
         // What the assistant itself only wrote is its owner's to answer.
         let itself = |a: &AlertsWith| a.session == info.session_id;
         let settles = covers::only_for_owner(info)
@@ -994,6 +1015,21 @@ impl Registry {
         }
     }
 
+    /// Whose list has what `s` only wrote. Not for one whose assistant answers that anyway: how long it waits
+    /// for that is counted ([`covers::for_assistant`]).
+    fn text_listed(&self, s: &SessionInfo) -> Option<With> {
+        let all = self.listed.get(&s.session_id)?;
+        let Some(covers::Wait::Text(line)) = covers::wait(s) else {
+            return None;
+        };
+        if !covers::read_in_text(s) || covers::for_assistant(s) {
+            return None;
+        }
+        let began = self.asking.get(&s.session_id).and_then(|a| a.at);
+        let its = all.iter().find(|(l, _)| l.is_text(&line, began));
+        its.map(|(_, with)| with.clone())
+    }
+
     /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms), and
     /// whether it saw that begin.
     pub fn asks_since(&self, id: &str) -> Option<(u64, bool)> {
@@ -1009,7 +1045,13 @@ impl Registry {
         boards: &[covers::Board],
     ) -> (Option<NeedsYou>, Option<With>) {
         let raised = self.agents_flag(&s.session_id);
-        let with = (raised.as_ref()).and_then(|f| covers::flag(s, f, boards));
+        let on_list = |f: &NeedsYou| {
+            let mut all = self.listed.get(&s.session_id)?.iter();
+            all.find(|(l, _)| l.need.is_flag(f))
+                .map(|(_, with)| with.clone())
+        };
+        let with =
+            (raised.as_ref()).and_then(|f| covers::flag(s, f, boards).or_else(|| on_list(f)));
         let shows = raised
             .filter(|_| with.is_none())
             .or_else(|| self.shells_flag(&s.session_id, waits));

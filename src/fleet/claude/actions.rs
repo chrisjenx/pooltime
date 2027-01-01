@@ -530,6 +530,18 @@ impl ClaudeCli {
         .await
     }
 
+    /// [`Self::reply_session`], into the process the session has or not at all: one that was stopped,
+    /// also while this waited for its turn, is not started. Nor does it go while a dialog or a permission
+    /// prompt is open there, whose answer it could be taken for.
+    pub(crate) async fn reply_if_running(&self, session_id: &str, text: &str) -> Result<()> {
+        let only = Target {
+            id: "",
+            or_nowhere: true,
+        };
+        self.reply_session_within(session_id, text, Some(only), true, REPLY_DEADLINE)
+            .await
+    }
+
     /// The owner's words, of whose [`REPLY_DEADLINE`] some is gone already: as
     /// [`Self::reply_to_dialog`], and refused with [`AT_PROMPT`](crate::fleet::proto::AT_PROMPT) while
     /// a permission prompt is open there.

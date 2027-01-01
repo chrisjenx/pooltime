@@ -16,11 +16,13 @@ use serde_json::{json, Value};
 use super::fleet_mcp::{find_session, text, tool_error};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::levels::{Area, Decide, Level, Moved, Mover, Propose, Said, What};
+use crate::fleet::list::listed::{mark, Need};
 use crate::fleet::list::work::{number, Ask, New, Set, Step, SHOWN};
 use crate::fleet::list::{
     By, Group, LeftOut, Message, Request, Running, Source, Who, Whole, NO_YES,
 };
-use crate::fleet::proto::{FleetSession, SESSION_HEADER};
+use crate::fleet::proto::{start_of, FleetSession, SessionInfo, SESSION_HEADER};
+use crate::fleet::server::covers::{self, Wait};
 use crate::fleet::server::lists::{at_work, Head, ListError};
 use crate::fleet::server::FleetState;
 use crate::util::now_ms;
@@ -262,6 +264,8 @@ pub(super) fn tools() -> Vec<Value> {
                 },
                 "for_good": { "type": "boolean", "description": "What it leads to can't be undone" },
                 "request": { "type": "string", "description": "The request it is about" },
+                "session": { "type": "string", "description": "Pass this with `stands_for` when a session waits for the user and you ask that same thing here, so that they see it once and not a second time from the session: after it ended its turn on a question, or raised a flag, and you put that question to them. Which session it is. Ask while it still waits. Leave both out when your question is about anything else, also about that session: what it waits with would then be hidden though nobody asked it" },
+                "stands_for": { "type": "string", "enum": ["text", "flag"], "description": "What of that session this question is: `text`, the question at the end of what it wrote, or `flag`, what it raised with fleet_needs_you. Only that is hidden, until and after the answer; whatever it needs later shows" },
                 "stage": { "type": "string", "description": "The stage of the user's that a yes passes" },
                 "yes": { "type": "integer", "description": "The number of the option that is the yes" },
                 "areas": asks_leave,
@@ -524,6 +528,58 @@ fn take(args: &mut Value, key: &str) -> Option<Value> {
 /// What one of the tools does with the list, and what it answers.
 type Work = Box<dyn FnOnce(&mut Whole) -> Result<String, String> + Send>;
 
+/// The session `name`, and what it waits for now: its `text` or its `flag`. Why not says what it waits with
+/// instead, so only an assistant that may ask for it ([`Whole::asks_for`]) is told.
+fn need_of(
+    state: &FleetState,
+    profile: &str,
+    name: &str,
+    which: &str,
+) -> Result<(SessionInfo, Result<Need, String>), String> {
+    let s = find_session(state, profile, name)
+        .map_err(String::from)?
+        .info;
+    let mut need = Need {
+        session: s.session_id.clone(),
+        ..Need::default()
+    };
+    match which {
+        "text" => {
+            need.text = match covers::wait(&s) {
+                Some(Wait::Text(line)) if covers::read_in_text(&s) => Some(mark(&line)),
+                _ => None,
+            }
+        }
+        "flag" => {
+            let flag = state.registry().needs_you(&s.session_id).cloned();
+            need.flag = flag.map(|f| f.since);
+        }
+        _ => return Err("`stands_for` is text or flag".into()),
+    }
+    if need.text.is_some() || need.flag.is_some() {
+        return Ok((s, Ok(need)));
+    }
+    let flag = state.registry().needs_you(&s.session_id).cloned();
+    let quoted = |what: &str| Value::from(start_of(&redact(what))).to_string();
+    let waits = covers::wait(&s).map(|w| match w {
+        Wait::Text(line) => format!("with the question {} (text)", quoted(&line)),
+        Wait::Dialog(_) => "at a question dialog, which shows by itself".into(),
+        Wait::Prompt => "at a permission prompt, which shows by itself".into(),
+    });
+    let flag = flag.map(|f| format!("with the flag {} (flag)", quoted(&f.what)));
+    let now: Vec<String> = waits.into_iter().chain(flag).collect();
+    let now = match now.is_empty() {
+        true => "It waits for nothing".to_owned(),
+        false => format!("It waits {}", now.join(", and ")),
+    };
+    let why = format!(
+        "{} doesn't wait with a {which} now. {now}. If your question isn't that, ask without `session` and \
+         `stands_for`",
+        s.name
+    );
+    Ok((s, Err(why)))
+}
+
 /// The sessions named in `who`, by the ids they keep.
 fn sessions(state: &FleetState, profile: &str, who: Value) -> Result<Vec<Who>, String> {
     let names: Vec<String> = read(who)?;
@@ -653,11 +709,29 @@ fn work(
             ("passed", Box::new(pass))
         }
         "list_ask" => {
+            let named = |v: Option<Value>| match v {
+                Some(v) => read::<String>(v).map(|s| Some(s).filter(|s| !s.trim().is_empty())),
+                None => Ok(None),
+            };
+            let of = named(take(&mut args, "session"))?;
+            let which = named(take(&mut args, "stands_for"))?;
+            let of = match (of, which) {
+                (Some(of), Some(which)) => Some(need_of(state, profile, &of, &which)?),
+                (None, None) => None,
+                _ => return Err("`session` and `stands_for` go together".into()),
+            };
+            let of_profile = profile.to_owned();
             let mut ask: Ask = read(args)?;
             for p in &mut ask.pictures {
                 p.session.get_or_insert_with(|| me.info.session_id.clone());
             }
             let ask = move |l: &mut Whole| {
+                if let Some((s, need)) = of {
+                    if !l.asks_for(&of_profile, &look.project, &s) {
+                        return Err(format!("{} is no session of yours: ask without it", s.name));
+                    }
+                    ask.need = Some(need?);
+                }
                 let about = ask.request.as_deref().and_then(|r| number('R', r).ok());
                 let step = about
                     .and_then(|r| l.step_in_the_middle(r))
@@ -767,6 +841,18 @@ fn work(
         }
         other => return Err(format!("there is no tool {other}")),
     })
+}
+
+/// The assistant of `list` called one of the fleet's tools, whichever it is and whatever comes of it: it
+/// is at work, and its owner isn't told any more that it doesn't react.
+pub(super) async fn acted(state: &FleetState, list: &str) {
+    let Some(lists) = state.lists.clone() else {
+        return;
+    };
+    let id = list.to_owned();
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || lists.acted(&id, now_ms())).await {
+        tracing::warn!(error = ?crate::fleet::server::lists::kind_of(&e), "that an assistant is at work was not noted");
+    }
 }
 
 /// Answer a call of the tool `name`, for `who` calls it: `None` is no assistant.
@@ -1448,6 +1534,31 @@ mod tests {
         }
     }
 
+    /// Whichever of its tools it calls, and whatever comes of it: it reacts. What it only asks when it
+    /// starts is no sign.
+    #[tokio::test]
+    async fn a_call_of_any_tool_shows_that_the_assistant_reacts() {
+        let rig = Rig::new().await;
+        let db = rusqlite::Connection::open(rig._dir.path().join("fleet.db")).unwrap();
+        let silent = || -> u32 {
+            let sql = "SELECT silent FROM list_desk WHERE list = ?1";
+            db.query_row(sql, [&rig.id], |r| r.get(0)).unwrap()
+        };
+        let sql = "INSERT OR REPLACE INTO list_desk (list, told_at, silent) VALUES (?1, 1, 4)";
+        for (name, works) in [("fleet_machines", true), ("list_look", false)] {
+            db.execute(sql, [&rig.id]).unwrap();
+            for asks in ["initialize", "tools/list", "ping"] {
+                rig.rpc(&rig.m1, Some("a1"), asks, json!({})).await;
+            }
+            let other = rig.as_session(&rig.m1, "w1", "fleet_machines", json!({}));
+            other.await.unwrap();
+            assert_eq!(silent(), 4, "another session's");
+            let said = rig.tool(name, json!({})).await;
+            assert_eq!(said.is_ok(), works, "{said:?}");
+            assert_eq!(silent(), 0, "{name}");
+        }
+    }
+
     impl Rig {
         /// Do `work` to the list as no route does.
         fn change(&self, work: impl FnOnce(&mut Whole)) {
@@ -1747,6 +1858,95 @@ mod tests {
         );
         let can = rig.state.snapshot().server_capabilities;
         assert!(can.iter().any(|c| c == "list_states"));
+    }
+
+    /// A question can stand for what a session of the assistant's waits with now. One that says nothing of
+    /// that is as before.
+    #[tokio::test]
+    async fn a_question_stands_for_what_a_session_waits_with() {
+        let rig = Rig::new().await;
+        let blocked = |id: &str, project: &str| SessionInfo {
+            session_id: id.into(),
+            name: format!("Shop: {id}"),
+            project: project.into(),
+            profile: Some("claude".into()),
+            state: SessionState::Blocked,
+            needs: Some("answer the question\n about the pictures".into()),
+            ..SessionInfo::default()
+        };
+        let rests = SessionInfo {
+            state: SessionState::Done,
+            needs: None,
+            ..blocked("rests", "o/shop")
+        };
+        let all = vec![blocked("w2", "o/shop"), blocked("far", "o/other"), rests];
+        report_as(&rig.state, "m2", all);
+        let ask = |n: usize, more: Value| {
+            let mut a = json!({"text": format!("Green like shed {n}?"), "kind": "look",
+                "options": [{"label": "Yes"}, {"label": "No"}], "areas": {}});
+            for (k, v) in more.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            a
+        };
+        let text = json!({"session": "Shop: w2", "stands_for": "text"});
+        let flag = json!({"session": "w2", "stands_for": "flag"});
+        // It has no flag yet.
+        let said = rig.tool("list_ask", ask(0, flag.clone())).await;
+        assert_eq!(
+            said.unwrap_err(),
+            "Shop: w2 doesn't wait with a flag now. It waits with the question \"answer the question about the \
+             pictures\" (text). If your question isn't that, ask without `session` and `stands_for`"
+        );
+        rig.state.raise_flag("w2", "Look at them", false).unwrap();
+        let since = rig.state.registry().needs_you("w2").unwrap().since;
+        let words = mark("answer the question about the pictures");
+        let has_text = json!({"session": "w2", "text": words});
+        let has_flag = json!({"session": "w2", "flag": since});
+        for (n, more, need) in [
+            (1, json!({}), json!(null)),
+            (2, text, has_text),
+            (3, flag, has_flag),
+        ] {
+            rig.tool("list_ask", ask(n, more)).await.unwrap();
+            let all = rig.view("GET", "/ID", json!(null)).await.1;
+            let q = &all["questions"][format!("Q{n}")];
+            assert_eq!((&q["open"], &q["need"]), (&json!(true), &need), "{n}");
+        }
+        for (more, why) in [
+            (json!({"session": "w2"}), "go together"),
+            (json!({"stands_for": "text"}), "go together"),
+            (
+                json!({"session": "w2", "stands_for": "all"}),
+                "text or flag",
+            ),
+            (
+                json!({"session": "rests", "stands_for": "text"}),
+                "with a text now. It waits for nothing",
+            ),
+            (
+                json!({"session": "far", "stands_for": "text"}),
+                "no session of yours",
+            ),
+            (
+                json!({"session": "far", "stands_for": "flag"}),
+                "no session of yours",
+            ),
+            (json!({"session": "nobody", "stands_for": "text"}), "nobody"),
+            // Only the server says what it is.
+            (json!({"need": {"session": "w2"}}), "unknown field"),
+        ] {
+            let said = rig
+                .tool("list_ask", ask(4, more.clone()))
+                .await
+                .unwrap_err();
+            assert!(said.contains(why), "{more}: {said}");
+            // What a session of another project waits with is not for this assistant.
+            assert!(
+                !more.to_string().contains("far") || !said.contains("pictures"),
+                "{said}"
+            );
+        }
     }
 
     async fn tools_of(rig: &Rig, token: &str, session: Option<&str>) -> Vec<String> {

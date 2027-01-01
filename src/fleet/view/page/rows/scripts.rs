@@ -11,9 +11,9 @@ use super::super::super::ui::{grey, AMBER, RED};
 use super::super::levels;
 use super::super::script::{beside, shows, successor, text_of, Beside, Had, NoYes, Reader};
 use super::super::{data, Fold, Key, Spot};
-use super::{bold, ends, fit, green, marked, on_day, width, Builder, Part, NARROW};
+use super::{bold, fit, green, marked, width, Builder, NARROW};
 use crate::fleet::list::checks::Fact;
-use crate::fleet::list::levels::{Change, Level, What};
+use crate::fleet::list::levels::{Change, What};
 use crate::fleet::list::reading::{deletes, Outcome};
 use crate::fleet::list::{Group, Stage};
 use crate::fleet::proto::hides;
@@ -258,7 +258,7 @@ impl Builder<'_> {
                 let open_here = had.is_some_and(|h| !h.same && h.script.is_some());
                 self.differs(all, &red_lines, open_here, head);
                 self.gap();
-                let label = format!("Read all of it, {}", self.count(script));
+                let label = format!("Read all of it, {}", lines_of(script));
                 self.leads_to_script(n, label, None);
                 // With what they know of the other it is all of it.
                 self.page.scripts.whole.replace(Some(script.clone()));
@@ -277,7 +277,7 @@ impl Builder<'_> {
             // What they didn't read they needn't now: another is in its place.
             None if next.is_some() => false,
             None => {
-                let mut label = format!("Read the script, {}", self.count(script));
+                let mut label = format!("Read the script, {}", lines_of(script));
                 if others > 0 {
                     let is = if others == 1 { "is" } else { "are" };
                     label += &format!(", {others} {is} different");
@@ -331,11 +331,6 @@ impl Builder<'_> {
             }
             (false, _) => format!("Changed at {clock}."),
         }
-    }
-
-    fn count(&self, script: &str) -> String {
-        let n = script.lines().count();
-        format!("{n} line{}", s(n))
     }
 
     /// Under `label`, one or more things, each on lines of its own.
@@ -691,157 +686,6 @@ impl Builder<'_> {
         }
     }
 
-    /// What they said yes to since they were last here.
-    pub(super) fn agreed(&mut self, c: &Change, at: u64, holds: bool) {
-        let mut why = format!("your yes, {}", data::clock(at, None));
-        if !holds {
-            why += ", changed again since";
-        }
-        let title = match self.width < NARROW {
-            true => name(c),
-            false => format!("How work gets done: {}", name(c)),
-        };
-        let left = vec![
-            Span::raw(" ⇄ "),
-            Span::raw(title),
-            Span::styled(format!("   {why}"), grey()),
-        ];
-        let right = self.who("", Some(at));
-        self.push(ends(left, right, self.width), None);
-    }
-
-    // How work gets done here.
-
-    /// The line that leads there.
-    pub(super) fn leads_to_ways(&mut self) {
-        let l = &self.read.whole.about;
-        if l.stages.is_empty() {
-            return;
-        }
-        self.begins();
-        let spot = Spot::Ways;
-        let mut line = self.sign(&spot, "▸", grey());
-        let title = Span::styled("How work gets done here", self.style(&spot, grey()));
-        line.push(title);
-        let (steps, scripts) = (l.stages.len(), l.checks.len());
-        let scripts = match scripts {
-            0 => String::new(),
-            n => format!(", {n} script{}", s(n)),
-        };
-        let more = format!("   {steps} step{}{scripts}", s(steps));
-        line.push(Span::styled(more, grey()));
-        self.push(Line::from(fit(line, self.width)), Some(spot));
-    }
-
-    pub(super) fn how_work_gets_done(&mut self) {
-        self.part = Part::Decides;
-        self.heading(Line::styled("How work gets done here", bold()));
-        self.gap();
-        let stages = &self.read.whole.about.stages;
-        let all: Vec<_> = stages.iter().map(|x| plain(&x.name)).collect();
-        self.text(&all.join(" → "), 3, Style::new(), None);
-        self.gap();
-        let longest = stages.iter().map(|x| plain(&x.name).chars().count()).max();
-        let col = (longest.unwrap_or(0) + 6).min(self.width / 3).max(12);
-        for x in stages.iter().filter(|x| x.group != Group::Waiting) {
-            self.step(x, col);
-        }
-    }
-
-    fn step(&mut self, x: &Stage, col: usize) {
-        self.begins();
-        let l = &self.read.whole;
-        let check = l
-            .about
-            .checks
-            .get(&x.name)
-            .filter(|_| x.check.as_ref() == Some(&x.name));
-        let spot = check.map(|_| Spot::Way(x.name.clone()));
-        let behind = self.page.behind.as_ref();
-        let open = check.is_some() && behind.is_some_and(|b| b.step.as_ref() == Some(&x.name));
-        let what = match (check, x.group) {
-            (Some(c), _) => format!(
-                "a script, {}   your yes {}",
-                self.count(&c.script),
-                on_day(c.since, self.at)
-            ),
-            (None, Group::Yours) => match x.area.filter(|a| l.level(*a) > Level::Ask) {
-                Some(a) => format!("you say so, or it decides ({})", a.name()),
-                None => "you say so".into(),
-            },
-            (None, _) => match x.check.as_deref().and_then(Fact::of) {
-                Some(f) => f.does().to_owned(),
-                None => "a session says so".into(),
-            },
-        };
-        let open_ones = l.requests.iter().filter(|(_, r)| r.closed_at.is_none());
-        let waits: Vec<u64> = open_ones
-            .filter(|(n, _)| l.stage(**n).is_some_and(|s| s.name == x.name))
-            .map(|(n, _)| *n)
-            .collect();
-        let passed = l.requests.values();
-        let passed = passed.filter(|r| r.passed.contains_key(&x.name)).count();
-        let mut counts = Vec::new();
-        if passed > 0 {
-            counts.push(format!("{passed} passed"));
-        }
-        match waits.len() {
-            0 => {}
-            1 => counts.push("1 waits".into()),
-            n => counts.push(format!("{n} wait")),
-        }
-        if open {
-            self.gap();
-        }
-        let nowhere = Spot::Nowhere;
-        let sign = if open { "▾" } else { " " };
-        let mut left = match &spot {
-            Some(spot) => self.sign(spot, sign, Style::new()),
-            None => vec![Span::raw("   ")],
-        };
-        let style = if open { bold() } else { Style::new() };
-        let style = self.style(spot.as_ref().unwrap_or(&nowhere), style);
-        let narrow = self.width < NARROW;
-        let room = if narrow { self.width } else { col - 4 };
-        left.push(Span::styled(super::cut(&plain(&x.name), room), style));
-        let gap = col.saturating_sub(width(&left));
-        left.push(Span::raw(" ".repeat(gap)));
-        if !narrow {
-            left.push(Span::styled(what.clone(), grey()));
-        }
-        let right = vec![Span::styled(counts.join(" · "), grey())];
-        self.push(ends(left, right, self.width), spot);
-        if narrow {
-            self.text(&what.replace("   ", ", "), 5, grey(), None);
-        }
-        if !open {
-            return;
-        }
-        // What its script last said of those that wait for it.
-        for n in waits.iter().take(3) {
-            let r = &l.requests[n];
-            if let Some(w) = r.waiting.get(&x.name) {
-                let why = plain(&w.why);
-                let why = why.strip_prefix(&format!("{}: ", x.name)).unwrap_or(&why);
-                let text = format!("“{}” waits: {why}", plain(&r.title));
-                self.text(&text, 5, grey(), None);
-            }
-        }
-        self.gap();
-        self.deed(Spot::ReadWay(x.name.clone()), "Read the script".into(), "");
-        let label = "Take it back: a session's word is enough";
-        self.deed(Spot::EndWay(x.name.clone()), label.into(), "");
-        let also = self.read.whole.ends_with(&x.name);
-        if !also.is_empty() {
-            let also = also.iter().map(|n| format!("“{}”", plain(n)));
-            let also = also.collect::<Vec<_>>().join(", ");
-            let text =
-                format!("That also ends the scripts of {also}, which are from an older pooltime.");
-            self.text(&text, 7, grey(), None);
-        }
-        self.gap();
-    }
-
     /// The rows of a script that has the whole window, and how many of them are the script's.
     pub fn all_of_script(&self, r: &Reader) -> (Vec<Line<'static>>, usize) {
         let mut rows = self.numbered(&r.script, &deletes(&r.script), false);
@@ -850,4 +694,10 @@ impl Builder<'_> {
         rows.push(Line::styled("That was all of it.", grey()));
         (rows, its)
     }
+}
+
+/// `5 lines`
+pub(super) fn lines_of(script: &str) -> String {
+    let n = script.lines().count();
+    format!("{n} line{}", s(n))
 }

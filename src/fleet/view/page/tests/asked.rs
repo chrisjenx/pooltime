@@ -178,7 +178,7 @@ impl Page_ {
     }
 
     fn held(&mut self) -> Vec<Send> {
-        let t = self.now + HOLD;
+        let t = self.now;
         self.app.answers_due(t, false, false)
     }
 }
@@ -217,12 +217,12 @@ fn a_dialog_is_read_when_it_opens_and_answered_with_what_was_shown() {
     // It came up only now.
     p.quick(KeyCode::Char('2'));
     p.quick(KeyCode::Enter);
-    assert_eq!(p.says(), "not sent: enter again");
+    p.has("not sent: enter again");
     p.key(KeyCode::Char('2'));
     assert!(p.says().starts_with("enter to answer: Green"));
     p.quick(KeyCode::Enter);
     p.has("✓ Which colour for the sale banner?  Green");
-    p.has("goes to sale · enter to change it");
+    p.has("on its way");
     let sent = p.held();
     assert_eq!(sent.len(), 1);
     let r = sent[0].reply.clone().unwrap();
@@ -347,7 +347,7 @@ fn a_dialog_with_several_questions_goes_step_by_step_with_one_reply() {
     // An `enter` that was meant for the one before.
     p.quick(KeyCode::Char('3'));
     p.quick(KeyCode::Enter);
-    assert_eq!(p.says(), "not sent: enter again");
+    p.has("not sent: enter again");
     p.key(KeyCode::Enter);
     p.has("? How long?   question 3 of 3");
     p.key(KeyCode::Char('3'));
@@ -405,7 +405,7 @@ fn another_dialog_of_the_same_session_is_another_question() {
     let since = p.now + Duration::from_secs(1);
     p.app.lists.page.as_mut().unwrap().moved = Some(since);
     assert_eq!(p.quick(KeyCode::Enter), Action::None);
-    assert_eq!(p.says(), "not sent: enter again");
+    p.has("not sent: enter again");
     assert!(p.app.lists.held.is_empty());
     // An answer that is held when the dialog changes still names the first.
     let mut f = able();
@@ -453,7 +453,11 @@ fn a_dialogs_answer_is_tried_again_as_the_same_one() {
     p.app.set_snapshot(f.clone());
     p.app
         .answer_sent(&first, Err(refused(409, Some("try_again"))), p.now);
-    p.has("waits for mini-1 · enter to change it");
+    p.has("waits for mini-1");
+    assert!(p
+        .says()
+        .starts_with("enter changes your answer, until its session has read it"));
+    p.now += AGAIN;
     let again = p.held().remove(0);
     assert_eq!(again.reply, first.reply);
     let mut lost = again.clone();
@@ -462,6 +466,7 @@ fn a_dialogs_answer_is_tried_again_as_the_same_one() {
     p.has("not confirmed yet, tried again");
     p.key(KeyCode::Enter);
     assert_eq!(p.app.lists.held.len(), 1, "it may be there");
+    p.now += AGAIN;
     let third = p.held().remove(0);
     assert_eq!(
         (third.reply, third.tried),
@@ -637,7 +642,8 @@ fn a_prompt_is_allowed_only_by_going_there() {
 ";
     p.has(want);
     assert!(
-        p.says().starts_with("↓ to choose · → opens images"),
+        p.says()
+            .starts_with("↓ to choose · → opens the session images"),
         "{}",
         p.says()
     );
@@ -887,7 +893,7 @@ fn the_reply_fits_what_the_machine_checks() {
 
 // The row over the chat.
 
-fn row_text(chat: &chat::Chat, cols: u16) -> String {
+pub(super) fn row_text(chat: &chat::Chat, cols: u16) -> String {
     let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 0);
     p.process(&chat.row(cols));
     let ground = p.screen().cell(0, cols - 1).unwrap().bgcolor();
@@ -985,10 +991,7 @@ fn words_for_a_session_stay_its_own_while_it_takes_no_answer() {
     p.has("4 ✎ blue but not the dark one");
     p.has("Its session takes no answer from here right now: → opens it.");
     assert_eq!(p.key(KeyCode::Enter), Action::None);
-    assert_eq!(
-        p.says(),
-        "not sent: its session takes no answer from here right now"
-    );
+    p.has("not sent: its session takes no answer from here right now");
     p.key(KeyCode::Up);
     assert_eq!(p.key(KeyCode::Enter), Action::None);
     p.has("4 ✎ blue but not the dark one");

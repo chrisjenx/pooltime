@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::super::app::{Action, App};
 use super::data::{self, Read};
-use super::{Behind, Key, Open, Page, Spot};
+use super::{Key, Open, Page, Spot};
 use crate::fleet::list::levels::{Change, What};
 
 /// The most that is compared line by line, in pairs of lines.
@@ -226,6 +226,15 @@ pub(super) fn beside(old: &str, new: &str) -> Option<Vec<Beside>> {
     Some(out)
 }
 
+/// The script that says when step `x` is done, if one does.
+pub(super) fn of_step<'a>(
+    l: &'a crate::fleet::list::Whole,
+    x: &crate::fleet::list::Stage,
+) -> Option<&'a crate::fleet::list::levels::Check> {
+    let its = l.about.checks.get(&x.name);
+    its.filter(|_| x.check.as_ref() == Some(&x.name))
+}
+
 /// The open change that took the place of change `n`, which nobody answered.
 pub(super) fn successor(read: &Read, n: u64) -> Option<u64> {
     let all = &read.whole.changes;
@@ -392,26 +401,16 @@ impl App {
                     self.open_question(Key::Change(new), now);
                 }
             }
-            Spot::Ways => {
-                let p = self.page();
-                p.behind = Some(Behind {
-                    ways: true,
-                    area: None,
-                    step: None,
-                    open: p.open.take(),
-                    top: p.view.top.replace(0),
-                });
-                p.view.anchor.replace(None);
-                let read = p.read.as_ref();
-                let first = read.and_then(|r| {
-                    let mut stages = r.whole.about.stages.iter();
-                    stages.find(|s| r.whole.about.checks.contains_key(&s.name))
-                });
-                p.at = first.map_or(Spot::Nowhere, |s| Spot::Way(s.name.clone()));
-            }
             Spot::Way(step) => {
-                if let Some(b) = self.page().behind.as_mut() {
-                    b.step = (b.step.as_ref() != Some(&step)).then_some(step);
+                let p = self.page();
+                let Some(b) = p.behind.as_mut() else {
+                    return Action::None;
+                };
+                b.step = (b.step.as_ref() != Some(&step)).then_some(step);
+                if b.step.is_some() {
+                    // One thing is open at a time: `esc` closes what the cursor is in.
+                    b.area = None;
+                    (p.open, p.undoing) = (None, None);
                 }
             }
             Spot::ReadWay(step) => {

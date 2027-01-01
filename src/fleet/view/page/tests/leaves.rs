@@ -8,7 +8,7 @@ use crate::fleet::view::allow::Outcome;
 const ASKS: &str = "Show the delivery day in the cart like this?";
 
 /// The list of the day at `rev`, with `its` in question 1.
-fn with(rev: u64, its: Value) -> Value {
+pub(super) fn with(rev: u64, its: Value) -> Value {
     let mut l = day();
     l["rev"] = json!(rev);
     let q = l["questions"]["Q1"].as_object_mut().unwrap();
@@ -16,7 +16,7 @@ fn with(rev: u64, its: Value) -> Value {
     l
 }
 
-fn yes(at: u64) -> Value {
+pub(super) fn yes(at: u64) -> Value {
     json!({"picked": 1, "at": at, "source": "pressed"})
 }
 
@@ -39,19 +39,20 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
     let mut p = Page_::open(&day(), (104, 60));
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.app.answer_sent(&sent, Ok(6), p.now);
     p.come(&with(6, json!({"answer": yes(NOW)})));
     p.has(&format!("✓ {ASKS}  Yes"));
-    p.has("waits for the assistant\n");
+    p.has("sent to the assistant · not read yet\n");
     // Nobody reads it: it stays, and says since when.
     p.come(&with(7, json!({"answer": yes(NOW - 12 * MINUTE)})));
     p.wait(Duration::from_secs(3600));
-    p.has("waits for the assistant, 12m\n");
+    p.has("sent to the assistant · not read yet for 12m\n");
     p.quick(KeyCode::Esc);
     p.quick(KeyCode::Up);
-    p.has("waits for the assistant · enter to change it");
-    assert!(p.says().starts_with("enter to change your answer"));
+    assert!(p
+        .says()
+        .starts_with("enter changes your answer, until the assistant has read it"));
 
     let read = with(8, json!({"answer": yes(NOW), "taken_at": NOW}));
     p.come(&read);
@@ -69,7 +70,7 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
     // Nor does it come back.
     p.come(&read);
     p.hasnt(ASKS);
-    p.has("Delivery day in the cart             the line is built");
+    p.has("   Delivery day in the cart   ");
 }
 
 /// Left and opened again before the assistant read it: it isn't lost, and can still be changed.
@@ -80,7 +81,7 @@ fn an_answer_that_nobody_read_is_there_when_the_page_is_opened_again() {
         l["about"]["running"] = json!(running);
         let mut p = Page_::open(&l, (104, 60));
         p.has(&format!("✓ {ASKS}"));
-        p.has("waits for the assistant, 12m");
+        p.has("sent to the assistant · not read yet for 12m");
         p.has("7 to answer");
         assert_ne!(p.page().open_question(), Some(&Key::Asked(1)));
         p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(1));
@@ -100,7 +101,7 @@ fn one_that_is_answered_elsewhere_shows_the_answer_at_once() {
     p.come(&with(6, json!({"answer": yes(NOW)})));
     assert_eq!(p.page().open_question(), None);
     p.has(&format!("❯✓ {ASKS}  Yes"));
-    p.has("waits for the assistant · enter to change it");
+    p.has("sent to the assistant · not read yet");
     // Opened to change it, it stays open whatever else comes.
     p.key(KeyCode::Enter);
     assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
@@ -143,10 +144,10 @@ fn what_was_being_written_is_not_lost_when_the_answer_comes_from_elsewhere() {
 /// The same while they look at what the assistant decides: it isn't open again when they come back.
 #[test]
 fn one_that_is_answered_elsewhere_does_not_come_back_open() {
-    for inside in [None, Some(Open::Levels(Area::Merge)), Some(Open::Rule(1))] {
+    for inside in [None, Some(Open::Rule(1)), Some(Open::Decision(1))] {
         let mut p = Page_::open(&day(), (104, 60));
         assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
-        p.app.do_levels(Spot::Decides, p.now);
+        p.ctrl('x');
         assert!(p.page().behind.is_some());
         p.app.lists.page.as_mut().unwrap().open = inside.clone();
         p.come(&with(6, json!({"answer": yes(NOW)})));
@@ -157,25 +158,21 @@ fn one_that_is_answered_elsewhere_does_not_come_back_open() {
         }
         assert!(p.page().behind.is_none());
         assert_eq!(p.page().open_question(), None, "{inside:?}");
-        p.has("waits for the assistant");
+        p.has("sent to the assistant · not read yet");
     }
 }
 
 /// However narrow the window: what was asked can be told, and that the answer waits.
 #[test]
 fn the_question_can_be_told_in_a_narrow_window() {
-    for (width, there, here) in [
-        (50, "not read, 12m", "enter to change it"),
-        (80, "waits for the assistant, 12m", "enter to change it"),
-        (
-            104,
-            "waits for the assistant, 12m",
-            "waits for the assistant · enter to change it",
-        ),
+    for (width, says) in [
+        (50, " not read yet for 12m"),
+        (80, " not read yet for 12m"),
+        (104, "sent to the assistant · not read yet for 12m"),
     ] {
         let answered = json!({"answer": yes(NOW - 12 * MINUTE)});
         let mut p = Page_::open(&with(6, answered), (width, 40));
-        for says in [there, here] {
+        for _ in 0..2 {
             let screen = p.screen();
             let row = screen
                 .lines()
@@ -197,8 +194,8 @@ fn with_only_an_unread_answer_nothing_waits() {
     let own = p.app.snap.sessions[0].clone();
     assert!(p.app.open_page(&own));
     p.come(&l);
-    assert!(p.page().quiet);
     p.has("Gift wrapping");
+    p.hasnt("to answer");
 }
 
 /// How a question ended without the owner is news to them.
@@ -236,15 +233,13 @@ fn own_words_stand_in_one_place_until_they_are_sorted() {
     let mut p = Page_::open(&day(), (104, 60));
     p.come(&list(6, false, false));
     once(&mut p);
-    p.hasnt("Just now");
+    p.hasnt("sent just now");
     p.come(&list(7, true, false));
     once(&mut p);
-    p.hasnt("Just now");
+    p.hasnt("sent just now");
     p.wait(LEAVES);
     once(&mut p);
-    p.has(&format!(
-        "Just now\n   {ASKS} “{words}”\n     ✻ being sorted"
-    ));
+    p.has(&format!(" sent just now: “{words}”   being sorted"));
     p.come(&list(8, true, true));
     p.hasnt(words);
 }
@@ -262,7 +257,7 @@ fn a_sessions_question_leaves_once_that_has_the_answer() {
     let (mut p, _, key) = dialog();
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     p.wait(LEAVES * 2);
     assert!(p.has_row(&key), "it is on its way");
     p.app.answer_sent(&sent, Ok(0), p.now);
@@ -342,7 +337,7 @@ fn a_click_just_after_a_row_left_does_nothing() {
     assert_eq!(p.page().open_question(), Some(&Key::Asked(2)));
     click(&mut p);
     assert!(p.app.lists.held.is_empty());
-    assert_eq!(p.says(), "not done: the rows moved, click again");
+    p.has("not done: the rows moved, click again");
     p.now += TOO_SOON;
     click(&mut p);
     assert_eq!(p.app.lists.held.len(), 1);

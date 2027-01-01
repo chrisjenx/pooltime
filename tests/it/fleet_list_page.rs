@@ -191,10 +191,18 @@ async fn what_other_sessions_wait_for_is_answered_on_the_page() {
         view.keys(b"2");
         view.shows("enter to answer: Green").await;
         view.keys(b"\r");
-        view.shows("goes to release").await;
         view.shows("npm install sharp").await;
-        assert!(told.lock().unwrap().is_empty(), "held for a moment");
+        crate::support::until(
+            "the first answer, which waits for nothing",
+            std::time::Duration::from_secs(4),
+            std::time::Duration::from_millis(50),
+            async || (told.lock().unwrap().len() == 1).then_some(()),
+        )
+        .await;
         a_while().await;
+        // The cursor is still on the answer: first to the prompt, then to its choice.
+        view.keys(b"\x1b[B");
+        view.shows("↓ to choose").await;
         view.keys(b"\x1b[B");
         view.shows("enter to allow once").await;
         view.keys(b"\r");
@@ -301,7 +309,7 @@ pub(super) async fn the_view(f: &Fleet) -> View {
 }
 
 /// The built view with the assistant's page open, which shows `shows`.
-async fn the_page(f: &Fleet, shows: &str) -> View {
+pub(super) async fn the_page(f: &Fleet, shows: &str) -> View {
     let mut view = the_view(f).await;
     view.shows("Shop: assistant").await;
     // Until the view knows of the list, enter tries to open the session, which no machine here has.
@@ -443,7 +451,7 @@ async fn an_answered_question_leaves_the_page_once_the_assistant_has_read_the_an
     let waits = |view: &mut View| {
         view.read();
         let screen = view.screen.screen().contents();
-        screen.matches("waits for the assistant").count()
+        screen.matches("not read yet").count()
     };
     until_it("three that wait", &mut view, |v| waits(v) == 3).await;
     view.keys(b"\x1b");
@@ -480,7 +488,7 @@ async fn an_answered_question_leaves_the_page_once_the_assistant_has_read_the_an
 }
 
 /// Wait until `is` of the `view`, without a key.
-async fn until_it(what: &str, view: &mut View, mut is: impl FnMut(&mut View) -> bool) {
+pub(super) async fn until_it(what: &str, view: &mut View, mut is: impl FnMut(&mut View) -> bool) {
     let most = std::time::Duration::from_secs(30);
     let end = std::time::Instant::now() + most;
     while !is(view) {
