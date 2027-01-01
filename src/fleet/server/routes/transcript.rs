@@ -106,6 +106,7 @@ async fn page(state: &Shared, machine: &str, command: Command) -> Result<Transcr
 /// `GET /fleet/v1/sessions/{id}/{transcript|transcript_page|files|rewind-points}`.
 pub async fn session_get(
     State(state): State<Shared>,
+    follows: Option<axum::Extension<super::super::Follows>>,
     headers: HeaderMap,
     Path((session_id, action)): Path<(String, String)>,
     Query(q): Query<TranscriptQuery>,
@@ -113,7 +114,10 @@ pub async fn session_get(
     authorize(&state, &headers, Role::View)?;
     let (machine, dir) = holder(&state, &session_id, q.machine.as_deref())?;
     match action.as_str() {
-        "transcript" => stream(state, session_id, machine, q).await,
+        "transcript" => {
+            let ending = super::super::Follows::ending(follows);
+            stream(state, session_id, machine, q, ending).await
+        }
         "transcript_page" => {
             let p = page(
                 &state,
@@ -178,6 +182,7 @@ async fn stream(
     session_id: String,
     machine: String,
     q: TranscriptQuery,
+    ending: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<Response, ApiError> {
     // Subscribe before reading history: whatever the agent posts meanwhile is not lost.
     let mut live = state.transcripts.subscribe(&session_id);
@@ -244,6 +249,7 @@ async fn stream(
             }
         }
         watch(&state, &machine, &session_id, after);
+        tokio::pin!(ending);
         let mut renew = tokio::time::interval(RENEW_EVERY);
         renew.tick().await;
         let mut keepalive = tokio::time::interval(KEEPALIVE);
@@ -279,6 +285,7 @@ async fn stream(
                     }
                 }
                 _ = tx.closed() => return,
+                () = &mut ending => return,
             }
         }
     });

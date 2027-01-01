@@ -121,7 +121,11 @@ pool's host).
   so. Never `529`: repeated overloaded answers make Claude Code switch to a fallback model. When
   the pool hands off to a newer generation, the old fleet server finishes the requests it is
   serving and takes no new ones, so the next request reaches the new generation; the old
-  generation waits for those relayed answers as for its own (up to its 10-minute drain). A pool
+  generation waits for those relayed answers as for its own (up to its 10-minute drain). What
+  follows it moves to the new generation meanwhile: once that one's fleet server listens, the old
+  one answers the agents' waiting polls, and a few seconds later (when the machines have reported
+  to the new one) ends the list and conversation streams of views and phones, which connect again
+  by themselves. SSH connections and port tunnels stay where they are. A pool
   that stops (no handoff) has its fleet server refuse new relayed requests with a `503` from the
   moment the drain begins, so steady traffic can't hold the drain open; the machine's relay tries
   such a refusal again for 15 seconds, like a refused connection. A
