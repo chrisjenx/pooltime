@@ -1386,7 +1386,7 @@ has them. That cache only holds PRs Claude Code looked up itself, and it can go 
 being written, so the agent also asks GitHub: one `gh api graphql` query per repository covers
 up to 50 PRs, and up to 4 queries run per background round. PRs not covered wait for the next
 round. Answers are asked again every 2 minutes for an open PR, every 10 minutes for a closed one
-and every hour for a merged one. GitHub's answer wins over the cache. While a PR's title and state
+and once a day for a merged one. GitHub's answer wins over the cache. While a PR's title and state
 are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
@@ -5426,9 +5426,10 @@ All sessions on all machines use one GitHub account, and with it its limits: 5,0
 takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
 pooltime spends little of them:
 
-- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
-  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
-  Each is read where the answer changes with that pull request alone, not with every push to the repository.
+- **The agents' own lookups** read REST with "only if it changed"; GitHub doesn't count an answer of "not modified". How an open pull
+  request stands is asked every 2 minutes, where the answer changes with that one alone. Which pull requests a session's branch
+  has is asked every 2 minutes while there is none, which is free, and then every 10: that answer changes with every push to the
+  repository, and so mostly counts. The same goes for the [cleanup](#safe-worktree-auto-clean)'s look for merged ones.
 - **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
   the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
   (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by

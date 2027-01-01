@@ -177,7 +177,7 @@ pub(crate) fn state(
         )
     };
     match get(gh, &format!("repos/{project}/issues/{n}"), signin, keep) {
-        // A project may have its issues turned off.
+        // The sign-in may see pull requests only.
         Err(why) if why == REFUSED => get(gh, &format!("repos/{project}/pulls/{n}"), signin, pull),
         said => said,
     }
@@ -191,7 +191,14 @@ pub(crate) fn head(
     signin: Option<&Secret>,
 ) -> Result<String, String> {
     let path = format!("repos/{project}/git/ref/pull/{n}/head");
-    let commit = get(gh, &path, signin, |v| v["object"]["sha"].clone())?;
+    let commit = match get(gh, &path, signin, |v| v["object"]["sha"].clone()) {
+        // The sign-in may see pull requests, but not the code.
+        Err(why) if why == REFUSED || why == NOT_SEEN => {
+            let path = format!("repos/{project}/pulls/{n}");
+            get(gh, &path, signin, |v| v["head"]["sha"].clone())
+        }
+        said => said,
+    }?;
     Ok(commit.as_str().ok_or(FAILED)?.to_owned())
 }
 
@@ -288,7 +295,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_pull_request_is_read_as_an_issue_where_there_are_issues() {
+    fn a_pull_request_is_read_as_an_issue_if_the_signin_may() {
         let issue = |state: &str, draft: bool, merged: &str| {
             format!(
                 r#"{{"number":7,"html_url":"u","title":"T","state":"{state}","draft":{draft},"pull_request":{{"merged_at":{merged}}}}}"#
@@ -310,10 +317,11 @@ pub(crate) mod tests {
             assert_eq!(calls(dir.path()), ["api -i repos/acme/app/issues/7"]);
         }
         let dir = tempfile::tempdir().unwrap();
-        let off = r#"case "$*" in *issues*) printf 'HTTP/2.0 410 Gone\n\n{}'; exit 1;; esac
-            printf 'HTTP/2.0 200 OK\n\n{"number":7,"state":"open","title":"T"}'"#;
-        let gh = fake_gh(dir.path(), off);
+        let pulls_only = r#"case "$*" in */pulls/*) ;; *) printf 'HTTP/2.0 403 Forbidden\n\n{}'; exit 1;; esac
+            printf 'HTTP/2.0 200 OK\n\n{"number":7,"state":"open","title":"T","head":{"sha":"c0"}}'"#;
+        let gh = fake_gh(dir.path(), pulls_only);
         assert_eq!(state(&gh, "acme/app", 7, None).unwrap()["state"], "open");
+        assert_eq!(head(&gh, "acme/app", 7, None).unwrap(), "c0");
     }
 
     #[test]

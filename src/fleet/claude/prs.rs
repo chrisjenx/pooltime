@@ -112,9 +112,8 @@ fn gh_branch_prs(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Ve
     branch_prs_by(Path::new("gh"), repo, branch, signin)
 }
 
-/// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while they stay as
-/// they are ([`super::gh_rest`]): every session's branch is asked about every other minute. One from a
-/// fork's branch is found only by its link in the transcript.
+/// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while there are none
+/// ([`super::gh_rest`]). One from a fork's branch is found only by its link in the transcript.
 fn branch_prs_by(
     gh: &Path,
     repo: &str,
@@ -1323,6 +1322,25 @@ mod tests {
             signin: None,
         };
         assert!(!failed.stale(None));
+        // None yet: soon again, which is free. Once there is one: later.
+        let asked = |prs: Vec<BranchPr>, ago: u64| BranchScan {
+            checked: Instant::now()
+                .checked_sub(Duration::from_secs(ago))
+                .unwrap(),
+            failed: false,
+            prs,
+            signin: None,
+        };
+        let open = || {
+            vec![BranchPr {
+                state: "OPEN".into(),
+                ..BranchPr::default()
+            }]
+        };
+        assert!(!asked(vec![], 100).stale(None));
+        assert!(asked(vec![], 130).stale(None));
+        assert!(!asked(open(), 500).stale(None));
+        assert!(asked(open(), 610).stale(None));
         assert!(failed.stale(Some(&Secret::new("made-up-1"))));
     }
 
