@@ -1724,7 +1724,7 @@ machine on a pooltime older than this sends the whole file (up to 25 MiB) and th
 part from it. Each remote
 session (each machine and session pair, and each machine's links outside a session) gets its own
 port and its own token (`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`), so its
-pages are an origin of their own. A port is picked at random between 20000 and 60000, the first
+pages are an origin of their own. A port is picked at random between 32000 and 60000, the first
 time the view links that session's files; another is picked if a program listens on it on
 `127.0.0.1` or on every IPv4 address (a program listening only on `::1`, or on an IPv6-only
 `[::]`, can share the port number with it). It closes 10 minutes after its session left the
