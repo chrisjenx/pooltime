@@ -517,6 +517,47 @@ fn no_window_gives_a_yes_to_what_it_cut() {
     }
 }
 
+/// The keys at the bottom name only what there is, and a window that is too narrow says so.
+#[test]
+fn no_number_is_named_without_its_yes() {
+    let mut l = steps(&["Q2"]);
+    let mut p = asked(&mut l, proposal("live", &live("a")), (104, 48));
+    p.has("2–4 to choose");
+    yes(&mut p);
+    p.has("not sent: read all of the script first");
+    let (mut p, _) = news((104, 48));
+    p.has("1–4 or ↓ to choose, then enter");
+    p.size = (22, 90);
+    p.screen();
+    if p.page().view.cut.get() {
+        yes(&mut p);
+        assert!(p.app.lists.held.is_empty());
+        p.has("not sent: it takes a");
+    }
+}
+
+/// A script from before each was for one step goes with another that is taken back: that stands there first.
+#[test]
+fn what_else_ends_with_a_script_is_said() {
+    let mut l = steps(&["Q2"]);
+    approved(&mut l, "announced", NEWS, 1, 0);
+    approved(&mut l, "live", NEWS, 1, 0);
+    let open_step = |l: &Value| {
+        let mut p = open(l, less(&["Q2"]).1, (104, 60));
+        p.quick(KeyCode::Esc);
+        at(&mut p, Spot::Ways);
+        p.key(KeyCode::Enter);
+        at(&mut p, Spot::Way("announced".into()));
+        p.key(KeyCode::Enter);
+        p
+    };
+    open_step(&l).hasnt("That also ends");
+    let all = l["about"]["stages"].as_array_mut().unwrap();
+    let its = all.iter_mut().find(|s| s["name"] == "live").unwrap();
+    its["check"] = json!("the old one");
+    open_step(&l).has("That also ends the scripts of “live”, which are from an older pooltime.");
+}
+
 /// What was searched for has the page, and nothing of the frame is on it.
 #[test]
 fn a_search_shows_no_script() {

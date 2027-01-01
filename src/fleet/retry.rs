@@ -102,6 +102,25 @@ pub(crate) fn refusal(status: u16, retry_after: Option<u64>) -> anyhow::Error {
 mod tests {
     use super::*;
 
+    /// A gateway gives up on what takes long: it may be done all the same.
+    #[test]
+    fn a_gateways_error_is_no_answer() {
+        let refused = |status: u16, message: Option<&str>| {
+            let status = StatusCode::from_u16(status).unwrap();
+            Refused {
+                status,
+                retry_after: None,
+                message: message.map_or(status.to_string(), str::to_owned),
+                code: None,
+            }
+        };
+        for status in [502, 504, 524] {
+            assert!(!refused(status, None).is_an_answer(), "{status}");
+        }
+        assert!(refused(502, Some("no room")).is_an_answer());
+        assert!(refused(409, None).is_an_answer());
+    }
+
     #[test]
     fn a_429_or_5xx_is_retried_other_answers_are_final() {
         assert_eq!(retryable(&refusal(429, None)), Some(None));

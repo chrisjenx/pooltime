@@ -1194,6 +1194,48 @@ async fn a_list_that_was_taken_over_gets_an_assistant_that_works() {
     assert_eq!(gone.0, 204);
 }
 
+/// A list that was emptied for another is none that was taken over any more, also where the server ended
+/// before that one had its session; and one with anything on it isn't deleted with a set-up.
+#[tokio::test]
+async fn an_emptied_list_is_taken_over_no_more() {
+    let rig = Rig::new().await;
+    let (id, areas) = rig.taken_over().await;
+    let lists = rig.state.lists.clone().unwrap();
+    assert!(lists.taken_from(&id).unwrap().is_some());
+    let emptied = |l: &mut Whole| {
+        *l = Whole::default();
+        l.about.title = "Shop".into();
+        l.begin_setup(true, now_ms());
+    };
+    let change = |f: &dyn Fn(&mut Whole)| {
+        let done = lists.change(&id, ("test", "x"), now_ms(), |_, l| {
+            f(l);
+            Ok(())
+        });
+        done.unwrap();
+    };
+    change(&emptied);
+    let (status, v) = rig.begin(json!({"again": true})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(lists.taken_from(&id).unwrap().is_none());
+    assert_eq!(rig.turn(&id, "off").await.1["dropped"], true);
+    assert_eq!(rig.begin(json!({"taken_over": areas})).await.0, 400);
+
+    let (id, _) = rig.taken_over().await;
+    let asks = json!({"text": "Which?", "kind": "x", "at": 1});
+    let done = lists.change(&id, ("test", "x"), now_ms(), |_, l| {
+        emptied(l);
+        let q = serde_json::from_value(asks.clone()).unwrap();
+        l.questions.insert(1, q);
+        Ok(())
+    });
+    done.unwrap();
+    assert_eq!(rig.begin(json!({"again": true})).await.0, 200);
+    assert!(lists.taken_from(&id).unwrap().is_some());
+    rig.turn(&id, "off").await;
+    assert_eq!(rig.list(&id).await["questions"]["Q1"]["text"], "Which?");
+}
+
 /// Without a page it starts only for such a list, kept, and with the levels as its owner saw them.
 #[tokio::test]
 async fn nothing_else_starts_without_a_page() {

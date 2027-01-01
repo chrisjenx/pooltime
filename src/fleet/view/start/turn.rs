@@ -146,7 +146,7 @@ impl App {
     }
 
     /// What was approved, to change it.
-    pub(super) fn to_set_up(&mut self, now: Instant) {
+    pub(super) fn open_set_up(&mut self, now: Instant) {
         let screen = self.start.screen.take();
         let Some(Show::Turn(what)) = screen.map(|s| s.show) else {
             return;

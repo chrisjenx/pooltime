@@ -1017,6 +1017,42 @@ fn nothing_is_dropped_by_a_second_click() {
     }
 }
 
+/// Words for the assistant go, and a second `enter` answers and drops nothing that is behind them.
+#[test]
+fn an_enter_after_words_answers_nothing() {
+    let choice = |p: &Page_| matches!(p.app.lists.page.as_ref().unwrap().at, Spot::Choice(..));
+    for clears in [false, true] {
+        let mut p = Page_::open(&day(), (104, 60));
+        p.key(KeyCode::Down);
+        while !choice(&p) {
+            p.key(KeyCode::Down);
+        }
+        p.write("how is the cart?");
+        match clears {
+            true => assert_eq!(p.ctrl('c'), Action::None),
+            false => assert!(matches!(
+                p.key(KeyCode::Enter),
+                Action::Page(Do::Say { .. })
+            )),
+        }
+        assert!(!choice(&p));
+        p.key(KeyCode::Enter);
+        assert!(p.app.lists.held.is_empty(), "{}", p.screen());
+    }
+    let mut p = Page_::open(&day(), (104, 60));
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
+    p.key(KeyCode::Enter);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Drop(8);
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('1'));
+    assert_eq!(p.app.lists.page.as_ref().unwrap().at, Spot::DropYes(8));
+    p.app.lists.page.as_mut().unwrap().digit = None;
+    p.write("wait");
+    p.key(KeyCode::Enter);
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+}
+
 /// What the owner wrote outlives the page: a wish that didn't arrive, and an answer kept for later.
 #[test]
 fn words_are_still_there_after_the_page_was_left() {

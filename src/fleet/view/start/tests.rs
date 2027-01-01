@@ -801,7 +801,10 @@ fn it_is_paused_resumed_and_turned_off_from_one_box() {
             w.came(came(Running::Paused, Ok(None)));
             assert_eq!((w.app.on_start(), w.app.on_page()), (false, from_page));
             w.has("The assistant for shop is paused.");
-            w.key(KeyCode::Esc);
+            // On the page the first one closes the question that is open there.
+            while w.app.on_page() {
+                w.key(KeyCode::Esc);
+            }
             w.has("‖ shop paused · 1 session finishing");
             w.now += Duration::from_secs(10);
             w.has("ctrl+x to resume or turn off");
@@ -910,6 +913,47 @@ fn the_box_fits_every_window() {
     assert!(matches!(w.wants(), Some(Do::Turn { .. })));
 }
 
+/// One that waits stays above the others: moving the other over it would change nothing that is seen.
+#[test]
+fn one_that_waits_is_not_moved_over_and_says_why() {
+    let mut w = Way::shop((100, 24));
+    let mut blog = works("on");
+    blog["id"] = json!("l2");
+    blog["project"] = json!("example/blog");
+    blog["about"] = json!({"title": "blog", "assistant": "s-search index", "running": "on"});
+    let mut asks = works("on");
+    asks["asks"] = json!({"open": 1, "first": "What now?"});
+    let mut all = work();
+    all.push(session("Assistant for shop", "example/shop", "working", 2));
+    w.app.set_snapshot(fleet(all));
+    let lists = |w: &mut Way, shop: &Value| {
+        let all = heads(&json!({"lists": [shop, blog]}));
+        w.app.lists_came(Ok(all), w.now);
+        w.screen();
+    };
+    let moves = |w: &mut Way, id: &str, code| {
+        w.app.select(&RowId::session(id));
+        w.press(KeyEvent::new(code, KeyModifiers::SHIFT))
+    };
+    lists(&mut w, &asks);
+    for (id, code) in [
+        ("s-Assistant for shop", KeyCode::Down),
+        ("s-search index", KeyCode::Up),
+    ] {
+        assert_eq!(moves(&mut w, id, code), Action::None);
+        w.has("not moved: shop waits for you, and stays above the others until then");
+        w.app.status = None;
+    }
+    lists(&mut w, &works("on"));
+    let ids = w.app.session_ids();
+    let code = match ids[0] == "s-search index" {
+        true => KeyCode::Down,
+        false => KeyCode::Up,
+    };
+    let moved = moves(&mut w, "s-search index", code);
+    assert!(matches!(moved, Action::Reorder(_)), "{moved:?}");
+}
+
 #[test]
 fn what_goes_wrong_later_stands_in_its_row() {
     let mut w = on_its_row(&works("on"), (120, 30));
@@ -919,15 +963,11 @@ fn what_goes_wrong_later_stands_in_its_row() {
     w.has("✻ shop 1 question · Coupon: the tests fail after 3 tries. What now?");
     w.has("2 awaiting input");
     // What they can do something about comes first.
-    let out = |until: Option<&str>| {
-        let until = until.map(str::to_owned);
-        let runway = super::super::pool::Runway::Out { until };
-        Some(super::super::pool::Pool {
-            runway,
-            ..Default::default()
-        })
-    };
-    w.app.pool = out(Some("14:20"));
+    let until = Some("14:20".to_owned());
+    w.app.pool = Some(super::super::pool::Pool {
+        runway: super::super::pool::Runway::Out { until },
+        ..Default::default()
+    });
     w.has("1 question · Coupon");
     w.lists(&works("on"));
     w.has("✻ shop waits: your Claude plan is used up until 14:20");
@@ -1363,8 +1403,8 @@ fn shots() {
         w.key(KeyCode::Down);
         w.key(KeyCode::Enter);
         w.wants();
-        let (list, to, got) = ("l1".into(), Running::Off, Ok(None));
-        w.came(Came::Turned { list, to, got });
+        let (of, to, got) = ("l1".into(), Running::Off, Ok(None));
+        w.came(Came::Turned { list: of, to, got });
         take("10-off", &w);
         let mut w = on_its_row(&works("on"), size);
         let mut asks = works("on");

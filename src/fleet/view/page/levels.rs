@@ -275,6 +275,9 @@ impl App {
             return;
         }
         let yes = picked == Some(1);
+        if yes && p.view.cut.get() {
+            return p.note("not sent: it takes a wider window to read all of it", now);
+        }
         if let Some(why) = p.scripts.no_yes.get().filter(|_| yes) {
             return p.note(why.note(), now);
         }

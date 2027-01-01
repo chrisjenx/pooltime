@@ -2992,6 +2992,25 @@ mod tests {
         refused(l.propose(named("b"), 73 + 2 * DAY), "proposed again");
     }
 
+    /// What the assistant took back itself they never said no to.
+    #[test]
+    fn a_no_for_good_is_not_to_what_was_taken_back_before() {
+        let named =
+            |name: &str| propose(json!({"why": "x", "stages": [{"name": name, "group": "done"}]}));
+        for (takes_back, refuses) in [(true, false), (false, true)] {
+            let mut l = unscripted();
+            l.propose(named("a"), 10).unwrap();
+            if takes_back {
+                l.settle_change("C1", "I was wrong", 11).unwrap();
+            }
+            l.propose(named("b"), 20 + DAY).unwrap();
+            l.answer_change(2, Said::Never, None, "desk", 30 + DAY)
+                .unwrap();
+            let again = l.propose(named("a"), 40 + 2 * DAY);
+            assert_eq!(again.is_err(), refuses, "{again:?}");
+        }
+    }
+
     #[test]
     fn a_quote_comes_with_its_sentence() {
         let text = "Paint it, v1.2 too. Never check by a script whether it is out! Thanks";
