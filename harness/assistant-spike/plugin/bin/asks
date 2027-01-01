@@ -155,6 +155,13 @@ def brief(store, data, asked, rows):
     return "\n".join(out)
 
 
+def answers_of(store, sid):
+    """What the owner answered in the dialogs of a session, from the whole of its conversation."""
+    from collect import run_on
+    s, its = store.settings(), next((x for x in store.read("sessions.json", {"sessions": []})["sessions"] if x["id"] == sid), None)
+    return ((its and run_on(its["machine"], {"profile": s["profile"], "project": s["project"], "name": sid, "far": True}, 30)) or {}).get("answered", [])
+
+
 def main():
     command, args = (sys.argv[1:2] or ["help"])[0], sys.argv[2:]
     # Before anything runs: some commands act without any argument. In a note's own words it is only a word.
@@ -231,6 +238,7 @@ def main():
             return r
         store.change("note", apply, text=" ".join(plain[1:]))
     elif command == "pass" and named.get("by") == "owner" and named.get("answer"):
+        store.came_late(named["answer"], lambda sid: answers_of(store, sid))
         store.owner_answered(plain[0], plain[1], named["answer"])
     elif command == "pass" and named.get("by") == "owner":
         store.owner_said(plain[0], plain[1], named.get("said") or "")

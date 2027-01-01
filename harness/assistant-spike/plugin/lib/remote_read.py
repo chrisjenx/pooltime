@@ -394,6 +394,26 @@ def tail_of(path):
     return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:] or (looked[-8:] if asked else []), answered[-8:], flag
 
 
+def answered_behind(path, far=FAR):
+    """The answers further back than `tail_of` sees: a session that reads much right after one pushes it out of the tail before the next look, and its question would end
+    without it. The same rule as there: only the result of a dialog of its own, in its main conversation."""
+    asked, out = {}, []
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - far))  # a line cut in the middle is no row
+        for raw in f:
+            if b'"AskUserQuestion"' not in raw and b'"answers"' not in raw:
+                continue
+            for row in rows(raw):
+                if not isinstance(row, dict) or row.get("isSidechain"):
+                    continue
+                content = (row.get("message") or {}).get("content")
+                if row.get("type") == "assistant" and isinstance(content, list):
+                    asked.update({b["id"]: b["input"].get("questions", []) for b in content if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion"})
+                elif row.get("type") == "user":
+                    out += answers_in(row, asked)
+    return out
+
+
 WHOLE = 40_000  # characters kept of what it said before it asked; the messages before that are only counted
 
 
@@ -669,6 +689,10 @@ def read(ask):
                     found["there"] = not found["takes"]
             if ask.get("pictures"):
                 found["messages"], found["lying"] = pictures(path), listed(path, cwd, ask.get("word") or "", ask.get("from") or 0)
+            look = (ask.get("looks") or {}).get(sid)
+            if ask.get("far") or look and look.get("offset") != os.path.getsize(path):  # it wrote since the last look
+                with contextlib.suppress(Exception):  # a row nobody thought of, far back: the rest of the machine is still read
+                    found["answered"] = answered_behind(path, sys.maxsize if ask.get("far") else FAR) + found["answered"]
             if not ask.get("name"):
                 found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"], found["tag_calls"] if ask.get("tags") else None)
         out.append(found)

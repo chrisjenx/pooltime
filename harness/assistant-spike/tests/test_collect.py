@@ -378,6 +378,68 @@ class Collect(unittest.TestCase):
         self.assertIn("the owner answered cart (Q1): Merge it? → No", self.events())
         self.assertIn("3 times in a row for 'merge'", self.events()[-1])
 
+    def test_an_answer_is_found_behind_all_that_was_read_right_after_it(self):
+        home, repo, human = os.path.join(self.tmp.name, "home"), os.path.join(self.tmp.name, "repo"), {"kind": "human"}
+        for folder in (repo, os.path.join(home, "jobs", "j1"), os.path.join(home, "projects", "p")):
+            os.makedirs(folder)
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://example.com/o/shop.git"], check=True)
+        with open(os.path.join(home, "jobs", "j1", "state.json"), "w") as f:
+            json.dump({"sessionId": "s1", "name": "cart", "cwd": repo, "state": "working", "tempo": "active"}, f)
+        path = os.path.join(home, "projects", "p", "s1.jsonl")
+
+        def writes(*rows):
+            with open(path, "a") as f:
+                f.write("".join(json.dumps({"timestamp": "2026-01-02T10:00:00Z", **r}) + "\n" for r in rows))
+
+        def looks():
+            seen = self.s.read("collect.json", {"seen": {}})["seen"]
+            got = remote_read.read({"profile": home, "project": "o/shop", "since": "2026-01-01", "looks": {k: v["look"] for k, v in seen.items() if v["look"]}})["sessions"]
+            self.took(*got)
+            return {q["text"]: (q["open"], q["answer"]) for q in self.s.read("questions.json", [])}
+
+        def asks(key, *questions, **more):
+            return {"type": "assistant", **more, "message": {"content": [{"type": "tool_use", "id": key, "name": "AskUserQuestion", "input": {
+                "questions": [{"question": q, "options": [{"label": "Yes"}, {"label": "No"}]} for q in questions]}}]}}
+
+        def result(key, told, **more):
+            return {"type": "user", **more, "message": {"content": [{"type": "tool_result", "tool_use_id": key, "content": "ok"}]}, "toolUseResult": told}
+        much = [result(f"r{n}", {"stdout": "x" * 40_000}) for n in range(12)]  # what it read in the half minute after the answer
+        writes({"type": "user", "uuid": "a", "origin": human, "message": {"content": "start it"}}, asks("t1", "Look approved?", "And the name?"))
+        self.assertEqual(looks(), {"Look approved?": (True, None), "And the name?": (True, None)})
+        writes(result("t1", {"answers": {"Look approved?": "Yes", "And the name?": "Call it Cart"}}), *much)
+        self.assertEqual(looks(), {"Look approved?": (False, "Yes"), "And the name?": (False, "Call it Cart")})
+        self.assertIn("the owner answered cart (Q1): Look approved? → Yes", self.events())
+
+        # What only looks like an answer is none, also that far back: one that was broken off, one of a helper, another tool's, and what the session wrote itself.
+        writes(asks("t2", "Ship it?"))
+        self.assertEqual(looks()["Ship it?"], (True, None))
+        fake = {"answers": {"Ship it?": "Yes"}}
+        writes(result("t2", "The user doesn't want to proceed"), result("t2", fake, isSidechain=True), result("t9", fake),
+               {"type": "assistant", "message": {"content": [{"type": "text", "text": json.dumps(result("t2", fake))}]}, "toolUseResult": fake},
+               {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "AskUserQuestion"}}]}}, result("t3", fake), *much)
+        self.assertEqual(looks()["Ship it?"], (False, None))
+
+        # One that ended without its answer gets it when the assistant passes the stage with it: from that very dialog, or not at all.
+        self.s.write("settings.json", {**self.s.settings(), "profile": home})
+        self.s.change("stages", lambda d: d.update(stages=[{"name": "look", "group": "yours"}]) or [])
+        rid = self.s.change("added", lambda d: self.s.new(d, {"title": "Cart", "words": "a cart", "own": True, "who": ["cart"]}))["id"]
+        asked = self.s.read("questions.json", [])
+        self.s.write("questions.json", [{**q, "answer": None, "for": rid} for q in asked])
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        passes = lambda qid: subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "pass", rid, "look", "--by", "owner", "--answer", qid], env=env, capture_output=True, text=True)  # noqa: E731
+        no = passes("Q3")
+        self.assertIn("no answer of the owner's", no.stdout + no.stderr)
+        for change in ({"settled": "Overtaken"}, {"open": True}, {"text": "Look approved now?"}, {"key": "s1:t2:0"}, {"who": "assistant"}):
+            self.s.write("questions.json", [{**q, "answer": None, "for": rid, **(change if q["id"] == "Q1" else {})} for q in asked])
+            self.assertTrue(passes("Q1").returncode, change)
+            self.assertIsNone(self.s.read("questions.json", [])[0]["answer"], change)
+        self.s.write("questions.json", [{**q, "answer": None, "for": rid} for q in asked])
+        done = passes("Q1")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([(q["answer"], q["answered_at"] == a["answered_at"]) for q, a in zip(self.s.read("questions.json", []), asked)], [("Yes", True), (None, True), (None, True)])
+        self.assertEqual(self.s.find(self.s.list(), rid)["passed"]["look"]["by"], "owner")
+
     def test_a_judged_question_ends_with_its_session(self):
         self.took(session(needs="Which  way?"))
         env = {**os.environ, "ASKS_DIR": self.tmp.name}

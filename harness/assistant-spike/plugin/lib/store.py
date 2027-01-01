@@ -392,6 +392,22 @@ class Store:
         place = "" if where["source"] == "owner" else f", in {where['source'].removeprefix('worker ')}"
         return self.passed(rid, stage, "owner", f'you: "{words[:90]}" ({time.strftime("%-d %b", time.localtime(where["at"]))}{place})')
 
+    def came_late(self, qid, read):
+        """The owner's answer to a question of a session's dialog that ended here without one: a look may miss it. `read` has the answers in that session's
+        conversation, and only one to this very question of this very dialog counts. `answered_at` stays: it is for no request made after the question ended."""
+        q = next((q for q in self.read("questions.json", []) if q["id"] == qid.upper()), None)
+        if not q or q["open"] or q.get("answer") or q.get("settled") != GONE or not q.get("key") or not in_dialog(q):
+            return
+        sid, dialog = q["key"].split(":")[:2]
+        answer = next((a["answer"] for a in read(sid) if a["key"] == dialog and a["question"] == q["text"] and a["answer"]), None)
+        if answer:
+            with self.lock():
+                asked = self.read("questions.json", [])
+                for x in asked:
+                    if x["id"] == q["id"] and not x["open"] and not x.get("answer"):
+                        x["answer"] = answer
+                self.write("questions.json", asked)
+
     def owner_answered(self, rid, stage, qid):
         """A stage the owner passed by what they pressed or typed under a question about this request."""
         q = next((q for q in self.read("questions.json", []) if q["id"] == qid.upper()), None)
