@@ -12,15 +12,12 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::config::{AgentConfig, OwnWorktrees};
-use super::runner::RelayFault;
 use super::trust;
 use crate::claude_code::Profile;
 use crate::fleet::proto::{FleetUpdate, MachineUpdate, PROTOCOL_VERSION, VERSION_HEADER};
 use crate::version::Version;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a message that couldn't be sent on is something to look at.
-const RELAY_FAULT_COUNTS: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
@@ -689,7 +686,7 @@ pub fn check_peers(
     profiles: &[(String, PathBuf)],
     cc_version: Option<&str>,
     standins: usize,
-    last_error: Option<RelayFault>,
+    last_error: Option<String>,
 ) -> Vec<Check> {
     let p = &cfg.peers;
     if !p.enabled {
@@ -723,14 +720,7 @@ pub fn check_peers(
         onoff(p.accept_starts)
     )));
     if let Some(e) = last_error {
-        let when = e.ago.map_or(String::new(), |d| {
-            format!(", {} ago", crate::util::human_duration(d))
-        });
-        let text = format!("peers: last relay error{when}: {}", e.error);
-        lines.push(match e.ago.is_some_and(|d| d >= RELAY_FAULT_COUNTS) {
-            true => Check::ok(text),
-            false => Check::warn(text),
-        });
+        lines.push(Check::warn(format!("peers: last relay error: {e}")));
     }
     lines
 }
@@ -1239,29 +1229,14 @@ mod tests {
             &profiles,
             Some("2.1.353"),
             2,
-            Some(RelayFault {
-                error: "timed out".into(),
-                ago: Some(Duration::from_secs(5)),
-            }),
+            Some("timed out (5 s ago)".into()),
         );
         let t = text(&on);
         assert!(t.contains("✓ peers in claude-a: on"), "{t}");
         assert!(t.contains("✓ peers in claude-b: on"), "{t}");
         assert!(t.contains("2 stand-ins"), "{t}");
         assert!(
-            t.contains("! peers: last relay error, 5s ago: timed out"),
-            "{t}"
-        );
-
-        // One from long ago is no fault of now.
-        let past = RelayFault {
-            error: "refused: too many messages".into(),
-            ago: Some(Duration::from_secs(38 * 3600)),
-        };
-        let past = check_peers(&cfg, "macos", &profiles, Some("2.1.353"), 2, Some(past));
-        let t = text(&past);
-        assert!(
-            t.contains("✓ peers: last relay error, 1d ago: refused: too many messages"),
+            t.contains("! peers: last relay error: timed out (5 s ago)"),
             "{t}"
         );
 

@@ -425,21 +425,17 @@ impl super::peers::Relay for HttpRelay {
 }
 
 /// The last relay failure recorded in `file` ([`RELAY_ERROR_FILE`]), with its age.
-pub(crate) fn last_relay_error(file: &Path) -> Option<RelayFault> {
+pub(crate) fn last_relay_error(file: &Path) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let error = v.get("error")?.as_str()?;
-    let at = v.get("at_ms").and_then(serde_json::Value::as_u64);
-    Some(RelayFault {
-        error: error.to_owned(),
-        ago: at.map(|at| Duration::from_millis(crate::util::now_ms().saturating_sub(at))),
+    let ago = v
+        .get("at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .map(|at| crate::util::now_ms().saturating_sub(at) / 1000);
+    Some(match ago {
+        Some(s) => format!("{error} ({s} s ago)"),
+        None => error.to_owned(),
     })
-}
-
-/// A relay that failed ([`last_relay_error`]).
-#[derive(Debug, PartialEq)]
-pub struct RelayFault {
-    pub(crate) error: String,
-    pub(crate) ago: Option<Duration>,
 }
 
 /// Drives the stand-ins: re-applies the snapshot every [`PEERS_TICK`] and relays each line a
@@ -7444,9 +7440,7 @@ esac
             );
             assert_eq!(relay.send(req.clone()).await, Err(RelayError::Timeout));
             assert!(last_relay_error(&dir.path().join("peers-error.json"))
-                .is_some_and(|e| e.error == "timed out"));
-            let twice = RelayError::Refused("refused: unknown format".into());
-            assert_eq!(twice.to_string(), "refused: unknown format");
+                .is_some_and(|e| e.contains("timed out")));
 
             let port = crate::test_ports::reserve();
             let gone = HttpRelay::new(

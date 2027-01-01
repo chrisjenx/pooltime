@@ -1686,10 +1686,7 @@ impl std::fmt::Display for RelayError {
         match self {
             RelayError::UnknownSender => f.write_str("unknown sender"),
             RelayError::UnknownTarget => f.write_str("unknown target"),
-            // A machine's own refusal begins with the word already.
-            RelayError::Refused(e) => {
-                write!(f, "refused: {}", e.strip_prefix("refused: ").unwrap_or(e))
-            }
+            RelayError::Refused(e) => write!(f, "refused: {e}"),
             RelayError::Timeout => f.write_str("timed out"),
             RelayError::Unreachable(e) => write!(f, "unreachable: {e}"),
         }
