@@ -135,7 +135,7 @@ fn shown(head: &Head, list: &Whole) -> Value {
     v["decisions"] = numbered('D', decisions.collect()).into();
     let own = |f: &Fact| json!({ "check": f.id(), "does": f.does() });
     v["own_checks"] = Fact::ALL.iter().map(own).collect();
-    v["areas"] = Area::ALL.iter().map(|a| area(list, *a)).collect();
+    v["areas"] = areas(list);
     v
 }
 
@@ -152,6 +152,11 @@ fn stand(v: &mut Value, list: &Whole, here: &[FleetSession], now: u64) {
     for n in list.requests.keys() {
         v["requests"][format!("R{n}")]["stands"] = list.stands(*n, now, alive, waits);
     }
+}
+
+/// The areas as their owner is shown them.
+pub(super) fn areas(list: &Whole) -> Value {
+    Area::ALL.iter().map(|a| area(list, *a)).collect()
 }
 
 /// An area with its level and what each level lets the assistant do, in the words that a view shows.

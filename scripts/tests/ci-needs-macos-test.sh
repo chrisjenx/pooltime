@@ -25,6 +25,8 @@ check true Cargo.lock
 check true Cargo.toml CHANGELOG.md
 check true .release-please-manifest.json CHANGELOG.md Cargo.toml src/lib.rs
 check true .github/workflows/ci.yml
+check true .github/workflows/tests.yml
+check true scripts/cross-macos/cc
 check true scripts/check-docs.sh
 check true src/docs/x.md
 check true install.sh

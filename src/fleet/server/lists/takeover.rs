@@ -80,6 +80,13 @@ impl ListStore {
         Ok(its.optional()?)
     }
 
+    /// List `id` was emptied for another: nothing of any files is on it.
+    pub fn forget_taken(&self, id: &str) -> Result<(), ListError> {
+        let sql = "DELETE FROM list_taken WHERE list = ?1";
+        self.conn().execute(sql, [id])?;
+        Ok(())
+    }
+
     /// What taking over `files` does to the list of that profile and project, or to a new one; and do it,
     /// when `wish.shown` is just that. `who` is the view that asks.
     pub fn take_over(
