@@ -57,6 +57,9 @@ class SetUpsTest {
         /** What the next call gets. */
         var answer: Pair<HttpStatusCode, String>? = HttpStatusCode.OK to """{"rev":1}"""
         var gate: CompletableDeferred<Unit>? = null
+
+        /** The list that can't be read. */
+        var broken: String? = null
         private val json = headersOf("Content-Type", "application/json")
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath.removePrefix("/fleet/v1")
@@ -67,6 +70,7 @@ class SetUpsTest {
                 return@testEngine respond(text, status, json)
             }
             if (path == "/lists") respond(texts.entries.joinToString(",", """{"lists":[""", "]}") { (id, t) -> """{"id":"$id","rev":${Regex("\"rev\":(\\d+)").find(t)!!.groupValues[1]}}""" }, headers = json)
+            else if (broken != null && path.endsWith("/$broken")) respond("""{"error":"no"}""", HttpStatusCode.InternalServerError, json)
             else respond(texts.getValue(path.substringAfterLast('/')), headers = json)
         }
         private val api = FleetApi(engine, "https://fleet.example.lan:3470", "ptf_t")
@@ -269,6 +273,51 @@ class SetUpsTest {
         assertTrue("shop" in f.ups.state.value.refused)
         f.has(SetUpLists.text(reading, rev = 2, messages = """{"M1":{"text":"On Fridays","at":1,"of_page":true}}"""))
         assertEquals(Triple(emptyMap(), emptyMap(), setOf("shop")), f.ups.state.value.run { Triple(pages, refused, corrects) })
+    }
+
+    /** The assistant corrected the page before this phone read the list again: nothing says any more what they wrote, but for its id. */
+    @Test
+    fun wordsThatWereHeededAlreadyAreThereToo() = runTest {
+        val f = Fleet(this)
+        f.has(SetUpLists.text(SetUpLists.ready()))
+        f.ups.type("shop", "On Fridays")
+        f.answer = null
+        f.ups.wrong("shop")
+        runCurrent()
+        val id = f.sent.single().second["send_id"]!!.jsonPrimitive.content
+        f.has(SetUpLists.text(SetUpLists.ready(), rev = 2, messages = """{"M1":{"text":"On Mondays","at":1,"of_page":true,"sorted_at":2,"key":"view:phone:other"}}"""))
+        assertEquals("On Fridays", f.ups.state.value.pages["shop"]?.wrong, "others were")
+        f.has(SetUpLists.text(SetUpLists.ready(), rev = 3, messages = """{"M1":{"text":"On Fridays","at":1,"of_page":true,"sorted_at":2,"key":"view:phone:$id"}}"""))
+        assertEquals(emptyMap(), f.ups.state.value.run { pages + refused })
+    }
+
+    /** A list that nobody can read left every other start at "Starting" for good. */
+    @Test
+    fun aListThatCannotBeReadHoldsUpNoOtherStart() = runTest {
+        val f = Fleet(this)
+        f.has(SetUpLists.text(reading, id = "blog"), id = "blog")
+        f.broken = "blog"
+        f.texts["blog"] = f.texts.getValue("blog").replace("\"rev\":1", "\"rev\":2")
+        f.answer = null
+        f.ups.begin("example/shop", checked, keep = null)
+        runCurrent()
+        advanceTimeBy(SetUps.LOST_MS + 2 * Lists.OFTEN_MS)
+        runCurrent()
+        assertEquals(setOf("blog"), f.lists.state.value.old)
+        assertTrue(f.ups.state.value.failed.getValue("example/shop").unsure)
+    }
+
+    @Test
+    fun theFirstPageAfterAnotherStartIsNoChangedOne() = runTest {
+        val f = Fleet(this)
+        f.has(SetUpLists.text(SetUpLists.ready()))
+        f.ups.reads("shop", f.page)
+        f.has(SetUpLists.text("""{"state":"failed","why":"its session is gone"}""", rev = 2))
+        f.answer = HttpStatusCode.OK to """{"id":"shop","machine":"mini","session":"shop-2"}"""
+        assertTrue(f.ups.again(f.up))
+        runCurrent()
+        f.has(SetUpLists.text(SetUpLists.ready(SetUpLists.page().replace("Coupon", "Basket")), rev = 3, assistant = "shop-2"))
+        assertFalse(f.ups.state.value.changed("shop", f.page))
     }
 
     /** The one that failed is on the list until the new one is. */
