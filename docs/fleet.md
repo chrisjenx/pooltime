@@ -850,8 +850,11 @@ every 20 seconds (`running.json` in its folder), so nothing depends on a clean s
 and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
 and keeps that in `resumes.json`: a second power cut in the middle goes on from there. A session that was
 started counts as going on once its conversation shows it: until it has read its message it looks idle, and
-if the power goes or its process ends in that moment, it is resumed again for what it was at before. What was decided stays
-decided when only the agent starts again.
+if the power goes or its process ends in that moment, it is resumed again for what it was at before. The
+same holds when Claude Code itself starts another process for it, which doesn't get the message: it is sent
+again, into that process only, so never to a session that was stopped meanwhile. One that was cut off in a turn
+goes on by itself, and gets it only if it hasn't after a minute. What was decided stays decided when only the
+agent starts again.
 
 **Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
 session that was cut off at work while the agent was away too goes on the same way, and is told so. One
@@ -2702,7 +2705,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    reads as waiting on you, as long as it sits idle, not at a question or permission prompt). A
    background shell, a subagent or an MCP task that still runs is waited for. Once the handover ended
    the turn and Claude Code's own files say that nothing runs or is queued, the move goes on within
-   seconds; when they don't say so, it waits until the session has been quiet for 90 s. On a
+   seconds; when they don't say so, it waits until the session has been quiet for 90 s. Where Claude Code
+   lists the session as idle and its files name nothing that runs, but not that the turn is over (the model
+   never told it what to call the session), 30 s of that are enough. On a
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
@@ -2805,6 +2810,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    re-creating only what is missing), any it cancelled while winding down (to re-create), a
    self-paced loop's wake-up that did not move (to schedule again with `ScheduleWakeup`), stashes
    left on the source, and its handover. Its pin, colour and place in its group are set again.
+   The agent sees that the session read that message. If its process ended before that, Claude Code starts
+   another 10 s later without the message: then the agent sends it once more, into that process only. Never
+   where the session may have it, and never to one that was stopped. If that one is lost too, the row warns
+   `the session did not get its first message: tell it to go on`.
    The server's row follows the session to the target. A failed start is tried again (every 2
    minutes) on the target, never on the source. Once the server has seen it run there, it tells
    the target (the `move_close` capability) to close its record of the move (`running` to
