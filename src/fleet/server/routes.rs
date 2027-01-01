@@ -1988,7 +1988,7 @@ async fn view_reply(
     answers: &[crate::fleet::dialog::DialogAnswer],
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    use crate::fleet::proto::{IMAGE_REFUSED, ONLY_THERE, PLAN_ONLY_THERE};
+    use crate::fleet::proto::{FOLDER_GONE, IMAGE_REFUSED, ONLY_THERE, PLAN_ONLY_THERE};
     let Command::Reply {
         images,
         dialog,
@@ -2069,7 +2069,7 @@ async fn view_reply(
         Some(why)
             if once
                 && !result.ok
-                && [IMAGE_REFUSED, ONLY_THERE, PLAN_ONLY_THERE]
+                && [FOLDER_GONE, IMAGE_REFUSED, ONLY_THERE, PLAN_ONLY_THERE]
                     .iter()
                     .any(|w| why.contains(w)) =>
         {

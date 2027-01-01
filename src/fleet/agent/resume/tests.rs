@@ -1182,7 +1182,13 @@ async fn one_whose_worktree_is_gone_goes_on_in_its_project() {
         let now: Value = read(&m.job_dir(job).join("state.json")).unwrap();
         assert_eq!(now["cwd"], json!(app), "{job}");
     }
-    assert!(m.queued(cut).contains("went down"));
+    let told = format!(
+        "Your folder is gone, so you are in `{}` now.",
+        app.display()
+    );
+    for job in [cut, moved_in] {
+        assert!(m.queued(job).contains(&told), "{}", m.queued(job));
+    }
     assert_eq!(m.queued(scheduled), "");
 }
 

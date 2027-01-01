@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
+use crate::fleet::proto::FOLDER_GONE;
 use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
 
 const RETRIES: u8 = 5;
@@ -113,7 +114,8 @@ pub fn forget_worktree(config_dir: &Path, job_id: &str) -> Result<()> {
 /// Make a job that has no process able to start again when the folder Claude Code recorded for it is
 /// gone: Claude Code refuses that, though the conversation is whole. A removed worktree
 /// (`<project>/.claude/worktrees/<name>`, which a moved session is recorded in, and removes once its
-/// work is done) gives way to the project's folder: that is recorded, and returned. Any other folder
+/// work is done) gives way to the project's folder, and a folder gone from a worktree that is there to
+/// that worktree: that is recorded, and returned. Any other folder
 /// is an error that says what to do. `None`: nothing stands in the way, as far as can be told.
 pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathBuf>> {
     let recorded = super::state::read(config_dir, job_id).and_then(|s| s.cwd);
@@ -122,7 +124,7 @@ pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathB
     };
     let Some(project) = project_left(&cwd) else {
         bail!(
-            "its folder is gone. Make it again on the session's machine, then try again: mkdir -p {}",
+            "{FOLDER_GONE}. Make it again on the session's machine, then try again: mkdir -p {}",
             crate::util::shell_quote(&cwd)
         );
     };
@@ -156,11 +158,17 @@ pub(crate) fn is_gone(folder: &Path) -> bool {
         && std::fs::metadata(folder).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// The nearest folder still there that the worktree `cwd` is (in) was made in: a worktree can itself
-/// be in another's folder.
+/// The nearest folder still there that `cwd` belongs to: its worktree, where only a folder in that is
+/// gone, or else what the worktree was made in, which can itself be another worktree.
 fn project_left(cwd: &str) -> Option<&str> {
+    const TREES: &str = "/.claude/worktrees/";
     let mut at = cwd;
-    while let Some((project, _)) = at.rsplit_once("/.claude/worktrees/") {
+    while let Some((project, inside)) = at.rsplit_once(TREES) {
+        let name = inside.split('/').next().unwrap_or_default();
+        let tree = &cwd[..project.len() + TREES.len() + name.len()];
+        if !name.is_empty() && Path::new(tree).is_dir() {
+            return Some(tree);
+        }
         if Path::new(project).is_dir() {
             return Some(project);
         }
@@ -515,6 +523,11 @@ mod tests {
             (
                 format!("{app}/.claude/worktrees/gone/web"),
                 Some(Some(app.clone())),
+            ),
+            // Only a folder in it is gone: the worktree has its work still.
+            (
+                format!("{app}/.claude/worktrees/kept/web/src"),
+                Some(Some(format!("{app}/.claude/worktrees/kept"))),
             ),
             (
                 format!("{app}/.claude/worktrees/kept/.claude/worktrees/gone"),

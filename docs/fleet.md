@@ -1410,7 +1410,8 @@ the list; `Ctrl+]` leaves from anywhere. Neither stops the session.
 Claude Code doesn't start a session again whose folder is gone. One whose worktree was removed
 (`.claude/worktrees/<name>`, once its work was merged, say) therefore goes on in its project's folder, with
 its whole conversation, and stays there, whatever starts it: you open it, a reply, a message from another session,
-a schedule or a restart of the machine. For any other folder you are told which one to make again. (Over
+a schedule or a restart of the machine. Where only a folder in the worktree is gone, it goes on in the worktree.
+For any other folder, opening it or replying tells you which one to make again. (Over
 ssh, to an older machine, the view shows what Claude Code said instead.)
 
 For a machine whose agent reports the `attach` capability, the view needs only its own token: no ssh
@@ -1980,8 +1981,8 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 
 With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
 that as a note in the result's `error`: it goes when the session next starts. A session whose folder is gone
-[goes on in its project's folder](#opening-a-session); where there is none to go on in, nothing is queued, and the result is
-`ok: false` with what to do about it.
+[goes on in its project's folder](#opening-a-session); where there is none to go on in, nothing is queued, and the answer is
+`refused` with what to do about it.
 
 #### Each question of a dialog its own answer
 

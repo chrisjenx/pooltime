@@ -453,6 +453,21 @@ class OutboxTest {
         assertEquals(false, answerTooLate(answer, covered))
     }
 
+    /** Its machine keeps it for a session that did not start: whatever that one is listed as, it doesn't have it. */
+    @Test
+    fun whatTheMachineKeepsIsNotWithTheSession() {
+        val kept = OutMessage("m1", "s1", text = "Hello", createdAt = 0, state = OutState.Taken, takenAt = 0, note = "the reply is queued")
+        val asks = s1.copy(state = SessionState.Blocked, needs = "answer: Which color? (Red / Blue)")
+        for (m in listOf(kept, kept.copy(card = "t1"))) {
+            for (s in listOf(s1.copy(state = SessionState.Done), asks, asks.copy(needs = "approve Bash"), null)) {
+                val at = Surroundings(s, null, Link.Live, question = s == asks, open = "t1", reaches = true, now = 1_000_000)
+                assertEquals(Delivery.Held(HeldBy.Machine("the reply is queued")), deliveryOf(m, at), "${s?.needs}")
+            }
+        }
+        val removed = Surroundings(null, null, Link.Live, question = false, open = null, reaches = true, now = 1_000_000, gone = true)
+        assertEquals(Delivery.Ended, deliveryOf(kept, removed))
+    }
+
     @Test
     fun allOfARemovedSessionsMessagesSaySo() = runTest {
         answer = { throw offlineError }

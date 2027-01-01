@@ -1011,7 +1011,8 @@ case "$1" in
   agents) if [ -f "$FAKE_DIR/hidden" ]; then n=$(cat "$FAKE_DIR/hidden"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$FAKE_DIR/hidden"; echo '[]'; exit 0; fi; fi; cat "$FAKE_DIR/agents.json" ;;
   --bg) printf 'backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n' ;;
   stop|rm) [ -f "$FAKE_DIR/refuse" ] && { echo "kept: 1 unpushed commit"; exit 1; }; [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
-  respawn) [ -f "$FAKE_DIR/broken" ] && { echo "Error: no space left" >&2; exit 1; }
+  respawn) while [ -f "$FAKE_DIR/hold" ]; do sleep 0.05; done
+    [ -f "$FAKE_DIR/broken" ] && { echo "Error: no space left" >&2; exit 1; }
     [ -f "$FAKE_DIR/looks" ] && cwd=$(sed -n 's/.*"cwd": *"\([^"]*\)".*/\1/p' "$FAKE_DIR/cfg/jobs/$2/state.json" 2>/dev/null)
     [ -n "$cwd" ] && [ ! -d "$cwd" ] && { echo "Workspace not trusted. $cwd could not be resolved on disk." >&2; exit 1; }
     [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
@@ -1549,11 +1550,12 @@ esac
                     vec!["a", "b"]
                 }
                 By::ReplyAndMessage => {
-                    let mut slow = cli.clone();
-                    slow.env.insert("SLOW_RESPAWN".into(), "1".into());
-                    slow.reply_session(&sid, "go on").await.unwrap();
-                    let w = woken(slow.wake_session(&sid).await);
+                    let hold = fake.dir.path().join("hold");
+                    std::fs::write(&hold, "").unwrap();
+                    cli.reply_session(&sid, "go on").await.unwrap();
+                    let w = woken(cli.wake_session(&sid).await);
                     assert!(w.restart.is_none(), "the reply starts it");
+                    std::fs::remove_file(&hold).unwrap();
                     vec!["go on"]
                 }
                 By::ReplyAfterAnOldOne => {

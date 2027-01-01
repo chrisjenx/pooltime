@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use pooltime::fleet::view::relay::{self, End};
 
-use pooltime::fleet::claude::{actions::Dispatched, ClaudeCli};
+use pooltime::fleet::claude::actions::{Dispatched, REPLY_QUEUED};
+use pooltime::fleet::claude::ClaudeCli;
 use pooltime::fleet::proto::SessionStatus;
 use serde_json::json;
 
@@ -100,7 +101,7 @@ fn profile(dir: &Path, fake: &FakeAnthropic) -> (PathBuf, ClaudeCli, StopSupervi
 }
 
 /// A new git repository `name` in `dir`.
-fn repo(dir: &Path, name: &str) -> PathBuf {
+fn repo_in(dir: &Path, name: &str) -> PathBuf {
     let repo = dir.join(name);
     std::fs::create_dir_all(&repo).unwrap();
     let init = std::process::Command::new("git")
@@ -135,7 +136,7 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     });
     let dir = tempfile::tempdir().unwrap();
     let (config, cli, _supervisor) = profile(dir.path(), &fake);
-    let (repo, mcp_repo) = (repo(dir.path(), "repo"), repo(dir.path(), "mcp-repo"));
+    let (repo, mcp_repo) = (repo_in(dir.path(), "repo"), repo_in(dir.path(), "mcp-repo"));
     trust(&config, &[&repo, &mcp_repo]);
 
     assert!(cli.list().await.expect("claude agents --json").is_empty());
@@ -379,7 +380,7 @@ async fn real_claude_code_goes_on_in_the_project_once_a_worktree_is_gone() {
     });
     let dir = tempfile::tempdir().unwrap();
     let (config, cli, _supervisor) = profile(dir.path(), &fake);
-    let repo = repo(dir.path(), "repo");
+    let repo = repo_in(dir.path(), "repo");
     trust(&config, &[&repo]);
     let (replied, woken, running) = tokio::join!(
         asleep_without_its_worktree(&cli, &repo, "replied", "say ok for a reply"),
@@ -431,6 +432,10 @@ async fn real_claude_code_goes_on_in_the_project_once_a_worktree_is_gone() {
         m.contains("say ok for a reply") && all.iter().all(|w| m.contains(w))
     });
     assert!(whole, "it went on without its conversation");
+    // Claude Code tells the session itself where it is now.
+    let now = format!("working directory: {} (was ", repo.display());
+    let told = |r: &crate::support::fake_anthropic::Recorded| r.json().to_string().contains(&now);
+    assert!(fake.requests_to("/v1/messages").iter().any(told), "{now}");
 
     let mut w = (cli.wake_session(&woken.session_id).await.unwrap()).expect("a session to wake");
     w.restart.take().expect("its start").await.unwrap().unwrap();
@@ -445,6 +450,7 @@ async fn real_claude_code_goes_on_in_the_project_once_a_worktree_is_gone() {
     // Its folder goes while it runs.
     let before = idle(&running.session_id, None).await;
     std::fs::remove_dir_all(repo.join(".claude/worktrees/running")).unwrap();
+    age_transcript(&config, &running.job_id);
     let how = until("the asked-for respawn", async || {
         let how = cli
             .respawn_session(&running.session_id)
@@ -457,10 +463,32 @@ async fn real_claude_code_goes_on_in_the_project_once_a_worktree_is_gone() {
     let row = idle(&running.session_id, before.pid).await;
     assert_eq!(Path::new(&row.cwd), repo);
 
-    for d in [&replied, &woken, &running] {
+    // A worktree that was trusted by itself opens nothing in a project that nobody trusted.
+    let own = repo_in(dir.path(), "untrusted");
+    let tree = own.join(".claude/worktrees/alone");
+    std::fs::create_dir_all(&tree).unwrap();
+    trust(&config, &[&repo, &tree]);
+    let alone = asleep_without_its_worktree(&cli, &own, "alone", "say ok alone").await;
+    let said = cli.reply_session(&alone.session_id, "go on alone").await;
+    let said = said.expect_err("Claude Code starts it in an untrusted folder");
+    assert!(said.to_string().starts_with(REPLY_QUEUED), "{said}");
+    assert_eq!(user_said(&config, &alone.session_id), ["say ok alone"]);
+
+    for d in [&replied, &woken, &running, &alone] {
         cli.stop_session(&d.session_id).await.expect("stop");
         cli.remove_session(&d.session_id).await.expect("remove");
     }
+}
+
+/// A session counts as active for a while after its transcript was written: make it old.
+fn age_transcript(config: &Path, job: &str) {
+    let state = config.join("jobs").join(job).join("state.json");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
+    std::fs::File::options()
+        .append(true)
+        .open(state["linkScanPath"].as_str().expect("linkScanPath"))
+        .and_then(|f| f.set_modified(std::time::SystemTime::now() - Duration::from_secs(600)))
+        .expect("age the transcript");
 }
 
 /// The session's row says which version its process runs, and `claude respawn` (asked for, and by
@@ -493,14 +521,7 @@ async fn respawns_an_idle_session(cli: &ClaudeCli, config: &Path, sid: &str) {
     .await;
     assert_eq!(how, "applied");
     let asked = up("the session after the asked-for respawn", before.pid).await;
-    // A session counts as active for a while after its transcript was written: make it old.
-    let state = config.join("jobs").join(&asked.job_id).join("state.json");
-    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
-    std::fs::File::options()
-        .append(true)
-        .open(state["linkScanPath"].as_str().expect("linkScanPath"))
-        .and_then(|f| f.set_modified(std::time::SystemTime::now() - Duration::from_secs(600)))
-        .expect("age the transcript");
+    age_transcript(config, &asked.job_id);
     let t0 = Instant::now();
     let after = until("the automatic respawn", async || {
         let mut rows = cli.list().await.ok()?;

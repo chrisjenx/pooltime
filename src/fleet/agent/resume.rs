@@ -176,6 +176,9 @@ pub struct Resume {
     /// The machine went down, not only its process.
     #[serde(default, skip_serializing_if = "no")]
     pub rebooted: bool,
+    /// The folder it was in is gone: `was.cwd` is the one it goes on in.
+    #[serde(default, skip_serializing_if = "no")]
+    pub elsewhere: bool,
     pub step: Step,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<Reason>,
@@ -986,7 +989,7 @@ impl Resumer {
         if !Path::new(&r.was.cwd).is_dir() {
             // Its worktree was removed: it goes on in its project's folder.
             match recorded.as_deref().and_then(jobfiles::starts_in) {
-                Some(at) => r.was.cwd = at.to_owned(),
+                Some(at) => (r.was.cwd, r.elsewhere) = (at.to_owned(), true),
                 None => return left(r, Reason::FolderGone),
             }
         }
@@ -1152,6 +1155,7 @@ impl Resumer {
                     again: r.heard,
                     spoken: talk.spoken || theirs,
                     ran_on: r.ran_on && !r.rebooted,
+                    elsewhere: r.elsewhere.then_some(r.was.cwd.as_str()),
                     what: r.was.what,
                     needs: r.was.needs.as_deref(),
                     lost: &lost,
@@ -1474,6 +1478,7 @@ fn wakes(s: &SessionInfo, was: Was, at: u64, known: Option<&Resume>, dir: &Path)
         down: at,
         up: now_ms(),
         rebooted: false,
+        elsewhere: false,
         step: Step::Waiting,
         why: None,
         detail: None,
@@ -1550,6 +1555,7 @@ fn judge(f: Found, listed: bool) -> Resume {
         down: f.down,
         up: f.up,
         rebooted: f.rebooted,
+        elsewhere: false,
         step: Step::Waiting,
         why: None,
         detail: None,

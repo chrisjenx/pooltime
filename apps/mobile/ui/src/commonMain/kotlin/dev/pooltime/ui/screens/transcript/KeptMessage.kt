@@ -154,7 +154,7 @@ private fun toneOf(d: Delivery): Tone = when (d) {
     is Delivery.Refused -> Tone.Failed
     is Delivery.Unsure, Delivery.NotSeen -> Tone.Yours
     is Delivery.Waiting -> if (d.on == WaitsOn.Question) Tone.Yours else Tone.Calm
-    is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) Tone.Yours else Tone.Calm
+    is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval || d.by is HeldBy.Machine) Tone.Yours else Tone.Calm
     else -> Tone.Calm
 }
 
@@ -301,7 +301,7 @@ private fun Mark(d: Delivery, color: Color, size: Dp) {
             WaitsOn.Question -> return Dot(color, size * 0.65f)
             else -> Icons.Default.Refresh
         }
-        is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color, size * 0.65f) else if (d.by is HeldBy.Machine) Icons.Default.Refresh else Icons.Default.Check
+        is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color, size * 0.65f) else if (d.by is HeldBy.Machine) Icons.Default.Info else Icons.Default.Check
         is Delivery.Refused -> Icons.Default.Warning
         is Delivery.Unsure, Delivery.NotSeen -> Icons.Default.Info
         Delivery.Ended -> Icons.Default.Check

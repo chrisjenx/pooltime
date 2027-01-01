@@ -20,6 +20,8 @@ pub struct About<'a> {
     pub spoken: bool,
     /// Claude Code ended its process, and commands of its own ran on.
     pub ran_on: bool,
+    /// Its folder is gone, and it goes on in this one.
+    pub elsewhere: Option<&'a str>,
     pub what: What,
     /// What the session needed from its user, in Claude Code's words.
     pub needs: Option<&'a str>,
@@ -83,6 +85,7 @@ pub fn has(line: &str) -> bool {
         "You had asked your user something and were waiting",
         "Every process you had then is gone:",
         "What ended with your process is gone:",
+        "Your folder is gone, so you are in `",
         "This was due while ",
         "- schedule `",
         "- the wake-up you had set yourself",
@@ -169,6 +172,13 @@ pub fn text(a: &About) -> String {
         ));
     }
     s.push_str(CHECK);
+    if let Some(at) = a.elsewhere {
+        s.push_str(&format!(
+            "\n\nYour folder is gone, so you are in `{}` now. Others may be at work there: make a \
+             worktree of your own before you change anything.",
+            line(at, 500)
+        ));
+    }
     if !a.spoken && !asks && !matches!(a.what, What::Schedule) {
         s.push_str(
             " Then go on with what you were doing, and start again only what you still need. If \
@@ -221,6 +231,7 @@ mod tests {
             again: false,
             spoken: false,
             ran_on: false,
+            elsewhere: None,
             what,
             needs: Some("answer: Which `one`?\n(A / B)"),
             lost: &[],
@@ -289,6 +300,18 @@ mod tests {
             ..about(What::Turn)
         });
         assert!(!t.contains("went down") && t.contains("stayed up"), "{t}");
+    }
+
+    /// It would go on with its git commands in the main checkout.
+    #[test]
+    fn one_that_goes_on_in_another_folder_is_told() {
+        let t = text(&About {
+            elsewhere: Some("/r/app"),
+            ..about(What::Turn)
+        });
+        let said = t.lines().find(|l| l.contains("you are in `/r/app` now"));
+        assert!(said.is_some_and(has), "{t}");
+        assert!(!text(&about(What::Turn)).contains("Your folder"));
     }
 
     #[test]
