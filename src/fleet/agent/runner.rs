@@ -4836,12 +4836,12 @@ async fn handle(
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
             let p = routed.unwrap_or(default);
-            let each = peek.belongs.iter_mut().filter(|b| !b.shown.is_empty());
-            let each = each.map(|b| async move {
-                let shown = std::mem::take(&mut b.shown);
-                b.shown = checked(cfg, profiles, p, session_id, shown).await;
+            let each = peek.belongs.iter_mut().map(|b| &mut b.shown);
+            let each = each.chain(peek.last.iter_mut().map(|l| &mut l.shown));
+            let each = each.filter(|its| !its.is_empty()).map(|its| async move {
+                *its = checked(cfg, profiles, p, session_id, std::mem::take(its)).await;
                 // Only what opens is offered.
-                b.shown.retain(|s| s.wont.is_none());
+                its.retain(|s| s.wont.is_none());
             });
             futures_util::future::join_all(each).await;
             profiles.dialogs().fill(&mut peek.question);

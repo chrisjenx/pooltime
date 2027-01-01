@@ -390,6 +390,10 @@ pub struct LastMessage {
     pub id: String,
     /// Redacted, as all of a peek.
     pub text: String,
+    /// The pictures and files that it names, or that the session showed where it is about a look: those that
+    /// open. Only with [`Peek::shown`], where no dialog is open; an older agent says none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<Shown>,
 }
 
 /// Something a session linked to, named or made.
@@ -889,6 +893,7 @@ mod tests {
             last: Some(LastMessage {
                 id: "u".into(),
                 text: "hi".into(),
+                shown: Vec::new(),
             }),
             tools: vec![ToolCall {
                 name: "Bash".into(),
