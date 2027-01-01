@@ -105,6 +105,30 @@ class HeldMessageTest {
         assertEquals(listOf(Sent("Hello", "")), sent)
     }
 
+    /** The same for one the phone could not send: the session may have asked since. */
+    @Test
+    fun oneThatWaitedForThePhonesConnectionAnswersNothing() = runTest {
+        state.value = fleet(free, link = Link.Reconnecting(null))
+        val box = outbox()
+        box.put("Hello")
+        later()
+        state.value = fleet(free)
+        runCurrent()
+        assertEquals(listOf(Sent("Hello", "")), sent)
+    }
+
+    @Test
+    fun oneThatSurelyDidNotGoAnswersNothingWhenItIsTriedAgain() = runTest {
+        state.value = fleet(free)
+        answer = { throw ApiError.Server(429, "slow down") }
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        answer = { ok }
+        later()
+        assertEquals(listOf(Sent("Hello", null), Sent("Hello", "")), sent)
+    }
+
     @Test
     fun oneThatWasNeverHeldSaysNothingOfADialog() = runTest {
         state.value = fleet(free)

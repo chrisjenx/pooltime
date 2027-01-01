@@ -342,10 +342,11 @@ class Outbox(
         }
     }
 
-    /** What waits for a machine that is away was written without knowing what its session asks by now. */
+    /** What waits for a machine that is away, or for this phone's connection, was written without knowing what its session asks by now. */
     private fun keptBack() {
+        val cut = link is Link.Reconnecting || link is Link.Failed
         for (m in _messages.value) {
-            if (m.state == OutState.Waiting && m.card == null && !m.checked && !m.waited && offlineMark(fleet.value.snapshot, m.session) != null) save(m.copy(waited = true))
+            if (m.state == OutState.Waiting && m.card == null && !m.checked && !m.waited && (cut || offlineMark(fleet.value.snapshot, m.session) != null)) save(m.copy(waited = true))
         }
     }
 
@@ -529,7 +530,7 @@ class Outbox(
             // The rest of a pressed run doesn't go ahead of this one.
             for (w in _messages.value) if (w.session == m.session) pressed.remove(w.id)
             when (failureOf(e)) {
-                Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe, bare = m.bare, refused = false) }
+                Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe, bare = m.bare, refused = false, waited = m.waited || (m.card == null && !m.checked)) }
                 Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why, refused = false) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
                 Failure.NotAsShown -> update(m.id) { it.copy(state = OutState.Refused, why = NOT_AS_SHOWN, maybe = false) }

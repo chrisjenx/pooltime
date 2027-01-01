@@ -161,7 +161,7 @@ data class OutMessage(
     val shown: List<ShownQuestion> = emptyList(),
     /** What its session said last and this answers: it goes while that is so, or nowhere. */
     val follows: After? = null,
-    /** It was kept back, for a question or an away machine: from then on it goes by itself only as no answer to one. */
+    /** It was kept back (a question, an away machine, no connection, a try that did not go): from then on it goes by itself only as no answer to one. */
     val waited: Boolean = false,
     /** Sent as no answer, its session's machine found a question open. */
     val refused: Boolean = false,

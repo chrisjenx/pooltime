@@ -713,7 +713,8 @@ question, a tap shows its card, where the conversation has one.
 - **Send as my answer** sends it as the answer to the question. It takes no tap for its first second, as
   it comes where **Send now** was. If it fails, the button has to be pressed again.
 - The button under several messages sends them in order; as your answer, only the first is one.
-- A message that waited, for a question or for a machine that was away, is sent as no answer from then on.
+- A message that waited (for a question, a machine that was away, the phone's connection, or after a
+  try that did not go) is sent as no answer from then on.
   So is one to a session that is marked as waiting with no question the app can show: it goes at once.
 - A try that may have arrived and did not say that it answers nothing is repeated that same way, or the
   machine could deliver it twice. While the session asks, its only button is then **Send as my answer**,
