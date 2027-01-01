@@ -3,6 +3,7 @@
 use super::levels::{at, change};
 use super::shots::{less, open};
 use super::*;
+use crate::fleet::proto::SessionBoard;
 
 /// Requests as a server says they stand: `(number, state)`.
 fn stands(l: &mut Value, all: &[(u64, Value)]) {
@@ -346,6 +347,71 @@ fn a_prompt_that_comes_with_the_sessions_leaves_the_cursor_on_a_row() {
     p.app.set_snapshot(now);
     p.screen();
     assert_ne!(on_a_row(&mut p), Spot::Request(9));
+}
+
+/// How much there is to answer, as the page and the row over the chat both say.
+fn counted(p: &mut Page_) -> usize {
+    let own = p.app.snap.sessions[0].clone();
+    let row = super::asked::row_text(&p.app.chat(&own).unwrap(), 120);
+    let n = |text: &str| {
+        let before = text.split(" to answer").next().filter(|b| *b != text)?;
+        before
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    let (page, row) = (n(&p.screen()).unwrap_or(0), n(&row).unwrap_or(0));
+    assert_eq!(page, row, "{}", p.screen());
+    page
+}
+
+/// What a session asks in its text is the assistant's to answer, where it has one.
+#[test]
+fn a_question_in_its_text_is_the_owners_only_without_an_assistant() {
+    let (l, f) = less(&[]);
+    let id = l["requests"]["R9"]["who"][0]["id"].as_str().unwrap();
+    let at_work = |own: bool| {
+        let mut now = f.clone();
+        let s = now.sessions.iter_mut().find(|s| s.info.session_id == id);
+        let s = &mut s.unwrap().info;
+        (s.state, s.detail) = (SessionState::Blocked, None);
+        s.needs = Some("Shall I do the footer too?".into());
+        s.alerts_with = own.then(Default::default);
+        now
+    };
+    let mut p = open(&l, at_work(true), (120, 60));
+    assert_eq!(counted(&mut p), 0);
+    at(&mut p, Spot::Request(9));
+    assert_eq!(on_a_row(&mut p), Spot::Request(9));
+    let mut p = open(&l, at_work(false), (120, 60));
+    assert_eq!(counted(&mut p), 1);
+    p.has("Shall I do the footer too?");
+}
+
+/// Questions on a session's own board are theirs to answer, whatever it does meanwhile.
+#[test]
+fn a_question_on_the_board_of_a_session_stands_once() {
+    let (l, f) = less(&[]);
+    let id = l["requests"]["R9"]["who"][0]["id"].as_str().unwrap();
+    let with = |live: bool| {
+        let mut now = f.clone();
+        let s = now.sessions.iter_mut().find(|s| s.info.session_id == id);
+        s.unwrap().info.board = Some(SessionBoard {
+            waiting: 2,
+            asks: Some("Which blue for the button?".into()),
+            live,
+            ..SessionBoard::default()
+        });
+        now
+    };
+    let mut p = open(&l, with(true), (120, 60));
+    assert_eq!(times(&mut p, "Which blue for the button?"), 1);
+    assert_eq!(counted(&mut p), 1);
+    // One that nobody keeps any more asks nothing.
+    let mut p = open(&l, with(false), (120, 60));
+    assert_eq!(times(&mut p, "Which blue for the button?"), 0);
+    assert_eq!(counted(&mut p), 0);
 }
 
 /// The fold of what is queued goes with the last of it, and a drop with its request.

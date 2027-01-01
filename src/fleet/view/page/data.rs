@@ -337,9 +337,16 @@ pub fn sessions<'a>(app: &'a App, read: &Read) -> Vec<&'a FleetSession> {
     app.snap.sessions.iter().filter(its).collect()
 }
 
-/// Whether a session waits for its owner, where they can do something about it.
-pub fn asks(s: &FleetSession) -> bool {
-    s.offline_since.is_none() && needs_owner(&s.info)
+/// Whether a session waits for its owner, where they can do something about it: by the server's rule, and for
+/// a flag of the assistant's too, which its page shows.
+pub fn asks(read: Option<&Read>, s: &FleetSession) -> bool {
+    let waits = match read {
+        Some(r) => {
+            r.whole.waits_at(s).is_some() || s.info.needs_you.as_ref().is_some_and(|f| !f.ended)
+        }
+        None => needs_owner(&s.info),
+    };
+    s.offline_since.is_none() && waits
 }
 
 /// What a session wants to know, in a line.
@@ -361,7 +368,11 @@ fn wants(app: &App, read: &Read, s: &FleetSession, key: &Key) -> String {
         n => format!("{} (and {n} more)", plain(&a.text)),
     });
     let flag = s.info.needs_you.as_ref().map(|f| plain(&f.what));
-    let said = asked.or(flag).unwrap_or_else(|| plain(&summary(s)));
+    let board = (s.info.board.as_ref()).filter(|b| b.live && b.waiting > 0);
+    let board = board.filter(|_| read.whole.waits_at(s) == Some(false));
+    let board = board.and_then(|b| b.asks.as_deref()).map(plain);
+    let said = asked.or(flag).or(board);
+    let said = said.unwrap_or_else(|| plain(&summary(s)));
     match said.is_empty() {
         true => format!("{} waits for you", read.short(&s.info.name)),
         false => said,
@@ -371,7 +382,7 @@ fn wants(app: &App, read: &Read, s: &FleetSession, key: &Key) -> String {
 /// All that the sessions of `read` are listed with as waiting for, answered already or not.
 pub fn listed(app: &App, read: &Read) -> Vec<Key> {
     let all = assistant(app, read).into_iter().chain(sessions(app, read));
-    let waiting = all.filter(|s| asks(s));
+    let waiting = all.filter(|s| asks(Some(read), s));
     waiting.flat_map(|s| app.asked_of(s)).collect()
 }
 
@@ -389,7 +400,9 @@ pub fn questions(app: &App, read: &Read) -> Vec<Row> {
         })
         .collect();
     let own = assistant(app, read).into_iter();
-    let waiting = own.chain(sessions(app, read)).filter(|s| asks(s));
+    let waiting = own
+        .chain(sessions(app, read))
+        .filter(|s| asks(Some(read), s));
     let waiting = waiting.flat_map(|s| app.asked_of(s).into_iter().map(move |k| (s, k)));
     // One with an answer has its row already.
     let open = waiting.filter(|(_, k)| app.waits(k) || app.held(k).is_some());
