@@ -180,7 +180,7 @@ fn area(list: &Whole, a: Area) -> Value {
 }
 
 /// What of `list` waits for the owner, as its assistant's row says it: how many questions are `open`, how
-/// many `changes`, the `first`, and `since` when the oldest waits. Not what a session of their own asks: that has a row itself.
+/// many `changes`, the `first`, and `since` when the oldest waits, where that is known. Not what a session of their own asks: that has a row itself.
 fn asks(head: &Head, list: &Whole, here: &[FleetSession]) -> Value {
     let mut all = list.open(&head.profile, &head.project, here);
     all.retain(|o| !o.stands_itself);

@@ -1120,6 +1120,12 @@ fn what_goes_wrong_later_stands_in_its_row() {
     // Its row can't say that its page is ready, so that isn't counted.
     came(&mut w, &list(json!({"state": "ready"})));
     w.has("0 awaiting input");
+    let group = GroupKey::State(super::super::model::Group::Assistants);
+    w.app.select(&RowId::Header(group.clone()));
+    w.key(KeyCode::Enter);
+    w.has("Assistants 1");
+    w.hasnt("1 waiting");
+    w.key(KeyCode::Enter);
     w.app
         .lists_came(Ok(heads(&json!({"lists": [works("paused")]}))), w.now);
     w.has("‖ shop paused · mini-1 is offline");
