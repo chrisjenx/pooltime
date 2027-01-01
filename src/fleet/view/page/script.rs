@@ -18,6 +18,9 @@ use crate::fleet::list::levels::{Change, What};
 /// The most that is compared line by line, in pairs of lines.
 const MOST: usize = 1_000_000;
 
+/// The columns below which a script isn't read.
+const LEAST: u16 = 20;
+
 /// The script of `c`.
 pub(super) fn text_of(c: &Change) -> Option<&str> {
     match &c.what {
@@ -83,6 +86,8 @@ pub(super) struct Scripts {
     seen: RefCell<HashSet<String>>,
     /// The one that stands whole in the open frame.
     pub whole: RefCell<Option<String>>,
+    /// What [`Self::whole`] was when it was last noted what of the frame was in view.
+    framed: RefCell<Option<String>>,
     pub no_yes: Cell<Option<NoYes>>,
     /// The changes that were open here.
     opened: HashSet<u64>,
@@ -96,6 +101,14 @@ pub(super) struct Scripts {
 impl Scripts {
     pub fn was_seen(&self, script: &str) -> bool {
         self.seen.borrow().contains(script)
+    }
+
+    /// Whether the frame has another script in it than before, or none: its rows are others then.
+    pub fn is_framed_anew(&self) -> bool {
+        let whole = self.whole.borrow().clone();
+        let anew = *self.framed.borrow() != whole;
+        self.framed.replace(whole);
+        anew
     }
 
     /// All of the open frame was in view, and with it the script that stood there whole.
@@ -148,6 +161,10 @@ pub(super) fn was_in_view(page: &Page, shown: (usize, usize), all: usize) {
     };
     let mut read = r.read.borrow_mut();
     let width = page.view.size.get().0;
+    // Too narrow for a line of it.
+    if width < LEAST || all == 0 {
+        return;
+    }
     if read.0 != width {
         *read = (width, BTreeSet::new());
     }

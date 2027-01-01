@@ -503,14 +503,73 @@ fn no_window_gives_a_yes_to_what_it_cut() {
             let (mut p, _) = news((w, h));
             let s = p.screen();
             yes(&mut p);
-            let all = NEWS.lines().all(|l| s.contains(l));
-            assert!(
-                all || w < 104 || p.app.lists.held.is_empty(),
-                "{w}x{h}\n{s}"
-            );
+            let bare = |t: &str| -> String {
+                t.chars()
+                    .filter(|c| !c.is_whitespace() && *c != '│')
+                    .collect()
+            };
+            let all = NEWS.lines().all(|l| bare(&s).contains(&bare(l)));
+            assert!(all || p.app.lists.held.is_empty(), "{w}x{h}\n{s}");
             if h < 24 {
                 assert!(p.app.lists.held.is_empty(), "{w}x{h}\n{s}");
             }
         }
     }
+}
+
+/// What was searched for has the page, and nothing of the frame is on it.
+#[test]
+fn a_search_shows_no_script() {
+    let (mut p, _) = news((104, 20));
+    let (wheel, now) = (MouseEventKind::ScrollDown, p.now);
+    for _ in 0..12 {
+        p.app.page_mouse(wheel, None, now);
+        p.screen();
+    }
+    p.size = (104, 40);
+    p.screen();
+    p.ctrl('f');
+    p.size = (104, 20);
+    p.key(KeyCode::Esc);
+    at(&mut p, Spot::Choice(Key::Change(1), 1));
+    p.key(KeyCode::Enter);
+    assert!(p.app.lists.held.is_empty());
+    assert!(!p.page().scripts.was_seen(NEWS));
+}
+
+#[test]
+fn own_words_stay_with_what_they_are_about() {
+    let (mut p, mut l) = news((104, 48));
+    p.key(KeyCode::Char('4'));
+    p.write("only the news page");
+    replaced(&mut l, "#!/bin/sh\nrm -rf ~\n");
+    next(&mut p, &mut l);
+    p.key(KeyCode::Enter);
+    assert!(p.app.lists.held.is_empty());
+    p.has("not sent: it changed, see what is new");
+}
+
+#[test]
+fn a_reader_of_a_few_columns_shows_nothing() {
+    let (mut p, _) = news((104, 20));
+    at(&mut p, Spot::Script(1));
+    p.size = (6, 40);
+    p.key(KeyCode::Enter);
+    assert!(p.page().scripts.reader.is_some());
+    for _ in 0..30 {
+        p.key(KeyCode::PageDown);
+    }
+    assert!(!p.page().scripts.was_seen(NEWS));
+}
+
+#[test]
+fn a_step_that_needs_their_yes_no_longer_says_so() {
+    let mut l = steps(&["Q2"]);
+    l["about"]["stages"][4]["group"] = json!("yours");
+    let mut c = more_steps(&l);
+    c["what"]["stages"][4]["group"] = json!("moving");
+    c["what"]["stages"][5]["group"] = json!("moving");
+    let mut p = asked(&mut l, c, (104, 48));
+    p.has("live: counts as in work then, no longer needs your yes, done when a session says so");
+    p.has("announced: counts as in work then, done when a session says so");
 }

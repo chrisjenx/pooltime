@@ -479,10 +479,14 @@ impl Whole {
             return Err(format!("no script {name:?} is approved"));
         }
         let mut stages = self.about.stages.clone();
-        let its = stages
-            .iter_mut()
-            .filter(|s| s.check.as_deref() == Some(name));
-        its.for_each(|s| s.check = None);
+        // With it those from before each script was for one stage, which hold no longer: nothing keeps
+        // it running.
+        for s in &mut stages {
+            let old = |c: &str| self.is_a_check(&s.name, c).is_err();
+            if s.check.as_deref().is_some_and(|c| c == name || old(c)) {
+                s.check = None;
+            }
+        }
         self.set_stages(stages)?;
         self.settle_stale(now);
         Ok(())

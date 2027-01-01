@@ -16,6 +16,7 @@ use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Change, Level, What};
 use crate::fleet::list::reading::{deletes, Outcome};
 use crate::fleet::list::{Group, Stage};
+use crate::fleet::proto::hides;
 
 /// The column where the rows of a frame say something, after what they are.
 const LABEL: usize = 15;
@@ -531,7 +532,11 @@ impl Builder<'_> {
             return;
         }
         let who = match &c.by {
-            Some(w) => format!("The session “{}”", self.read.short(&w.name)),
+            // It is the assistant that says so.
+            Some(w) => {
+                let name = self.read.short(&w.name).replace(hides, "");
+                format!("The assistant says that the session “{name}”")
+            }
             None => "The assistant".into(),
         };
         for text in [
@@ -587,16 +592,29 @@ impl Builder<'_> {
                 Some(a) => format!("comes after {} now, ", plain(&a)),
                 None => "comes first now, ".into(),
             };
-            let lost = old.is_some_and(|o| o.check.is_some()) && x.check.is_none();
+            let was = old.map_or(x.group, |o| o.group);
+            let lost = match (was, x.group) {
+                (Group::Yours, now) if now != Group::Yours => Some("no longer needs your yes, "),
+                _ if old.is_some_and(|o| o.check.is_some()) && x.check.is_none() => {
+                    Some("no longer checked, ")
+                }
+                _ => None,
+            };
+            let counts = match x.group {
+                Group::Done if was != x.group => "counts as done then, ",
+                Group::Moving if was != x.group => "counts as in work then, ",
+                _ => "",
+            };
+            let place = place + counts;
             match lost {
-                true => {
-                    let text = format!("{name}: {place}no longer checked, {}", passes(x));
+                Some(lost) => {
+                    let text = format!("{name}: {place}{lost}{}", passes(x));
                     lines.push((text, amber()));
                 }
-                false if old != Some(x) || !place.is_empty() => {
+                None if old != Some(x) || !place.is_empty() => {
                     lines.push((format!("{name}: {place}{}", passes(x)), Style::new()));
                 }
-                false => {}
+                None => {}
             }
         }
         for x in before.iter().filter(|x| !there(stages, &x.name)) {

@@ -1106,7 +1106,7 @@ impl Whole {
                     "C{n} waits for them already: take it back with list_settle to propose another"
                 ));
             }
-            let never = c.verdict.as_ref().filter(|v| v.said == Said::Never);
+            let never = self.answer_to(*n).filter(|v| v.said == Said::Never);
             if !never.is_some_and(|v| asked.is_none_or(|at| at <= v.at)) {
                 continue;
             }
@@ -1124,6 +1124,16 @@ impl Whole {
             }
         }
         Ok(())
+    }
+
+    /// What they said to change `n`, or to the last that took its place while it waited.
+    fn answer_to(&self, n: u64) -> Option<&Verdict> {
+        let mut last = n;
+        while self.changes.get(&last)?.verdict.is_none() {
+            let mut later = self.changes.range(last + 1..);
+            last = *later.find(|(_, c)| c.follows == Some(last))?.0;
+        }
+        self.changes.get(&last)?.verdict.as_ref()
     }
 
     /// Lay `change` before the owner; its number. Another script for the same step, or other stages, that
@@ -1194,7 +1204,8 @@ impl Whole {
         if words(quote).len() < 3 || uncovered(&m.text, &[quote]).is_err() {
             return refuse(format!("quote them exactly: these words are not in M{n}"));
         }
-        Ok((n, seen("`said`", quote, 2 * MAX_LINE)?))
+        let quote = in_its_sentence(&m.text, quote);
+        Ok((n, seen("`said`", &quote, 2 * MAX_LINE)?))
     }
 
     pub(super) fn stages_change(&self, new: &[NewStage]) -> Done<What> {
@@ -1260,7 +1271,7 @@ impl Whole {
 
     /// A stage can name only a check that there is, else its requests could never be closed; and of the
     /// scripts only its own, as their yes was to that one for this step.
-    fn is_a_check(&self, stage: &str, name: &str) -> Done {
+    pub(super) fn is_a_check(&self, stage: &str, name: &str) -> Done {
         let own = name == stage && self.about.checks.contains_key(name);
         match Fact::of(name).is_some() || own {
             true => Ok(()),
@@ -2196,6 +2207,36 @@ fn same(a: &What, b: &What) -> bool {
     }
 }
 
+/// `quote` with the rest of the sentence of `text` that it is from: a part can say the opposite of the whole.
+fn in_its_sentence(text: &str, quote: &str) -> String {
+    let quote = quote.trim();
+    let Some(at) = text.find(quote) else {
+        return format!("…{quote}…");
+    };
+    let end = at + quote.len();
+    let ends = |c: char| matches!(c, '.' | '!' | '?' | '\n');
+    // A dot in a name or a number ends nothing.
+    let stops = |(i, c): &(usize, char)| {
+        let next = text[i + c.len_utf8()..].chars().next();
+        ends(*c) && next.is_none_or(char::is_whitespace)
+    };
+    let from = text[..at].char_indices().rfind(stops);
+    let from = from.map_or(0, |(i, c)| i + c.len_utf8());
+    let to = match quote.ends_with(ends) {
+        true => end,
+        false => {
+            let mut rest = text[end..].char_indices().map(|(i, c)| (end + i, c));
+            rest.find(stops)
+                .map_or(text.len(), |(i, c)| i + c.len_utf8())
+        }
+    };
+    let whole = text[from..to].trim();
+    match whole.chars().count() <= 2 * MAX_LINE {
+        true => whole.to_owned(),
+        false => format!("…{quote}…"),
+    }
+}
+
 /// Whether `new` can only stand in the place of `was`: a script for the same step, or stages, of which
 /// there is one set.
 fn in_place_of(was: &What, new: &What) -> bool {
@@ -2903,6 +2944,29 @@ mod tests {
         l.propose(stages("done"), 60).unwrap();
         l.answer_change(4, Said::Never, None, "desk", 61).unwrap();
         refused(l.propose(stages("moving"), 62), "proposed again");
+        // Also those that the ones they refused had taken the place of.
+        let named =
+            |name: &str| propose(json!({"why": "x", "stages": [{"name": name, "group": "done"}]}));
+        l.propose(named("b"), 70 + DAY).unwrap();
+        l.propose(named("c"), 71 + DAY).unwrap();
+        l.answer_change(6, Said::Never, None, "desk", 72 + DAY)
+            .unwrap();
+        refused(l.propose(named("b"), 73 + 2 * DAY), "proposed again");
+    }
+
+    #[test]
+    fn a_quote_comes_with_its_sentence() {
+        let text = "Paint it, v1.2 too. Never check by a script whether it is out! Thanks";
+        for (quote, want) in [
+            (
+                "check by a script whether it is out",
+                "Never check by a script whether it is out!",
+            ),
+            ("Paint it, v1", "Paint it, v1.2 too."),
+            ("Thanks", "Thanks"),
+        ] {
+            assert_eq!(in_its_sentence(text, quote), want);
+        }
     }
 
     #[test]

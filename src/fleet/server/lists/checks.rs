@@ -143,9 +143,12 @@ fn able(state: &FleetState, project: &str) -> Result<Vec<String>, String> {
     Ok(all.into_iter().map(|(_, name)| name).collect())
 }
 
-/// The machines that would run a script of a list of `project` now, for its owner to see.
+/// The machines that are up and may come to run a script of a list of `project`, for its owner to see: those
+/// that they work at are last, as [`able`] takes them once no other is up.
 pub(in crate::fleet::server) fn runs_on(state: &FleetState, project: &str) -> Vec<String> {
-    able(state, project).unwrap_or_default()
+    let all = repo(project).map(|r| who_has(state, &r, capability::LIST_CHECKS, false));
+    let all = all.and_then(Result::ok).unwrap_or_default();
+    all.into_iter().map(|(_, name)| name).collect()
 }
 
 /// What `machine` said of run `id`. Whatever isn't a clear answer to just that passes nothing.

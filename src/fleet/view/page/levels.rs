@@ -27,7 +27,10 @@ pub(super) fn here(c: &Change) -> bool {
     match &c.what {
         What::Level { .. } | What::Rule { .. } => true,
         // One from before a change named its step: a yes wouldn't do what the frame says.
-        What::Check { name, step, .. } => step.as_ref() == Some(name),
+        What::Check { name, step, .. } => {
+            let known = c.reading.as_ref().is_none_or(|r| r.more.is_empty());
+            known && step.as_ref() == Some(name)
+        }
         What::Stages { before, stages } => before.iter().chain(stages).all(|s| s.more.is_empty()),
     }
 }
@@ -103,7 +106,7 @@ pub(super) fn was_read(page: &Page, rows: &[Row], shown: (usize, usize)) {
     };
     // What says something else now has to be read again.
     let drawn = Some((*n, asks));
-    if *page.view.drawn.borrow() != drawn {
+    if *page.view.drawn.borrow() != drawn || page.scripts.is_framed_anew() {
         page.view.drawn.replace(drawn);
         page.view.read.replace(Default::default());
     }
@@ -122,7 +125,8 @@ pub(super) fn was_read(page: &Page, rows: &[Row], shown: (usize, usize)) {
     let seen = seen.filter(|(_, row)| (shown.0..shown.1).contains(*row));
     read.1.extend(seen.map(|(i, _)| i));
     let whole = !page.view.cut.get();
-    let whole = whole && read.1.len() == all.len();
+    // None of it is drawn while something else has the page, such as what was searched for.
+    let whole = whole && !all.is_empty() && read.1.len() == all.len();
     page.view.read_all.set(whole);
     if whole {
         page.scripts.frame_was_read();
@@ -274,6 +278,11 @@ impl App {
                 "not sent: go through all of it first (↑ ↓, or a larger window)",
                 now,
             );
+        }
+        // Their words were about what they read.
+        let next = p.read.as_ref().and_then(|r| script::successor(r, n));
+        if words.is_some() && next.is_some() {
+            return p.note("not sent: it changed, see what is new", now);
         }
         // To what they had before them, and nothing that came since.
         let drawn = p.view.drawn.borrow().clone();
