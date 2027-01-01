@@ -3685,8 +3685,8 @@ cursor is on it, after a minute: until then, and until you leave the page, `Ente
 A step of yours with more after it is a question, *fine to go on?*, and says where to look and what comes then. Where the assistant first has to read what you said last, there is no `1` yet. Closing needs a fleet server that
 [works out the states](#the-state-of-a-request).
 
-**What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's
-project. You answer it there, and the answer goes straight to that session, not to the assistant.
+**What other sessions wait for** stands among the questions: each dialog, permission prompt and plan of a session on the list's
+project, each question it only wrote in its text, and each *Needs you*. You answer it there, and the answer goes straight to that session, not to the assistant.
 
 - A dialog's questions come one after the other, `question 2 of 3` behind the open one, and go as one reply after the last. `Enter` on one
   you answered goes back to it. In a question that takes several, a number ticks and `Enter` sends what is ticked; `Space`
@@ -3699,8 +3699,20 @@ project. You answer it there, and the answer goes straight to that session, not 
   no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
   answered elsewhere first, the row says so and yours is not used.
-- What the page can't show whole, such as an option with a preview, or what the session's machine takes no answer for, says that you
-  can't pick it there: once the question is open, `→` goes into the session. What is hidden because it looks like a password or key says so (`•••`).
+- **A question in a session's text** has the question as its title, and under it the end of what the session wrote; *Show all it wrote* opens the rest. It has choices only
+  where the question asks which one and the text plainly lists them, and your own words always.
+- **A *Needs you*** has *Done* and your own words. *Done* goes to the session as a message, and takes the flag away once the session has it. Your own words
+  leave the flag up for the session to take down; the row is gone meanwhile, for 10 minutes at most, and what the session asks back in its text stands there.
+- **A plan** has *Yes, do it like this* and *No, this should be different*, with what. A long plan (over 8 KB) is fetched whole from its
+  machine when you open it. Where that can't be reached, has an older pooltime, or the plan is over 256 KB, only its start is there, and then no yes: that you give in the session.
+- These answers go only after what you read. A machine that can tell refuses one once its session wrote or was told something else; with an older one the view reads the session
+  again right before, and your answer quotes the question. A flag is compared before each try. A refused one was not sent, and the page says so: read the question again, your own words are still in it.
+  If what you answered is over, they are in the field; if they may have arrived, they stand in the row. When nobody knows whether it arrived, the same answer goes again under the same id, and is taken once.
+- A question is read again each time it opens. Does it ask something else by then, no number that you pressed before counts, and what you were writing goes on in your own words.
+- A question in text that its session still waits with a minute after your answer stands there again.
+- **What can't be answered there** still shows what it is about, and says why: pooltime on that machine or on the fleet server is too old, or it has more to it than can be
+  shown, such as an option with a preview. Once it is open, `→` goes into the session. One whose machine went offline stays while the page is open, isn't counted, and is answered once the machine is back.
+- What is hidden because it looks like a password or key says so (`•••`).
 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
 is too, if the session takes the mouse. The session gets a window that is one row lower.
@@ -3738,7 +3750,7 @@ off, as does the line on top. `Esc` or `←` leads back to the list, where you w
 ### Answering in the browser
 
 `Ctrl+P` in `pooltime view` opens a question as a page in your browser: on a session with a question dialog or a board, and on the
-open question of [a list's page](#the-page-of-a-list). There you see its pictures, pick an option or write, paste a screenshot with `Cmd+V` (`Ctrl+V` on
+open question of [a list's page](#the-page-of-a-list), what a session only wrote, its *Needs you* and its plan too. There you see its pictures, pick an option or write, paste a screenshot with `Cmd+V` (`Ctrl+V` on
 Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The session that asked gets your words, and your pictures in its folder.
 
 - The answer goes at once, the way one from the terminal does: into the very dialog you saw or nowhere,
@@ -3746,10 +3758,10 @@ Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The s
   The page says who has it once they do. While it can't be handed over the page says so, tries again and offers **Take back**; `Enter` on the question on its open list's page does the same. Once it may have arrived it can't be taken back.
 - The page of a list that is open in `pooltime view` shows your answer from the press on; without one the view says who has it once they do. And what you answer there or on the phone shows on the page. It takes no other answer then, except to change one of a list.
 - An answer to a list's question can be changed until the assistant has read it, with **Change it**, and the page says which answer that replaces. One to a session's own question can't: the session goes on with it.
-- An option with words or pictures added goes as words that begin with the option: "Yes, but ..." is never a plain yes.
+- An option with words or pictures added goes as words that begin with the option: "Yes, but ..." is never a plain yes. The yes to a plan goes alone.
 - 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
 - A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.
-- Not on the page: permission prompts, plans, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
+- Not on the page: permission prompts, a plan of which only the start is there, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
 - It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended.
 
 **Only your own press sends.** The page is a file that only your user can read, under `~/.pooltime/fleet` with a name that sessions are denied to read. It holds a

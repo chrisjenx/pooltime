@@ -295,6 +295,32 @@ pub(super) fn read(
     }
 }
 
+/// The pictures and files that go with `text`, the last message of the session in the transcript at `path`;
+/// `keep` as for [`super::peek::parse_live`].
+pub(super) fn with_message(
+    path: &Path,
+    text: &str,
+    mut keep: impl FnMut(&str) -> bool,
+) -> std::io::Result<Vec<Shown>> {
+    let mut said = Vec::new();
+    for far in FAR {
+        let whole;
+        (said, whole) = since(path, far, "", &mut keep)?;
+        if whole {
+            break;
+        }
+    }
+    let its = Question {
+        question: text.to_owned(),
+        ..Question::default()
+    };
+    let mut all = shown(&said, &its, None);
+    for s in &mut all {
+        s.from = "message".into();
+    }
+    Ok(all)
+}
+
 /// What the session said since its owner's last word, typed or as the answer to a dialog, in the last
 /// `far` bytes: up to the call `dialog`, or to the end where that is not written; and whether that word is in them, or they are the whole file.
 fn since(
