@@ -24,7 +24,9 @@ use crate::fleet::claude::peek::{last_said, redact};
 use crate::fleet::claude::state::{Background, Shell};
 use crate::fleet::claude::transcript::job_transcript;
 use crate::fleet::claude::{shell_call, ClaudeCli};
-use crate::fleet::proto::{ReportAnswer, SessionInfo, ShellWait};
+use crate::fleet::proto::{
+    Activity, ActivityKind, ReportAnswer, SessionInfo, SessionStatus, ShellWait,
+};
 use crate::fleet::server::needs_you::one_line;
 
 mod mask;
@@ -34,6 +36,9 @@ const AFTER_MS: u64 = 10 * 60_000;
 /// A command started again this soon after it ended is the same wait: polls are often given a
 /// time limit and started over.
 const AGAIN_MS: u64 = 2 * 60_000;
+/// How long after its shell ended a session that does nothing is given to start it again: what ended
+/// starts a turn, which takes a moment. Its turn over without that, the wait is too.
+const REST_MS: u64 = 15_000;
 /// The most a wait is asked about, and how long after a check that failed the next one is.
 const TRIES: u8 = 3;
 const RETRY_MS: u64 = 5 * 60_000;
@@ -168,8 +173,9 @@ impl Checker {
             let background = std::mem::take(&mut s.background);
             let again = state.follow(&s.session_id, &background, now_ms);
             s.only_shell = background.only_shells && background.shells.len() == 1;
+            let rests = rests(s).then_some(now_ms);
             s.shell_waits = match s.status {
-                Some(_) => state.known(&s.session_id, background.only_shells),
+                Some(_) => state.known(&s.session_id, background.only_shells, rests),
                 None => Vec::new(),
             };
             if let Some((_, place)) = place(profiles, s).filter(|_| !again.is_empty()) {
@@ -210,6 +216,12 @@ impl Checker {
 pub fn answer_automated(body: &[u8]) -> Option<Vec<String>> {
     let answer = serde_json::from_slice::<ReportAnswer>(body).ok()?;
     Some(answer.automated)
+}
+
+/// Whether nothing of `s` runs or is to come that could start a shell: no turn, subagent or wake-up.
+fn rests(s: &SessionInfo) -> bool {
+    let still = |a: &Activity| matches!(a.kind, ActivityKind::Idle | ActivityKind::Unknown);
+    s.status == Some(SessionStatus::Idle) && s.activity.as_ref().is_none_or(still)
 }
 
 fn file(state_dir: &Path) -> PathBuf {
@@ -358,14 +370,19 @@ impl State {
     /// The waits of `session` on its owner. One whose shell has just ended, perhaps while it was
     /// asked about, is still among them and says so: started again, it is the same wait.
     /// `only_shells`: nothing but its shells runs. Those that wait on the owner too are no other
-    /// work.
-    fn known(&self, session: &str, only_shells: bool) -> Vec<ShellWait> {
+    /// work. `rests`: now (Unix ms), for a session that does nothing ([`REST_MS`]).
+    fn known(&self, session: &str, only_shells: bool, rests: Option<u64>) -> Vec<ShellWait> {
         if self.automated.as_ref().is_some_and(|a| a.contains(session)) {
             return Vec::new();
         }
         let own = self.waits.iter().filter(|w| w.session == session);
         let works = |w: &Wait| w.ended.is_none() && !matches!(w.verdict, Some(Verdict::Owner(_)));
         let only_work = only_shells && !own.clone().any(works);
+        let over = |w: &Wait| match (w.ended, rests) {
+            (Some(at), Some(now)) => now.saturating_sub(at) >= REST_MS,
+            _ => false,
+        };
+        let own = own.filter(|w| !over(w));
         own.filter_map(|w| match &w.verdict {
             Some(Verdict::Owner(what)) => Some(ShellWait {
                 shell_id: w.id.clone(),

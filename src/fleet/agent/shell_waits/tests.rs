@@ -273,6 +273,47 @@ async fn an_ended_shell_is_forgotten() {
     assert!(!r.kept().contains("b1"), "{}", r.kept());
 }
 
+/// The phone was plugged in, the script ended, and the session has gone on or is done with it.
+#[tokio::test]
+async fn a_wait_goes_with_the_turn_that_did_not_start_it_again() {
+    const SECOND: u64 = 1000;
+    let r = Rig::new();
+    let poll = "./wait.sh";
+    let shells = [("b1", poll, T0)];
+    r.look(&shells, T0 + 10 * MIN);
+    r.done().await;
+    let ended = T0 + 11 * MIN;
+    let look = |status, kind, after: u64| {
+        let mut s = [r.session(SID, &[])];
+        s[0].status = Some(status);
+        s[0].activity = Some(Activity {
+            kind,
+            ..Activity::default()
+        });
+        r.checker.look(&r.set, &mut s, true, ended + after);
+        s[0].shell_waits.len()
+    };
+    use {ActivityKind::*, SessionStatus as S};
+    assert_eq!(look(S::Idle, Idle, 0), 1);
+    assert_eq!(look(S::Idle, Idle, 10 * SECOND), 1, "its turn is to come");
+    // In a turn, with a subagent at work or a wake-up to come, it may still be started again.
+    for (status, kind) in [
+        (S::Busy, Active),
+        (S::Idle, Active),
+        (S::Idle, Background),
+        (S::Idle, Scheduled),
+        (S::Waiting, Idle),
+    ] {
+        let held = look(status, kind, 60 * SECOND);
+        assert_eq!(held, 1, "{status:?} {kind:?}");
+    }
+    assert_eq!(look(S::Idle, Idle, 61 * SECOND), 0);
+    // Started again after all, it is the same wait.
+    let again = [("b2", poll, ended + 90 * SECOND)];
+    assert_eq!(r.look(&again, ended + 90 * SECOND), [wait("b1", T0)]);
+    assert_eq!(r.checks(), 1);
+}
+
 /// Two that both wait on the owner are no work for each other.
 #[tokio::test]
 async fn shells_that_all_wait_on_the_owner_leave_no_other_work() {

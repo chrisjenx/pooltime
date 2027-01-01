@@ -1001,8 +1001,9 @@ deploy, a server, a tunnel, a timer or another session is a no.
   or Downloads.
 - **Logs** say only that a check ran and what came of it. The answers are kept in `~/.pooltime/fleet/shell-waits.json`,
   without the commands.
-- **When the shell ends**, a flag of its that showed stays up to 2 minutes, and pushes nothing. The same command
-  started again in that time is the same wait: no second check, no second push, and no flag if you dismissed it.
+- **When the shell ends**, a flag of its that showed goes with the turn that follows, or 15 seconds later where none does.
+  While the session works, or a subagent or a wake-up of its could start the command again, it stays up to 2 minutes, and
+  pushes nothing. The same command started again within 2 minutes is the same wait: no second check, no second push, and no flag if you dismissed it.
 
 **API:** each session in the snapshot has `needs_you`: `{what, blocked, source, shell_id, since}`, with `source`
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
