@@ -273,3 +273,19 @@ fn the_way_to_the_machines_is_as_many_presses_as_it_takes() {
     a.handle_key(key, now);
     assert_eq!(a.mode, ViewMode::Machines);
 }
+
+/// A machine is there, and none that takes a new session: no task is asked for.
+#[test]
+fn an_empty_list_asks_for_no_task_that_nobody_would_take() {
+    let mut a = empty(true);
+    assert!(screen(&a, 100, 24).contains("describe a task below to start one"));
+    for m in &mut a.snap.machines {
+        m.capabilities.retain(|c| c != "dispatch");
+    }
+    let text = screen(&a, 100, 24);
+    assert!(
+        text.contains("no sessions yet: no machine that is online takes new ones"),
+        "{text}"
+    );
+    assert!(!text.contains("describe a task below"), "{text}");
+}

@@ -2652,6 +2652,18 @@ impl App {
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, second_esc);
         }
+        // No row shows the cursor while a task is typed: nobody sees which session such a key would change.
+        let on_a_session = match key.code {
+            KeyCode::Char('x' | 't' | 'r' | 'l' | 'g' | 'p') => ctrl,
+            KeyCode::Char('a' | 'd') => alt,
+            KeyCode::Up | KeyCode::Down => shift && !ctrl && !alt,
+            _ => false,
+        };
+        if on_a_session && !self.input.is_empty() && !self.finding {
+            let why = "no session is picked while you type a task: esc esc clears it";
+            self.set_status(why, false, now);
+            return Action::None;
+        }
         match key.code {
             KeyCode::Tab if self.ask.is_some() && self.input.is_empty() && !self.finding => {
                 self.ask_step_in(true, now);

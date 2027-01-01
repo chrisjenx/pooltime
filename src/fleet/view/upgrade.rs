@@ -368,6 +368,7 @@ impl Drop for GiveBack {
                 std::io::stdout(),
                 crossterm::event::DisableBracketedPaste,
                 crossterm::event::PopKeyboardEnhancementFlags,
+                crossterm::style::Print(super::GIVE_TITLE_BACK),
                 crossterm::terminal::LeaveAlternateScreen,
                 crossterm::cursor::Show
             );

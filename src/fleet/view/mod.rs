@@ -175,6 +175,13 @@ enum Msg {
     },
 }
 
+/// The window's title in the list. A session gives the window its own.
+const TITLE: &str = "pooltime view";
+/// Has the terminal remember the window's title.
+const KEEP_TITLE: &str = "\x1b[22;0t";
+/// The title it remembered; none, in a terminal that remembers none.
+const GIVE_TITLE_BACK: &str = "\x1b]0;\x07\x1b[23;0t";
+
 /// Puts the terminal back however the loop ends.
 struct Screen;
 
@@ -208,8 +215,9 @@ impl Screen {
         // Entering it again would clear what the version before left up.
         let kept = upgrade::take_screen();
         if !kept {
-            execute!(out, EnterAlternateScreen)?;
+            execute!(out, EnterAlternateScreen, Print(KEEP_TITLE))?;
         }
+        execute!(out, SetTitle(TITLE))?;
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
         if kept {
@@ -251,7 +259,12 @@ impl Drop for Screen {
     fn drop(&mut self) {
         reset_modes();
         let _ = leave_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            Print(GIVE_TITLE_BACK),
+            LeaveAlternateScreen,
+            cursor::Show
+        );
     }
 }
 
@@ -1966,7 +1979,12 @@ fn attach_session(
         Ok(relay::End::Exited(text) | relay::End::Ended(text)) if quick => Some(text),
         _ => None,
     };
-    execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        SetTitle(TITLE),
+        Clear(ClearType::All)
+    )?;
     enable_raw_mode()?;
     enhance_keys(true);
     // The session turned bracketed paste and mouse reporting off on its way out.

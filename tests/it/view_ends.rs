@@ -147,7 +147,7 @@ impl View {
     }
 
     /// Wait until the view writes `query`, which the screen doesn't show.
-    async fn asks(&mut self, query: &str) {
+    pub(crate) async fn asks(&mut self, query: &str) {
         let mut got = Vec::new();
         for _ in 0..750 {
             let mut buf = [0u8; 8192];

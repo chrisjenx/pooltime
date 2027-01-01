@@ -511,6 +511,11 @@ esac
     }
 
     async fn helper(f: &Fleet, args: &[&str], env: &[(&str, &str)]) -> Helper {
+        helper_by(f, None, args, env).await
+    }
+
+    /// [`helper`], which reaches the server at the port `by` instead of its own.
+    async fn helper_by(f: &Fleet, by: Option<u16>, args: &[&str], env: &[(&str, &str)]) -> Helper {
         use pooltime::fleet::attach::pty;
         use pooltime::fleet::server::auth::{CodeTrust, JOIN_TTL};
         use std::io::Read;
@@ -530,6 +535,13 @@ esac
         pooltime::fleet::view::client::join(&home.path().join("fleet"), &code)
             .await
             .unwrap();
+        if let Some(port) = by {
+            let file = home.path().join("fleet/view.toml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let other = text.replace(&f.base, &format!("https://127.0.0.1:{port}"));
+            assert_ne!(text, other);
+            std::fs::write(&file, other).unwrap();
+        }
         let (master, slave) = pty::open_pty(Some(pty::winsize(100, 30))).unwrap();
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
         cmd.env("POOLTIME_HOME", home.path())
@@ -699,6 +711,77 @@ esac
         assert!(last.contains("unknown session"), "{out:?}");
         assert!(out.ends_with("\r\n"), "{out:?}");
         assert!(!r.agent.fake_dir().join("attached").exists());
+    }
+
+    /// The way to the server at a port of its own, which drops the first `drops` connections; and how many came.
+    async fn blinking(
+        f: &Fleet,
+        drops: usize,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let to: u16 = f.base.rsplit(':').next().unwrap().parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let came = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = came.clone();
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                if count.fetch_add(1, Ordering::SeqCst) < drops {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut to = tokio::net::TcpStream::connect(("127.0.0.1", to))
+                        .await
+                        .unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                });
+            }
+        });
+        (port, came)
+    }
+
+    /// The connection fails for a moment while a session is opened: it is tried again, and what was typed
+    /// meanwhile goes to the session. An answer of the server's is final.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blip_while_a_session_is_opened_is_waited_out() {
+        let r = rig(true).await;
+        let (port, came) = blinking(&r.f, 3).await;
+        let mut h = helper_by(&r.f, Some(port), &["--session", SESSION], &[]).await;
+        h.keys(b"early\r");
+        h.shows("size=30 100").await;
+        h.shows("got:early").await;
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+        assert!(came.load(std::sync::atomic::Ordering::SeqCst) > 3);
+
+        // No machine of that name: asked once.
+        let (port, came) = blinking(&r.f, 0).await;
+        let mut h = helper_by(
+            &r.f,
+            Some(port),
+            &["--session", SESSION, "--machine", "attic"],
+            &[],
+        )
+        .await;
+        assert_eq!(h.exit_code().await, Some(1));
+        assert_eq!(
+            came.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{}",
+            h.output()
+        );
+
+        // It never comes back: given up, in plain words.
+        let (port, _) = blinking(&r.f, usize::MAX).await;
+        let args = ["--session", SESSION, "--give-up-secs", "1"];
+        let mut h = helper_by(&r.f, Some(port), &args, &[]).await;
+        assert_eq!(h.exit_code().await, Some(1));
+        assert!(
+            h.output()
+                .contains("the connection to the fleet server broke off"),
+            "{}",
+            h.output()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -89,7 +89,7 @@ async fn in_a_session() -> (View, broadcast::Sender<Snapshot>, Snapshot) {
     let claude = home.path().join("claude");
     std::fs::write(
         &claude,
-        "#!/bin/sh\nstty raw -echo\nprintf '\\033[2J\\033[HTHE SESSION\\r\\n'\n\
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033]0;its own\\007\\033[2J\\033[HTHE SESSION\\r\\n'\n\
          i=0; while [ $i -lt 9 ]; do printf 'line %s\\r\\n' $i; i=$((i+1)); done\n\
          head -c 1 >/dev/null\n",
     )
@@ -159,4 +159,16 @@ async fn closing_the_terminal_on_an_open_session_is_no_crash() {
     assert!(v.ends().await, "it ends as when it is quit");
     let log = v.home.path().join("logs/view.log");
     assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+}
+
+/// A session names the window after itself. Back in the list, that is the view's again, and after it
+/// the window has the name it had before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_windows_title_is_the_views_again_after_a_session() {
+    let (mut v, _lists, _) = in_a_session().await;
+    v.keys(b"\x1d");
+    v.asks("\x1b]0;pooltime view\x07").await;
+    v.shows("the job").await;
+    v.keys(b"\x1a");
+    v.asks("\x1b]0;\x07\x1b[23;0t").await;
 }

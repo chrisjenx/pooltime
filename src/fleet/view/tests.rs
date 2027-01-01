@@ -3235,3 +3235,41 @@ fn nothing_typed_acts_on_the_list_while_a_linked_session_opens() {
     let done = super::act_on(&mut a, click, &mut hit, size, &mut false, now);
     assert!(matches!(done, Action::Attach(s) if s.info.name == "api refactor"));
 }
+
+/// While a task is typed the list shows no cursor, so no key changes the session it was on last.
+#[test]
+fn no_key_changes_a_session_while_a_task_is_typed() {
+    let key = |c: char, m: KeyModifiers| KeyEvent::new(KeyCode::Char(c), m);
+    let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+    let mut all: Vec<KeyEvent> = ['x', 't', 'r', 'l', 'g'].map(|c| key(c, ctrl)).into();
+    all.extend(['a', 'd'].map(|c| key(c, alt)));
+    all.extend([KeyCode::Up, KeyCode::Down].map(|c| KeyEvent::new(c, KeyModifiers::SHIFT)));
+    for k in all {
+        let now = Instant::now();
+        let mut a = App::new(Some("laptop".into()));
+        a.connected = true;
+        a.set_snapshot(fleet());
+        let on = a.selected_session().unwrap().info.session_id.clone();
+        let before = a.snap.clone();
+        a.handle_key(key('f', KeyModifiers::NONE), now);
+        assert!(!screen(&a, 120, 30).contains("\n❯ ✻"), "no cursor");
+        assert_eq!(a.handle_key(k, now), Action::None, "{k:?}");
+        assert_eq!(a.input.text, "f", "{k:?}");
+        assert!(
+            a.armed(now).is_empty() && a.renaming.is_none() && a.move_pick.is_none(),
+            "{k:?}"
+        );
+        assert_eq!(a.snap, before, "{k:?}");
+        let text = screen(&a, 120, 30);
+        assert!(
+            text.contains("no session is picked while you type a task"),
+            "{k:?}\n{text}"
+        );
+        assert_eq!(a.selected_session().unwrap().info.session_id, on, "{k:?}");
+        // With the task gone they work as ever.
+        a.handle_key(key('u', ctrl), now);
+        a.handle_key(k, now);
+        let text = screen(&a, 120, 30);
+        assert!(!text.contains("while you type a task"), "{k:?}\n{text}");
+    }
+}
