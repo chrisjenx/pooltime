@@ -157,7 +157,7 @@ fn what_did_not_resume_is_named_with_why_and_what_to_do() {
     let mut a = with(Some(r));
     assert_eq!(
         line(&a, 80),
-        "mini-1: 2 sessions did not resume · ctrl+s to see the machines"
+        "mini-1: 2 sessions did not resume · ctrl+s twice to see the machines"
     );
     let mut snap = a.snap.clone();
     snap.machines[1].online = false;
@@ -172,7 +172,7 @@ fn what_did_not_resume_is_named_with_why_and_what_to_do() {
         "{l}"
     );
     // Not where it isn't listed, or nothing can be done about it there.
-    let generic = "mini-1: 1 session did not resume · ctrl+s to see the machines";
+    let generic = "mini-1: 1 session did not resume · ctrl+s twice to see the machines";
     let mut other = a;
     other.profile = crate::fleet::view::model::ProfileFilter::Only("work".into());
     for s in &mut other.snap.sessions {
