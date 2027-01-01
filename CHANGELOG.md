@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.92.0](https://github.com/chrisjenx/pooltime/compare/v1.91.0...v1.92.0) (2027-01-01)
+
+
+### Features
+
+* **app:** an assistant is set up and approved from the phone ([#786](https://github.com/chrisjenx/pooltime/issues/786)) ([5736936](https://github.com/chrisjenx/pooltime/commit/5736936a4d892ff51dede4e82c91f0ecdd0a0b1c))
+* **view:** an assistant is paused or turned off from one box, and a paused one's sessions ask you ([#782](https://github.com/chrisjenx/pooltime/issues/782)) ([db6321f](https://github.com/chrisjenx/pooltime/commit/db6321f32b2b564f65baf56faefe54807725e92c))
+
+
+### Bug Fixes
+
+* **view:** a completed session whose worktree is gone opens in its project, and why one can't open is said whole ([#781](https://github.com/chrisjenx/pooltime/issues/781)) ([b02a679](https://github.com/chrisjenx/pooltime/commit/b02a679b4ec7acd76e0ae3313bac3b994998bbe7))
+* **view:** a take-over says who passes your own stages, and how to open the list's page ([#785](https://github.com/chrisjenx/pooltime/issues/785)) ([bb98b03](https://github.com/chrisjenx/pooltime/commit/bb98b03751770449a2ca5ec8e92b2d1e65aadd46))
+* **view:** the left arrow leads back from an assistant's page to the sessions ([#796](https://github.com/chrisjenx/pooltime/issues/796)) ([cd6e528](https://github.com/chrisjenx/pooltime/commit/cd6e5280f45a76a98a7654852ba61bb85cdc3a67))
+
 ## [1.91.0](https://github.com/chrisjenx/pooltime/compare/v1.90.0...v1.91.0) (2027-01-01)
 
 
