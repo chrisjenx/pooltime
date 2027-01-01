@@ -207,6 +207,7 @@ asked_at, attached, suggested_reply, transcript, shown}`: `question` is the open
 with `question`, `header`, `multi_select` and `options` of `{label, description, preview}`, and `at`, when it was opened; Claude Code marks
 its recommendation with "(Recommended)" in the label), `belongs` what belongs to each of its questions, in their order
 (`{said, at, shown}`: the one message the session wrote for it, whole up to 20,000 characters, and the pictures and files that it or the question names, as in `shown`;
+where Claude Code kept only a summary of that message, `said` is the summary, with a first line that says so;
 absent when nothing does), `said` what the session wrote since your
 last message, `said_at` when it wrote the last of that and `said_ats` when each (Unix ms), `asks` its newest message since then
 that asks you something (`{text, at}`; absent when none does), `last` its last message whole (`{id, text}`; absent when it isn't known), `tools` its last tool calls (`{name, summary, status: running|ok|error}`), `images`

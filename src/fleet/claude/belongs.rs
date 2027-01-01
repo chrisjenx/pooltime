@@ -22,6 +22,10 @@ use crate::fleet::transcript::Block;
 const NOTE: usize = 400;
 /// The most pictures and files with a question.
 const MAX_SHOWN: usize = 30;
+/// Said above a summary: it may speak of pictures "linked here" that are not there. Plain, as no view
+/// draws `*this*`.
+const ONLY_A_SUMMARY: &str =
+    "Only this summary of its message is left. The whole text and its links were not kept.";
 /// How much of a transcript's end is read, until the owner's last word is in it.
 const FAR: [u64; 3] = [2 << 20, 16 << 20, 48 << 20];
 
@@ -65,6 +69,8 @@ pub(super) struct Message {
     at: Option<u64>,
     /// Its turn ended with it.
     ends: bool,
+    /// Only a summary of what it wrote together with the dialog, see [`update`].
+    summary: bool,
     /// The folder it was in.
     cwd: String,
 }
@@ -102,6 +108,19 @@ fn asked(q: &Question) -> String {
     all.join("\n")
 }
 
+/// What is left of a text that was written right before a tool or a dialog, and the id of its message.
+/// Since Opus 5.5 the API mostly gives such a text back as a summary of a few sentences in a block of
+/// thinking (Claude Code asks for it as `updates`): the text and its links are written nowhere. The
+/// thinking itself is empty there, so what has words is never that.
+fn update(row: &Value, block: &Value) -> Option<(String, String)> {
+    let of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    if of(block, "type")? != "thinking" || of(row, "thinkingDisplay")? != "updates" {
+        return None;
+    }
+    let text = of(block, "thinking")?.trim().to_owned();
+    (!text.is_empty()).then_some((of(row.get("message")?, "id")?, text))
+}
+
 /// A message that may belong to the question.
 struct Near<'a> {
     /// How much it speaks of the same things.
@@ -114,18 +133,37 @@ struct Near<'a> {
 }
 
 /// The message of `said` (the oldest first) that belongs to `q`: the one written for it, or none.
+/// Only where no whole message does: the summary that is left of one written together with the dialog.
+/// It is too short to be told by its looks.
 fn chosen<'a>(said: &'a [Message], q: &Question) -> Option<&'a Message> {
+    let fits = |m: &&Message| {
+        let (about, its) = (words(&asked(q)), words(&m.text));
+        // `q` points at it, or is too short to share words with it.
+        about.len() < 8 || BACK.is_match(&q.question) || same(&about, &its) >= 0.25
+    };
+    let summary = said.last().filter(|m| m.summary);
+    whole(said, q).or_else(|| summary.filter(fits))
+}
+
+/// How much two texts speak of the same things, by their words.
+fn same(about: &HashSet<String>, its: &HashSet<String>) -> f64 {
+    let most = about.len().min(its.len()).max(8);
+    about.intersection(its).count() as f64 / most as f64
+}
+
+/// The whole message that belongs to `q`, or none.
+fn whole<'a>(said: &'a [Message], q: &Question) -> Option<&'a Message> {
     let about = words(&asked(q));
-    let said = said.iter().filter(|m| !NOTHING.is_match(m.text.trim()));
+    let said = said
+        .iter()
+        .filter(|m| !m.summary && !NOTHING.is_match(m.text.trim()));
     let said: Vec<&Message> = said.collect();
     let near = said.into_iter().rev().enumerate().filter(|(_, m)| {
         // It ended its turn there and asked nothing: a report.
         for_the_owner(&m.text) && !(m.ends && !asks(&m.text))
     });
     let near = near.map(|(left, message)| {
-        let its = words(&message.text);
-        let most = about.len().min(its.len()).max(8);
-        let same = about.intersection(&its).count() as f64 / most as f64;
+        let same = same(&about, &words(&message.text));
         let score = same - (0.005 * left as f64).min(0.15);
         Near {
             same,
@@ -239,7 +277,13 @@ pub(super) fn read(
     let one = |q: &Question| {
         let message = chosen(&said, q);
         Belongs {
-            said: message.map_or(String::new(), |m| cut(&redact(&m.text), MAX_TEXT)),
+            said: message.map_or(String::new(), |m| {
+                let text = cut(&redact(&m.text), MAX_TEXT);
+                match m.summary {
+                    true => format!("{ONLY_A_SUMMARY}\n\n{text}"),
+                    false => text,
+                }
+            }),
             at: message.and_then(|m| m.at),
             shown: shown(&said, q, message),
         }
@@ -263,6 +307,8 @@ fn since(
     let len = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(len.saturating_sub(far)))?;
     let (mut said, mut whole) = (Vec::new(), len <= far);
+    // The last it wrote before a tool, where only a summary of it is left.
+    let mut left: Option<(String, Message)> = None;
     // A move can write a row twice.
     let mut had = HashSet::new();
     for line in BufReader::with_capacity(1 << 16, file).split(b'\n') {
@@ -272,8 +318,12 @@ fn since(
         }
         let line = String::from_utf8_lossy(&line);
         // Most rows are what tools were given and gave back.
-        let speaks =
-            line.contains("\"assistant\"") && (line.contains("\"text\"") || line.contains(TOOL));
+        // After a summary each counts: it is for the tool that comes next.
+        let speaks = line.contains("\"assistant\"")
+            && (left.is_some()
+                || ["\"text\"", "\"updates\"", TOOL]
+                    .iter()
+                    .any(|t| line.contains(t)));
         let owners_own = line.contains("\"human\"") || line.contains("\"answers\"");
         if !speaks && !owners_own {
             continue;
@@ -291,6 +341,7 @@ fn since(
         }
         if owners_own && (typed(&line, &row) || answered(&row)) {
             said.clear();
+            left = None;
             whole = true;
         }
         if row.get("type").and_then(Value::as_str) != Some("assistant") {
@@ -300,21 +351,34 @@ fn since(
         let ends = row.pointer("/message/stop_reason").and_then(Value::as_str) == Some("end_turn");
         for c in content.into_iter().flatten() {
             if !dialog.is_empty() && c.get("id").and_then(Value::as_str) == Some(dialog) {
+                let id = row.pointer("/message/id").and_then(Value::as_str);
+                said.extend(left.filter(|(of, _)| id == Some(of)).map(|(_, m)| m));
                 return Ok((said, whole));
+            }
+            let message = |text: &str, summary: bool| Message {
+                text: text.to_owned(),
+                at: written_at(&row),
+                ends,
+                summary,
+                cwd: (row.get("cwd").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_owned(),
+            };
+            if c.get("type").and_then(Value::as_str) == Some("tool_use") {
+                // It was a note on this tool, not on the dialog.
+                left = None;
+            }
+            if let Some((of, text)) = update(&row, c) {
+                left = Some((of, message(&text, true)));
+                continue;
             }
             let text = c.get("text").and_then(Value::as_str).unwrap_or_default();
             let text = text.trim();
             if c.get("type").and_then(Value::as_str) != Some("text") || text.is_empty() {
                 continue;
             }
-            said.push(Message {
-                text: text.to_owned(),
-                at: written_at(&row),
-                ends,
-                cwd: (row.get("cwd").and_then(Value::as_str))
-                    .unwrap_or_default()
-                    .to_owned(),
-            });
+            left = None;
+            said.push(message(text, false));
         }
     }
     Ok((said, whole))

@@ -368,7 +368,8 @@ pub struct Peek {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Belongs {
-    /// The one message, whole up to 20,000 characters (redacted). Empty: none belongs to it.
+    /// The one message, whole up to 20,000 characters (redacted). Empty: none belongs to it. Where Claude
+    /// Code kept only a summary of it, that, with a first line that says so.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub said: String,
     /// When that was written (Unix milliseconds).

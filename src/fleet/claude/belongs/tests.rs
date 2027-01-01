@@ -309,3 +309,94 @@ fn a_queued_note_and_a_row_written_again_are_not_the_owners_word() {
         assert_eq!(message(&[says(PRICES), row], ASK_PRICES), PRICES, "{flag}");
     }
 }
+
+/// What Claude Code keeps of a text right before a tool: the thinking, which is empty, and a summary.
+fn update(words: &str, of: &str) -> Vec<Value> {
+    let row = |text: &str| {
+        json!({"type": "assistant", "timestamp": "2026-01-02T10:04:00Z", "thinkingDisplay": "updates",
+               "message": {"id": of, "stop_reason": "tool_use", "content": [
+                   {"type": "thinking", "thinking": text, "signature": "x"}]}})
+    };
+    vec![row(""), row(&format!("{words}\n\n"))]
+}
+
+fn opens(of: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "assistant", "message": {"id": of, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "d1", "name": TOOL, "input": {"questions": []}}]}}),
+    ]
+}
+
+const LOST: &str =
+    "The rye loaf goes to 4.50 and the wheat loaf to 3.20 from Monday, as flour went up. \
+    Both drawn price lists are linked here.";
+const POINTS: &str =
+    "May the rye loaf cost 4.50, as on the price lists linked in the message above?";
+
+#[test]
+fn of_a_message_right_before_the_dialog_the_summary_that_is_left_is_with_the_question() {
+    let work = working(&notes(15));
+    let rows = [
+        vec![owner("raise the prices")],
+        work,
+        update("The timer test fails as it should.", "m8"),
+        works().to_vec(),
+        update(LOST, "m9"),
+        opens("m9"),
+    ]
+    .concat();
+    let left = format!(
+        "Only this summary of its message is left. The whole text and its links were not kept.\n\n{LOST}"
+    );
+    for ask in [POINTS, ASK_PRICES, "Is the tone right?"] {
+        assert_eq!(message(&rows, ask), left, "{ask}");
+    }
+    let other = "Shall the shop close on Sunday in summer, when most people who buy from us are away at the lake?";
+    assert_eq!(message(&rows, other), "");
+}
+
+#[test]
+fn a_whole_message_goes_before_a_summary_and_is_chosen_as_without_one() {
+    let before = [vec![owner("raise the prices"), says(PRICES)]];
+    let plain = [before.concat(), opens("m9")].concat();
+    let noted = update("I ask about bread, rye, flour and Monday now.", "m9");
+    let also = [before.concat(), noted, opens("m9")].concat();
+    // The first is just close enough for the last message before a dialog, and only for that.
+    let near = "May bread cost more from Monday on, as flour went up, and shall I tell people who order by \
+        phone or by mail today?";
+    for ask in [near, ASK_PRICES, "Is it right?"] {
+        assert_eq!(message(&plain, ask), PRICES, "{ask}");
+        assert_eq!(message(&also, ask), PRICES, "{ask}");
+    }
+}
+
+#[test]
+fn thinking_and_a_note_before_another_tool_are_not_the_message_before_the_dialog() {
+    let mut reasoned = update(LOST, "m9");
+    reasoned[1]["thinkingDisplay"] = json!("summarized");
+    let noted = [update(LOST, "m8"), works().to_vec()].concat();
+    // Two tools in one message, and the note is for the first.
+    let mut beside = update(LOST, "m9");
+    beside.push(works()[0].clone());
+    beside[2]["message"]["id"] = json!("m9");
+    for before in [reasoned, noted, beside] {
+        let rows = [vec![owner("go")], before, opens("m9")].concat();
+        assert_eq!(message(&rows, POINTS), "");
+    }
+}
+
+#[test]
+fn a_credential_in_a_summary_is_hidden() {
+    let key = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    let rows = [
+        vec![owner("go")],
+        update(&format!("The key of the shop is {key} now."), "m9"),
+        opens("m9"),
+    ]
+    .concat();
+    let said = message(&rows, "Is the tone right?");
+    assert!(
+        said.contains("The key of the shop") && !said.contains(&key),
+        "{said}"
+    );
+}
