@@ -1754,6 +1754,7 @@ impl App {
             let its = matches!(key, Key::Asked(n) if answered(n) || self.held(&key).is_some());
             if its {
                 let text = match self.held(&key) {
+                    Some(h) if h.tried.is_some() => "it may be there already, and is tried again",
                     Some(_) => "it is on its way: enter again",
                     None => "the assistant has your answer: write below what is different",
                 };

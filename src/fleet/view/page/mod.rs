@@ -779,6 +779,11 @@ impl Page {
 }
 
 impl App {
+    /// The list of the page that is open.
+    pub(in crate::fleet::view) fn page_list(&self) -> Option<String> {
+        self.lists.page.as_ref().map(|p| p.list.clone())
+    }
+
     /// Whether the page of a list is what the view shows.
     pub fn on_page(&self) -> bool {
         self.lists.page.is_some()

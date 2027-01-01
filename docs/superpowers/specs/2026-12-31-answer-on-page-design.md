@@ -78,6 +78,31 @@ that don't show or turn text around are made visible. Links are `http(s)` only, 
 browser by remote control. That is the limit [the owner's answers](2026-12-30-owner-answers-design.md) already have. Only a list's question can say that it can't be undone, and stays in the
 terminal for it. A dialog and a board have no such mark, so a merge or a delete that a session asks about is answered on the page like anything else.
 
+## Going on to the next question (added 2027-01-01)
+
+A page opened from an assistant's page goes on to what else waits under *Needs you* there (`ask_page/stack.rs`). The
+owner approved the screens and this behaviour.
+
+The key is then good for more than one question, which is the change for "Why only the owner's own press sends": one
+page can answer all that waits on that assistant's page. It stays as narrow as this:
+
+- Only the view picks the next question, from what its own page has under *Needs you*. A call names no question, only a
+  *step*: one that the page was already shown.
+- An answer and its pictures name their step, and are taken only for the one on the screen. Each step has its own
+  version, read and compare, as a page of one question does.
+- A move names the step it was pressed on, so two presses move once. The view takes no answer for 1.5 seconds after a
+  question came up.
+- A second page with the key ends every step.
+
+A question left for an earlier answer comes back before anything new. A board's questions are named at the end, not
+shown in turn.
+
+A page opened from a session, by `Ctrl+P` there or by a click on a board, has its one question as before.
+
+While a session is open in the view, the view says nothing more to the page. The page goes by what was answered there
+for 5 seconds, then reads the question itself: an answer of the view's that has not arrived by then shows as open
+again.
+
 ## When something is different by then
 
 | | The page says |
@@ -107,6 +132,6 @@ and one press, with an answer to each. One with previews is answered in its sess
 
 ## Tests
 
-Refused, with nothing sent on: another `Origin` or `Host`, a form, no key, another question's key, a second page with the same key, a page in a frame, a key nobody used for a minute, a question that is over, another version than the open one,
+Refused, with nothing sent on: another step's answer, another `Origin` or `Host`, a form, no key, another question's key, a second page with the same key, a page in a frame, a key nobody used for a minute, a question that is over, another version than the open one,
 one that can't be undone. A board whose `send` or number says something else. A session's `<script>`, SVG and link stay harmless. A picture that is none by its bytes. And the whole way in a real browser against a
 real fleet server: a pasted picture and words reach the session that asked.
