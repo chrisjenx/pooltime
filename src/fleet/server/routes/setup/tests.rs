@@ -723,6 +723,70 @@ async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
     }
 }
 
+/// While it is paused nobody but the owner answers its sessions: one that asks is among theirs and is
+/// pushed, and only as long as it waits. Turned off, all of them are theirs.
+#[tokio::test]
+async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
+    use crate::fleet::server::push::watch::Detector;
+    let rig = Rig::new().await;
+    let (id, s) = rig.approved().await;
+    let start =
+        json!({"project": "acme/shop", "name": "Coupon", "prompt": "fix it", "started_by": s});
+    rig.tool(&s, false, "fleet_start", start).await.unwrap();
+    let worker = rig.mini.lock().unwrap().sessions.last().cloned().unwrap();
+    let worker = worker.session_id;
+    rig.state
+        .tag(&worker, Some(crate::fleet::proto::Automated::default()))
+        .unwrap();
+    let is = |state: SessionState| {
+        let mut m = rig.mini.lock().unwrap();
+        for i in m.sessions.iter_mut().filter(|i| i.session_id == worker) {
+            i.state = state;
+            i.needs = (state == SessionState::Blocked).then(|| "Which colour?".into());
+        }
+        report(
+            &rig.state,
+            "mini",
+            MachineLocation::Remote,
+            m.sessions.clone(),
+        );
+    };
+    let tagged = || {
+        let all = rig.state.snapshot().sessions;
+        let its = all.into_iter().find(|i| i.info.session_id == worker);
+        its.unwrap().info.automated.is_some()
+    };
+    let mut watch = Detector::default();
+    let mut pushed = || {
+        let all = watch.next(&rig.state.snapshot(), Instant::now());
+        all.iter().filter(|t| t.session_id == worker).count()
+    };
+    let in_short = || async {
+        let (_, v) = rig.view("GET", "/lists", json!({})).await;
+        v["lists"][0].clone()
+    };
+    pushed();
+    // (what it is, whether it asks): only what it asks while it is paused is the owner's.
+    for (to, is_theirs) in [("on", false), ("paused", true), ("on", false)] {
+        is(SessionState::Working);
+        rig.turn(&id, to).await;
+        assert!(tagged(), "{to}: it works");
+        assert_eq!(pushed(), 0, "{to}: it works");
+        is(SessionState::Blocked);
+        assert_eq!(tagged(), !is_theirs, "{to}: it asks");
+        assert_eq!(pushed(), usize::from(is_theirs), "{to}: it asks");
+        assert_eq!(in_short().await["sessions"], json!([worker]), "{to}");
+    }
+    assert_eq!(in_short().await["asks"]["open"], 0);
+    let ask = json!({"text": "Which first?", "options": [{"label": "The coupon"}, {"label": "The cart"}], "pick": 1, "why": "it loses money", "kind": "order", "areas": {}});
+    rig.tool(&s, false, "list_ask", ask).await.unwrap();
+    let asks = json!({"open": 1, "first": "Which first?"});
+    assert_eq!(in_short().await["asks"], asks);
+    rig.turn(&id, "off").await;
+    assert!(!tagged());
+    assert_eq!(in_short().await.get("sessions"), None);
+}
+
 /// Turned off while its machine can't do it, nothing lets go of it before it is held.
 #[tokio::test]
 async fn one_that_is_off_and_not_held_yet_is_not_forgotten() {

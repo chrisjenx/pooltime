@@ -1451,11 +1451,47 @@ async fn see_to_all(state: &Arc<FleetState>) {
     }
 }
 
+/// Tell the registry which sessions are of assistants that are paused: what those ask stands among what
+/// waits for the owner, and is pushed.
+pub(super) async fn note_paused(state: &FleetState) {
+    /// What was read first never takes the place of what was read after it.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if state.lists.is_none() {
+        return;
+    }
+    let _one = ONE.lock().await;
+    let read = with(state, |l| {
+        let mut out = HashSet::new();
+        for (head, about) in l.all()? {
+            if about.running != Running::Paused {
+                continue;
+            }
+            // One that can't be read keeps no other from being seen.
+            if let Ok((_, whole)) = l.read(&head.id) {
+                out.extend(whole.its_sessions());
+            }
+        }
+        Ok(out)
+    });
+    match read.await {
+        Ok(ids) => {
+            let changed = state.registry().set_paused(ids);
+            if changed {
+                state.bump();
+            }
+        }
+        Err(e) => tracing::warn!("whose assistants are paused isn't known: {}", e.message()),
+    }
+}
+
 /// Look every [`LOOK_EVERY`] until the server goes. Needs a tokio runtime.
 pub(in crate::fleet::server) fn spawn(state: &Arc<FleetState>) {
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {
         loop {
+            let Some(state) = weak.upgrade() else { return };
+            note_paused(&state).await;
+            drop(state);
             tokio::time::sleep(LOOK_EVERY).await;
             let Some(state) = weak.upgrade() else { return };
             see_to_all(&state).await;
