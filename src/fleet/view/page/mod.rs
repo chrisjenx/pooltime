@@ -424,7 +424,7 @@ pub struct Lists {
     /// The answers to prompts on their way, by the prompt's id.
     prompts: HashMap<String, Pressed>,
     /// The answers on their way from the browser, by their ids, whose dialogs are among `given` only for them.
-    web: HashSet<String>,
+    web: HashMap<String, Key>,
 }
 
 /// An answer to a permission prompt on its way.

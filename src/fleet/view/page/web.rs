@@ -51,8 +51,8 @@ impl App {
         let open = self.lists.page.as_ref().map(|p| p.list.clone());
         let Some(list) = a.list.or(open) else {
             // No page is open: one that opens now is not to ask for it.
-            if a.key.session().is_some() && self.lists.given.insert(a.key, None).is_none() {
-                self.lists.web.insert(a.id);
+            if a.key.session().is_some() && self.lists.given.insert(a.key.clone(), None).is_none() {
+                self.lists.web.insert(a.id, a.key);
             }
             return;
         };
@@ -122,8 +122,8 @@ impl App {
     pub(in crate::fleet::view) fn web_back(&mut self, a: &FromWeb) {
         let its = |h: &Held| h.web.as_ref() == Some(&a.id);
         self.lists.held.retain(|h| !its(h));
-        if self.lists.web.remove(&a.id) {
-            self.lists.given.remove(&a.key);
+        if let Some(key) = self.lists.web.remove(&a.id) {
+            self.lists.given.remove(&key);
         }
         self.page_sync();
     }
@@ -146,15 +146,17 @@ impl App {
         let Some(a) = a else {
             return;
         };
-        self.lists.web.remove(&a.id);
+        // It may go by another key by now.
+        let given = self.lists.web.remove(&a.id);
         let Some((list, key)) = self
             .held_web(&a.id)
             .map(|h| (h.list.clone(), h.key.clone()))
         else {
-            if a.key.session().is_some() {
-                self.lists.give(a.key.clone(), a.reply.as_ref(), now);
+            let key = given.unwrap_or(a.key);
+            if key.session().is_some() {
+                self.lists.give(key.clone(), a.reply.as_ref(), now);
                 let asks = (a.reply.as_ref()).map(|r| Asks::new(&r.session, a.questions, true));
-                self.lists.answered(&a.key, asks.as_ref(), now);
+                self.lists.answered(&key, asks.as_ref(), now);
             }
             return self.lists_changed();
         };

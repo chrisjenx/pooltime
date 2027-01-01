@@ -213,8 +213,8 @@ impl Asks {
 
     /// Why it can't be answered here.
     pub fn why_not(&self) -> Option<&Shut> {
-        let now = self.shut.as_ref().filter(|_| !self.kept);
-        self.only_there.as_ref().or(now)
+        let why = self.only_there.as_ref().or(self.shut.as_ref());
+        why.filter(|_| !self.kept)
     }
 
     /// Whether it is drawn with its choices: also while its machine takes no answer for a moment.
@@ -720,7 +720,8 @@ impl App {
             let wrote = p.words.own.get(&key).is_some_and(|i| !i.is_empty());
             let on = matches!(&p.at, Spot::Choice(k, _) if *k == key);
             if let Some(a) = p.words.asks.get_mut(&key) {
-                a.kept = shut.is_some() && (on || wrote || a.begun_any());
+                let only_there = a.said.is_some() && a.only_there.is_some();
+                a.kept = (shut.is_some() || only_there) && (on || wrote || a.begun_any());
                 (a.here, a.shut) = (here, shut);
             }
         }
@@ -1297,10 +1298,14 @@ impl App {
         if let Some(asks) = asks.said.as_ref().and_then(Said::asks) {
             p.titles.insert(key.clone(), need::label(asks));
         }
+        let own =
+            matches!(&p.at, Spot::Choice(k, n) if k == key && was.is_some_and(|w| *n == w + 1));
+        // Who was writing goes on there, and not in the field, also where nothing takes it any more.
+        let wrote = p.words.own.get(key).is_some_and(|i| !i.is_empty());
+        asks.kept = asks.only_there.is_some() && (own || wrote);
         let had = p.words.asks.insert(key.clone(), asks);
-        if let (Some(_), Spot::Choice(k, n)) = (&had, &p.at) {
+        if let (Some(_), Spot::Choice(k, _)) = (&had, &p.at) {
             if k == key {
-                let own = was.is_some_and(|was| *n == was + 1);
                 p.at = match p.options(key).filter(|_| own) {
                     Some(now) => Spot::Choice(key.clone(), now + 1),
                     None => Spot::Question(key.clone()),
@@ -1384,6 +1389,9 @@ impl App {
             // An answer on its way, or just given, is still the answer to that: it isn't asked for twice.
             for h in self.lists.held.iter_mut().filter(|h| h.key == was) {
                 h.key = to.clone();
+            }
+            for k in self.lists.web.values_mut().filter(|k| **k == was) {
+                *k = to.clone();
             }
             if let Some(until) = self.lists.given.remove(&was) {
                 self.lists.given.insert(to.clone(), until);

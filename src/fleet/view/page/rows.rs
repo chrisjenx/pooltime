@@ -773,9 +773,10 @@ impl<'a> Builder<'a> {
         }
         let shut = self.page.asks(key).and_then(|a| a.why_not().cloned());
         if let (None, true) = (&shut, self.page.asks(key).is_some_and(|a| !a.takes())) {
-            let now = self.page.asks(key).and_then(|a| a.shut.clone());
+            let now = self.page.asks(key);
+            let now = now.and_then(|a| a.only_there.clone().or(a.shut.clone()));
             let text = match now {
-                Some(why @ Shut::Offline(_)) => why.says(false),
+                Some(why @ (Shut::Offline(_) | Shut::Moving | Shut::Long)) => why.says(false),
                 _ => "Its session takes no answer from here right now: → opens it.".into(),
             };
             self.text(&text, 3, Style::new().fg(AMBER), Some(head.clone()));

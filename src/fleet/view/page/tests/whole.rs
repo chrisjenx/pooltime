@@ -933,6 +933,66 @@ fn a_question_that_changes_takes_no_answer_that_was_for_the_one_before() {
     }
 }
 
+/// What it wrote now can only be answered there: the rest of their sentence stays theirs, and goes nowhere.
+#[test]
+fn words_go_on_in_a_question_that_takes_none_any_more() {
+    let (mut p, _, key) = asked();
+    p.quick(KeyCode::Esc);
+    p.app.open_question(key, p.now);
+    p.now += AGAIN;
+    p.key(KeyCode::Char('4'));
+    p.write("no, ");
+    p.wrote(Peek {
+        last_text: Some("A very long report".into()),
+        ..Peek::default()
+    });
+    p.write("wait");
+    p.has("✎ no, wait");
+    p.has("You can answer only in the session: it wrote more than can be shown here.");
+    p.now += AGAIN;
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    assert!(p.app.lists.held.is_empty() && p.page().words.field.is_empty());
+}
+
+/// Answered in the browser with no page open, and listed in other words since: refused, it waits again.
+#[test]
+fn an_answer_from_the_browser_keeps_its_question_when_that_is_renamed() {
+    for refused in [true, false] {
+        let (mut p, mut f, key) = asked();
+        let a = FromWeb {
+            id: "w1".into(),
+            list: None,
+            key: key.clone(),
+            picked: None,
+            words: None,
+            reply: None,
+            questions: Vec::new(),
+        };
+        let page = p.app.lists.page.take();
+        p.app.web_goes(a.clone());
+        p.app.lists.page = page;
+        of(&mut f, "sale").info.needs = Some("pick a banner".into());
+        p.app.set_snapshot(f.clone());
+        p.hasnt("to answer");
+        let now = p.now;
+        match refused {
+            true => p.app.web_back(&a),
+            false => p.app.web_arrived("sale", Some(a), 0, now),
+        }
+        p.app.lists.just.clear();
+        match refused {
+            true => {
+                p.app.set_snapshot(f);
+                p.has("1 to answer");
+            }
+            false => assert!(
+                p.app.lists.given.values().all(Option::is_some),
+                "not for good"
+            ),
+        }
+    }
+}
+
 /// While their answer is on its way, or just there, the fleet's list says the question in other words.
 #[test]
 fn an_answered_question_in_other_words_is_not_asked_twice() {

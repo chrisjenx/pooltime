@@ -64,7 +64,7 @@ fn several(asked: &str) -> bool {
 }
 /// What stands over a list of work that is done.
 static IS_DONE: LazyLock<Regex> = LazyLock::new(|| {
-    let all = "deleted|removed|dropped|closed|merged|fixed|finished|done|released|shipped|changed|updated|deployed|renamed|moved|tested|checked";
+    let all = "did|deleted|removed|dropped|closed|merged|fixed|finished|done|released|shipped|changed|updated|deployed|renamed|moved|tested|checked";
     Regex::new(&format!(r"(?i)\b(?:{all})\b")).expect("it is tested")
 });
 /// One that begins like this wants a yes or a no.
