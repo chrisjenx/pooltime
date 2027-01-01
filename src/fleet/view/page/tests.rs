@@ -440,6 +440,7 @@ impl Page_ {
 
     /// Press `code` a while after the last key, and draw.
     fn key(&mut self, code: KeyCode) -> Action {
+        self.app.page_shown(self.now);
         self.now += Duration::from_secs(2);
         self.quick(code)
     }

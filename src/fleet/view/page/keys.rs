@@ -826,7 +826,7 @@ impl App {
         self.prompt_before();
         self.typed_beside(now);
         let p = self.page();
-        (p.sure, p.entered, p.arrow, p.back) = (None, None, None, None);
+        (p.sure, p.entered, p.arrow) = (None, None, None);
         let own = matches!(p.typing(), Typing::Own(_));
         let digits = p.digit_over(!own);
         digits.chars().for_each(|d| p.input().insert(d));
@@ -889,7 +889,8 @@ impl App {
                     return Action::None;
                 };
                 let p = self.page();
-                (p.stroke, p.began, p.arrow, p.back) = (Stroke::Click, None, None, None);
+                (p.stroke, p.began, p.arrow) = (Stroke::Click, None, None);
+                p.back = None;
                 if p.at != spot {
                     p.sure = None;
                 }
@@ -927,42 +928,6 @@ impl App {
     }
 
     pub(in crate::fleet::view) fn page_key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        let other = KeyModifiers::CONTROL | KeyModifiers::ALT;
-        let left = key.code == KeyCode::Left && !key.modifiers.intersects(other);
-        // In text it moves with each repeat.
-        let steps = left && !self.left_is_for_text();
-        let p = self.page();
-        if steps && within(p.back.map(|(at, _)| at), now, super::HELD_DOWN) {
-            // The one that went back already, held down.
-            p.back = Some((now, false));
-            return Action::None;
-        }
-        p.back = None;
-        let action = self.page_key_now(key, now);
-        if steps {
-            self.left_went_back(now);
-        }
-        action
-    }
-
-    /// `←` went a step back to this page, or on it: held down it goes no further.
-    pub(in crate::fleet::view) fn left_went_back(&mut self, now: Instant) {
-        if let Some(p) = &mut self.lists.page {
-            p.back = Some((now, false));
-        }
-    }
-
-    /// Whether something is typed where the cursor is, in which `←` moves.
-    fn left_is_for_text(&self) -> bool {
-        let p = self.lists.page.as_ref().expect("a page is open");
-        match (self.reads_script(), p.setting_up().is_some()) {
-            (true, _) => false,
-            (_, true) => p.writes_wrong() && !p.wrong().is_empty(),
-            _ => p.typed().is_some(),
-        }
-    }
-
-    fn page_key_now(&mut self, key: KeyEvent, now: Instant) -> Action {
         if self.reads_script() {
             return self.reader_key(key, now);
         }

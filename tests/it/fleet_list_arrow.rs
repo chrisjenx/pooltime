@@ -180,9 +180,20 @@ async fn left_held_down_goes_back_one_step() {
         "{all}"
     );
     view.keys(LEFT);
-    until_it("the sessions are back", &mut view, |v| {
+    let sessions = |v: &mut View| {
         v.read();
         !v.screen.screen().contents().contains("Needs you")
-    })
-    .await;
+    };
+    until_it("the sessions are back", &mut view, sessions).await;
+
+    // Two taps are two steps, a quick second one as well as a slow one.
+    for gap in [0, 100, 300] {
+        view.keys(b"\r");
+        view.shows("3 ✎ In my own words").await;
+        a_while(&mut view).await;
+        view.keys(LEFT);
+        tokio::time::sleep(Duration::from_millis(gap)).await;
+        view.keys(LEFT);
+        until_it("two steps back", &mut view, sessions).await;
+    }
 }

@@ -8,6 +8,7 @@
 //! only what that has, or what is on its way there.
 
 mod asked;
+mod back;
 mod chat;
 mod data;
 mod draw;
@@ -547,8 +548,8 @@ struct Page {
     /// When the last `→` came that opened something, or that one held down; from when that is on the
     /// screen, and whether it is.
     arrow: Option<(Instant, bool)>,
-    /// The same for the last `←` that went a step back, or left a session for this page.
-    back: Option<(Instant, bool)>,
+    /// The last `←`, as long as the next one may be the same held down.
+    back: Option<back::Back>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, State)>>>,
@@ -1443,10 +1444,11 @@ impl App {
             if let Some((_, at)) = p.sure.as_mut().filter(|_| !shown) {
                 *at = now;
             }
-            for key in [&mut p.arrow, &mut p.back] {
-                if let Some(key @ (_, false)) = key {
-                    *key = (now, true);
-                }
+            if let Some(arrow @ (_, false)) = &mut p.arrow {
+                *arrow = (now, true);
+            }
+            if let Some(back) = &mut p.back {
+                back.on_screen(now);
             }
         }
     }

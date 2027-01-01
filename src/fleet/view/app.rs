@@ -1630,7 +1630,7 @@ impl App {
             End::Exited(_) | End::Ended(_) => None,
         };
         if *end == End::Returned && self.linked.is_none() {
-            self.left_went_back(Instant::now());
+            self.left_led_here(Instant::now());
         }
     }
 
@@ -1887,6 +1887,7 @@ impl App {
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
         // Most terminals paste a line's end as Enter sends it.
         let text = &text.replace("\r\n", "\n").replace('\r', "\n");
+        self.left_waiting_goes(now);
         if self.on_start() {
             self.start_paste(text);
             return Action::None;
@@ -2184,6 +2185,9 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if self.swallow.is_none() && self.left_before(&key, now) {
+            return Action::None;
+        }
         if self.on_page() || self.on_start() {
             let quit =
                 key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL);
