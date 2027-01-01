@@ -1,5 +1,9 @@
 package dev.pooltime.ui.screens
 
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.semantics.Role
+import dev.pooltime.core.lists.TurnBox
+import dev.pooltime.core.lists.Turn
 import dev.pooltime.core.util.clockTime
 import dev.pooltime.ui.components.roomy
 import androidx.compose.material3.SnackbarDuration
@@ -224,6 +228,9 @@ fun SessionDetailScreen(
     val snackbar = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
     var menu by remember { mutableStateOf(false) }
+    // An assistant's menu is a sheet: what pausing it and turning it off do stands there.
+    val turnBox = assistant?.ui?.turnBox
+    LaunchedEffect(turnBox?.list) { menu = false }
     var renaming by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
@@ -609,13 +616,14 @@ fun SessionDetailScreen(
                                 if (s != null && !typing) {
                                     Text(
                                         assistant?.ui?.takeIf { page }?.let { a -> a.old?.let { (if (a.offline) "Offline · list from " else "List from ") + clockTime(it, nowMs()) } } ?: listOfNotNull(
-                                            offline?.let { if (it.reconnecting) "Reconnecting…" else "Offline" } ?: standsStill(standing, nowMs()) ?: stateLabel(s),
+                                            turnBox?.going?.doing,
+                                            offline?.let { if (it.reconnecting) "Reconnecting…" else "Offline" } ?: standsStill(standing, nowMs()) ?: if (turnBox?.paused == true) "Paused" else stateLabel(s),
                                             s.machine,
                                             profileLabelOf(s, emptyList()),
                                             tilde(startDir(s)),
                                         ).joinToString(" · "),
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (offline != null || (page && assistant?.ui?.old != null)) MaterialTheme.colorScheme.onSurfaceVariant else if ((assistant?.waiting ?: 0) > 0) LocalStatusColors.current.needsInput else stateColor(s),
+                                        color = if (offline != null || turnBox?.paused == true || turnBox?.going != null || (page && assistant?.ui?.old != null)) MaterialTheme.colorScheme.onSurfaceVariant else if ((assistant?.waiting ?: 0) > 0) LocalStatusColors.current.needsInput else stateColor(s),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -625,13 +633,14 @@ fun SessionDetailScreen(
                     },
                     navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
                     actions = {
-                        if (s != null) {
-                            IconButton(onClick = { info = true }) { Icon(Icons.Default.Info, "Details") }
+                        if (s != null) IconButton(onClick = { info = true }) { Icon(Icons.Default.Info, "Details") }
+                        if (s != null || turnBox != null) {
                             IconButton(onClick = {
                                 menu = true
-                                vm.checkRewind()
+                                if (s != null) vm.checkRewind()
                             }) { Icon(Icons.Default.MoreVert, "Actions") }
-                            DropdownMenu(menu, { menu = false }) {
+                            val actions: @Composable () -> Unit = actions@{
+                                if (s == null) return@actions
                                 DropdownMenuItem(text = { Text(if (s.pinned) "Unpin" else "Pin") }, onClick = {
                                     menu = false
                                     vm.togglePin()
@@ -674,6 +683,21 @@ fun SessionDetailScreen(
                                     menu = false
                                     confirmRemove = true
                                 })
+                            }
+                            if (turnBox == null) DropdownMenu(menu, { menu = false }) { actions() }
+                            else if (menu) {
+                                ModalBottomSheet(onDismissRequest = { menu = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+                                    Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = Spacing.s)) {
+                                        TurnRows(turnBox) { to ->
+                                            menu = false
+                                            haptics.confirm()
+                                            assistant.turn(turnBox.list, to)
+                                        }
+                                        if (s != null) HorizontalDivider(Modifier.padding(vertical = Spacing.xs))
+                                        // In line with the choices above: an item has 12dp of its own.
+                                        Column(Modifier.padding(horizontal = 12.dp)) { actions() }
+                                    }
+                                }
                             }
                         }
                     },
@@ -1023,5 +1047,21 @@ private fun Detail(label: String, value: String, mono: Boolean = false) {
     Row(Modifier.padding(vertical = Spacing.xs)) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(labelWidth).padding(end = Spacing.s))
         Text(value, style = if (mono) Mono else MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/** Pause or resume, and turn off, each with what it does. */
+@Composable
+private fun TurnRows(box: TurnBox, onTurn: (Turn) -> Unit) {
+    box.choices.forEach { turn ->
+        Column(
+            Modifier.fillMaxWidth()
+                // One at a time: the server hasn't answered the last one.
+                .clickable(enabled = box.going == null, role = Role.Button) { onTurn(turn) }
+                .padding(horizontal = 24.dp, vertical = Spacing.m),
+        ) {
+            Text(if (box.going == turn) turn.doing else turn.label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(box.does(turn), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }

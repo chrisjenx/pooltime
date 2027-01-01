@@ -214,6 +214,109 @@ class AssistantsTest {
     private fun shot(name: String) = rule.waitForIdle().let { captureScreenRoboImage("build/outputs/roborazzi/assistants/$name.png") }
     private val answers get() = server.sent.filter { "/answer " in it }.map { it.substringBefore(" ").removePrefix("/lists/").removeSuffix("/answer") to Json.parseToJsonElement(it.substringAfter(' ')).jsonObject.let { j -> (j["picked"] ?: j["words"])!!.jsonPrimitive.content } }
 
+    /** shop as one that was set up, which a server of today can pause and turn off; [turning] it changes it as the server does. */
+    private fun setUp(running: String = "on") {
+        server.its["shop"] = listOf("cards", "coupons")
+        fun shop(running: String) = JsonObject(list("shop", emptyMap(), shopWants, running = running) + ("setup" to Json.parseToJsonElement("""{"state":"approved"}""")))
+        server.lists["shop"] = shop(running)
+        server.setsUp = { id, _, body -> server.becomes(id, shop(body["running"]!!.jsonPrimitive.content)) }
+    }
+
+    private fun menu() {
+        rule.onNodeWithContentDescription("Actions").performClick()
+        shown("Rename")
+    }
+
+    /** What showed stays until the server answers, although its list has it paused already. */
+    @Test
+    fun pausedAndResumedFromItsMenu() {
+        setUp()
+        server.turnGate = kotlinx.coroutines.CompletableDeferred()
+        show()
+        open("shop")
+        menu()
+        rule.onNodeWithText("It starts, merges and removes nothing until you resume. The 2 sessions at work finish what they are doing. What its sessions ask you stands under Needs input.").assertIsDisplayed()
+        rule.onNodeWithText("It ends. Its 2 sessions become yours, and open pull requests stay open for you to merge. Nothing is deleted, and its list is kept.").assertIsDisplayed()
+        drawn()
+        shot("turn-menu")
+        rule.onNodeWithText("Pause").performClick()
+        shown("Pausing it…")
+        assertEquals(listOf("""/lists/shop {"running":"paused"}"""), server.sent.filter { it.startsWith("/lists/shop ") })
+        rule.onNodeWithText("Paused", substring = true).assertDoesNotExist()
+        drawn()
+        shot("turn-pausing")
+        server.turnGate!!.complete(Unit)
+        shown("The assistant for shop is paused.")
+        shown("Paused · mini-1")
+        drawn()
+        shot("turn-paused")
+        menu()
+        rule.onNodeWithText("It goes on where it was, with what you said and answered meanwhile.").assertIsDisplayed()
+        drawn()
+        shot("turn-menu-paused")
+        rule.onNodeWithText("Resume").performClick()
+        shown("The assistant for shop goes on.")
+    }
+
+    @Test
+    fun aMachineThatCouldNotIsSaidUntilTheyHaveSeenIt() {
+        setUp()
+        server.turnWaits = "mini-1 is offline"
+        show()
+        open("shop")
+        menu()
+        rule.onNodeWithText("Pause").performClick()
+        shown("The assistant for shop is paused, but not stopped yet: mini-1 is offline.")
+        drawn()
+        shot("turn-not-stopped")
+        rule.onNodeWithText("OK").performClick()
+        until("gone") { rule.onAllNodesWithText("not stopped yet", substring = true).fetchSemanticsNodes().isEmpty() }
+    }
+
+    /** Off, there is no page of it: back on the list, which says so. */
+    @Test
+    fun turnedOffFromItsMenu() {
+        setUp()
+        server.turnGate = kotlinx.coroutines.CompletableDeferred()
+        show()
+        open("shop")
+        menu()
+        rule.onNodeWithText("Turn off").performClick()
+        shown("Turning it off…")
+        rule.onNodeWithTag(ASSISTANT_PAGE).assertIsDisplayed()
+        server.turnGate!!.complete(Unit)
+        shown("The assistant for shop is off. Its 2 sessions are yours now.")
+        gone(ASSISTANT_PAGE)
+        tagged(assistantRowTag("blog"))
+        rule.onNodeWithTag(assistantRowTag("shop")).assertDoesNotExist()
+        drawn()
+        shot("turn-off")
+    }
+
+    @Test
+    fun anOlderServerGetsNoSuchMenu() {
+        setUp()
+        server.its.clear()
+        show()
+        open("shop")
+        menu()
+        rule.onNodeWithText("Pause").assertDoesNotExist()
+        rule.onNodeWithText("Turn off").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-xhdpi", fontScale = 1.5f)
+    fun theMenuInLargeTextOnASmallPhone() {
+        setUp()
+        show(ThemeMode.Dark)
+        open("shop")
+        menu()
+        rule.onNodeWithText("Turn off").assertExists()
+        drawn()
+        shot("turn-menu-large-dark")
+        rule.onNodeWithText("Remove").performScrollTo().assertIsDisplayed()
+    }
+
     @Test
     fun twoAssistantsAreAnsweredWithoutAChat() {
         show()

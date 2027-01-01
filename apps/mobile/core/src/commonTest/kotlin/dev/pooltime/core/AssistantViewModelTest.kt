@@ -21,11 +21,14 @@ import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.MemoryFileCache
 import dev.pooltime.core.store.MemoryStore
 import dev.pooltime.core.store.Preferences
+import dev.pooltime.core.lists.Turn
+import dev.pooltime.core.lists.Turns
 import dev.pooltime.core.vm.AssistantViewModel
 import dev.pooltime.core.vm.BoardViewModel
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpMethod
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -60,16 +63,24 @@ class AssistantViewModelTest {
         val profile = hashMapOf("shop" to "a", "blog" to "a")
         var rev = 1L
         var label = "Yes"
+        var running = hashMapOf("shop" to "on", "blog" to "on")
+        var gate: CompletableDeferred<Unit>? = null
         private val json = headersOf("Content-Type", "application/json")
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath.removePrefix("/fleet/v1/lists").trim('/').split('/')
             if (req.method != HttpMethod.Get) {
+                if (path.size == 1) {
+                    running[path[0]] = "off"
+                    rev++
+                    gate?.await()
+                    return@testEngine respond("""{"rev":$rev}""", headers = json)
+                }
                 if (path[1] == "questions") open.getValue(path[0]) -= path[2]
                 return@testEngine respond("""{"rev":${++rev}}""", headers = json)
             }
-            if (path[0].isEmpty()) respond("""{"lists":[${open.keys.joinToString(",") { """{"id":"$it","rev":$rev}""" }}]}""", headers = json)
+            if (path[0].isEmpty()) respond("""{"lists":[${open.keys.joinToString(",") { """{"id":"$it","rev":$rev${if (running[it] == "off") "" else ""","sessions":[]"""}}""" }}]}""", headers = json)
             else respond(
-                """{"id":"${path[0]}","profile":"${profile[path[0]]}","rev":$rev,"about":{"title":"${path[0]}","running":"on","assistant":"${path[0]}-1"},"questions":{${
+                """{"id":"${path[0]}","profile":"${profile[path[0]]}","rev":$rev,"setup":{"state":"approved"},"about":{"title":"${path[0]}","running":"${running[path[0]]}","assistant":"${path[0]}-1"},"questions":{${
                     open.getValue(path[0]).entries.joinToString(",") { (q, at) -> """"$q":{"open":true,"text":"${path[0]} $q?","at":$at,"options":[{"label":"$label"},{"label":"No"}]}""" }
                 }}}""",
                 headers = json,
@@ -82,9 +93,10 @@ class AssistantViewModelTest {
         val answers = ListAnswers(state, lists, DraftStore(testDriver(), scope.backgroundScope), scope.backgroundScope, now) { api }
         val filter = ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(null))
         private val pictures = BoardPictures(ConnectionRepository(CredentialStore(MemoryStore()), FleetApiFactory { _, _, _ -> api }), scope.backgroundScope)
+        val turns = Turns(lists, scope.backgroundScope) { api }
         var done = 0
 
-        fun screen(first: String = "", answering: Boolean = first.isEmpty()) = AssistantViewModel(first, answering, state, lists, answers, pictures, filter, now).also { vm ->
+        fun screen(first: String = "", answering: Boolean = first.isEmpty()) = AssistantViewModel(first, answering, state, lists, answers, pictures, filter, turns, now).also { vm ->
             vm.shown()
             scope.backgroundScope.launch { vm.done.collect { done++ } }
             scope.runCurrent()
@@ -167,6 +179,31 @@ class AssistantViewModelTest {
         assertFalse(vm.pick(vm.option(1)))
         settled()
         assertTrue(vm.pick(vm.option(1)))
+    }
+
+    /** Turned off in a terminal, say: nothing of it is left to show. */
+    @Test
+    fun theScreenOfOneThatWasTurnedOffGoes() = runTest {
+        val f = Fleet(this)
+        val vm = f.screen("shop-1")
+        f.changes { f.running["shop"] = "off" }
+        assertEquals(1, f.done)
+    }
+
+    /** The list has it off before the server answers: the screen stays until then. */
+    @Test
+    fun turnedOffFromItsScreenItGoesWithTheAnswer() = runTest {
+        val f = Fleet(this)
+        val vm = f.screen("shop-1")
+        f.gate = CompletableDeferred()
+        assertTrue(vm.turn(vm.ui.value.turnBox!!.list, Turn.Off))
+        f.changes {}
+        assertEquals(0, f.done)
+        assertEquals("shop", vm.ui.value.shown?.list?.id)
+        assertEquals(Turn.Off, vm.ui.value.turnBox?.going)
+        f.gate!!.complete(Unit)
+        runCurrent()
+        assertEquals(1, f.done)
     }
 
     @Test
