@@ -633,10 +633,11 @@ async fn slow_bro_counts_as_running() {
         Probe::Unresponsive
     );
 
-    // Nothing listening is Free, not Unresponsive.
+    // Nothing listening is Free, not Unresponsive. The refusal ends this, not the time: in 300 ms
+    // a busy machine may not have got to it. (To connect it takes 1 s at most, whatever is given here.)
     let free_addr = support::procs::free_addr();
     assert_eq!(
-        probe_within(free_addr, Duration::from_millis(300)).await,
+        probe_within(free_addr, Duration::from_secs(60)).await,
         Probe::Free
     );
 

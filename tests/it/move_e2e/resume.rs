@@ -82,7 +82,9 @@ async fn rig(cron: &str) -> Rig {
         };
         let (tool, input) = match (kind, again) {
             ("TURN", None) => ("Bash", json!({"command": "sleep 7001", "timeout": 600_000})),
-            ("SILENT", None) => {
+            // Told to go on, the turn goes on for long: one that was over when the power went again would
+            // be left alone, and rightly.
+            ("SILENT", None) | ("TURN", Some(_)) => {
                 return answer("late", stream).delay_headers(Duration::from_secs(600))
             }
             ("WORK", None) => (
