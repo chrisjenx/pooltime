@@ -1070,3 +1070,77 @@ async fn stopping_the_service_doesnt_wait_for_ssh_connections() {
     assert_eq!(code.code(), Some(0), "{}", f.h.stderr());
     assert_eq!(received(&mut b).await, None);
 }
+
+/// What a phone or a view follows ends when a newer generation serves, so that it connects to that:
+/// the old one hears of no machine any more, and may have requests of the pool to finish for minutes.
+#[ignore = "shows a fault: the old generation keeps the streams until its last request is done"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_list_goes_on_after_a_restart_while_an_answer_is_in_flight() {
+    use futures_util::StreamExt;
+    use pooltime::fleet::proto::{SessionInfo, PROTOCOL_VERSION, VERSION_HEADER};
+    use pooltime::fleet::server::auth::{CodeTrust, JoinCode, Role};
+    let fake = upstream(Duration::from_secs(90)).await;
+    let f = FleetHome::new(&fake.url());
+    let sup = tokio::task::block_in_place(|| f.h.supervise());
+    let mini = f.machine("mini").await;
+    let fp = f.tls().fingerprint;
+    let minute = Duration::from_secs(60);
+    let trust = CodeTrust::Pinned(&fp);
+    let code = (f.auth())
+        .create_join_code(Role::View, "phone", minute, &f.base, trust)
+        .unwrap();
+    let code = json!({ "code": JoinCode::decode(&code).unwrap().code });
+    let phone = f.call("POST", "/fleet/v1/join", None, code).await;
+    let stream = pooltime::fleet::tls::pinned_client(&f.tls().cert_pem)
+        .unwrap()
+        .get(format!("{}/fleet/v1/events", f.base))
+        .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(phone["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let follows = {
+        let (seen, mut body) = (seen.clone(), stream.bytes_stream());
+        tokio::spawn(async move {
+            while let Some(Ok(b)) = body.next().await {
+                (seen.lock().unwrap()).push_str(&String::from_utf8_lossy(&b));
+            }
+        })
+    };
+    // An answer of the pool that takes its time, as those of working sessions do.
+    let answer = reqwest::Client::new()
+        .post(format!("http://{}{MESSAGES}", f.h.addr()))
+        .header("content-type", "application/json")
+        .body(stream_body().to_string())
+        .send();
+    let answer = tokio::spawn(answer);
+    tokio::task::block_in_place(|| {
+        wait_for("the upstream to see it", || {
+            !fake.requests_to(MESSAGES).is_empty()
+        });
+    });
+    tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
+
+    let mut m = crate::fleet_server::machine("mini", &[], 0);
+    m.sessions = vec![SessionInfo {
+        session_id: "s1".into(),
+        name: "asked after the restart".into(),
+        ..Default::default()
+    }];
+    let m = serde_json::to_value(m).unwrap();
+    let until = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < until && !follows.is_finished() {
+        f.call("POST", "/fleet/v1/report", Some(&mini), m.clone())
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    drop(answer);
+    let seen = seen.lock().unwrap();
+    let last = seen.rsplit("data: ").next().unwrap_or_default();
+    let offline = last.contains(r#""online":false"#);
+    assert!(
+        follows.is_finished() || seen.contains("asked after the restart"),
+        "45 s after the restart the old server still feeds the phone; says the machine is offline: {offline}"
+    );
+}
