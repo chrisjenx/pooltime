@@ -53,6 +53,8 @@
     data: null,
     skew: 0, // server clock minus local clock, so countdowns follow the server's "now"
     lastOk: 0,
+    painted: 0, // when the view was last painted
+    asked: 0, applied: 0, // status requests are numbered: an older one's answer never replaces a newer one's
     error: null,
     drafts: {}, // unsaved form values, keyed per field, survive re-renders
     msgs: {}, // per-form result messages
@@ -81,10 +83,6 @@
     filter: { q: "", state: "all", provider: "all" },
   };
   const SORT_STORE = "pooltime-sort";
-  try {
-    const saved = JSON.parse(localStorage.getItem(SORT_STORE) || "null");
-    if (saved && typeof saved.key === "string") ui.sort = migrateSort(saved);
-  } catch (_) { /* private mode or junk: keep the default */ }
   // The sort menu used to order by headroom left ("left7", "left5": most left first). Those saved
   // values keep their order under the used keys: least used first is "used" ascending, which is the
   // reverse of the menu's natural direction.
@@ -93,6 +91,10 @@
     const key = OLD_SORT_KEYS[saved.key];
     return key ? { key, reversed: !saved.reversed } : { key: saved.key, reversed: !!saved.reversed };
   }
+  try {
+    const saved = JSON.parse(localStorage.getItem(SORT_STORE) || "null");
+    if (saved && typeof saved.key === "string") ui.sort = migrateSort(saved);
+  } catch (_) { /* private mode or junk: keep the default */ }
   function setSort(next) {
     ui.sort = next;
     try { localStorage.setItem(SORT_STORE, JSON.stringify(next)); } catch (_) { /* private mode */ }
@@ -674,7 +676,7 @@
       try { json = await resp.json(); } catch (_) { /* empty body */ }
       if (!resp.ok) {
         const msg = (json && json.error && json.error.message) || "HTTP " + resp.status;
-        if (resp.status === 401 && method !== "GET") lostSession();
+        if (resp.status === 401) lostSession();
         const err = new Error(msg);
         err.status = resp.status;
         throw err;
@@ -821,34 +823,54 @@
     render();
   }
 
+  async function loadStatus() {
+    const n = ++ui.asked;
+    const data = await api("GET", "/api/v1/status");
+    if (n < ui.applied) return;
+    ui.applied = n;
+    ui.data = data;
+    if (data && data.now) ui.skew = Date.parse(data.now) - Date.now();
+  }
+
   async function poll() {
     try {
-      const data = await api("GET", "/api/v1/status");
-      ui.data = data;
+      await loadStatus();
       ui.error = null;
       ui.lastOk = Date.now();
-      if (data && data.now) ui.skew = Date.parse(data.now) - Date.now();
+      render(true); // what follows may take long
       await loadJournal();
       await loadBurn();
       await loadRouting();
       await loadUsage();
       await loadKeys();
-      render();
+      render(true);
     } catch (e) {
       ui.error = e.message;
-      renderConn();
+      if (ui.data) renderConn();
+      else render();
     } finally {
       setTimeout(poll, POLL_MS);
     }
   }
 
   // ---- rendering ----------------------------------------------------------------------------
+  // Typing in a field that a repaint would disturb. A checkbox holds no draft, and the search box
+  // keeps its text, focus and caret.
   function editing() {
     const el = document.activeElement;
-    return !!el && $("main").contains(el) && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName);
+    return !!el && $("main").contains(el) && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) &&
+      el.type !== "checkbox" && el.type !== "search";
   }
 
-  function render() {
+  // Text is selected in the view (an id to copy). Holds the polls' repaints off for a minute at most.
+  const SELECTING_MS = 60000;
+  function selecting() {
+    const s = window.getSelection();
+    return !!s && !s.isCollapsed && $("main").contains(s.anchorNode) && Date.now() - ui.painted < SELECTING_MS;
+  }
+
+  // `polled`: nobody asked for this repaint.
+  function render(polled) {
     renderConn();
     renderNav();
     if (!ui.data) {
@@ -858,13 +880,36 @@
     }
     renderBanner();
     // Leave the view alone while the user is typing in it; drafts survive the next render.
-    if (editing() || routingPicking()) return;
+    if (editing() || routingPicking() || (polled === true && selecting())) return;
     paintView();
   }
 
+  // What stays the same of a control across repaints: its id, or its words and those of its row.
+  function controlKey(el) {
+    if (el.id) return el.id;
+    if (el.dataset.key) return el.dataset.key;
+    const row = el.closest("tr, .card");
+    const name = row && row.querySelector("strong, h3");
+    return [el.tagName, el.getAttribute("aria-label") || (el.closest("label") || el).textContent, name ? name.textContent : ""].join("|");
+  }
+
+  // Repaints the view. The keyboard focus and how far tables are scrolled sideways stay.
   function paintView() {
     const fn = VIEWS[ui.view] || VIEWS.overview;
-    $("view-" + ui.view).replaceChildren(...[].concat(fn(ui.data)));
+    const view = $("view-" + ui.view);
+    const at = document.activeElement;
+    const key = at && at !== view && view.contains(at) ? controlKey(at) : null;
+    const caret = key && at.type === "search" ? [at.selectionStart, at.selectionEnd] : null;
+    const scrolled = [...view.querySelectorAll(".table-wrap")].map((w) => w.scrollLeft);
+    view.replaceChildren(...[].concat(fn(ui.data)));
+    ui.painted = Date.now();
+    const wraps = view.querySelectorAll(".table-wrap");
+    if (wraps.length === scrolled.length) scrolled.forEach((x, i) => { if (x) wraps[i].scrollLeft = x; });
+    if (key === null || view.contains(document.activeElement)) return;
+    const same = [...view.querySelectorAll("a, button, input, select, [tabindex]")].filter((el) => controlKey(el) === key);
+    if (same.length !== 1) return;
+    same[0].focus({ preventScroll: true });
+    if (caret) try { same[0].setSelectionRange(caret[0], caret[1]); } catch (_) { /* type=search */ }
   }
 
   // Sort and filter bar over an account list (Overview table, Accounts cards). Changes repaint
@@ -885,13 +930,7 @@
         onclick: () => { setSort({ key: ui.sort.key, reversed: !ui.sort.reversed }); paintView(); } },
         ui.sort.reversed ? "Reversed" : "Reverse"),
       h("input", { id: searchId, type: "search", placeholder: "Search name or email", value: f.q, "aria-label": "Search accounts",
-        oninput: (ev) => {
-          const pos = ev.target.selectionStart;
-          f.q = ev.target.value;
-          paintView();
-          const el = $(searchId);
-          if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (_) { /* type=search */ } }
-        } }),
+        oninput: (ev) => { f.q = ev.target.value; paintView(); } }),
       h("select", { "aria-label": "Account state", onchange: pick((x) => { f.state = x; }) },
         h("option", { value: "all", text: "All states" }),
         h("option", { value: "unavailable", selected: f.state === "unavailable", text: "Unavailable" }),
@@ -1036,9 +1075,9 @@
         const ov = a.weight_override;
         return h("tr", null,
           h("td", { class: "nowrap" }, h("strong", { text: a.id }), " ", pill(a.status)),
-          h("td", null, h("input", { type: "number", min: 0, step: 1, value: dr.priority ?? a.priority, disabled: ro, "aria-label": "priority", oninput: set("priority") })),
-          h("td", null, h("input", { type: "number", min: 0, step: 0.1, value: dr.weight ?? a.weight, disabled: ro, "aria-label": "weight", oninput: set("weight") })),
-          h("td", null, h("input", { type: "datetime-local", class: "until-input", value: dr.until ?? "", disabled: ro, "aria-label": "until", oninput: set("until") })),
+          h("td", null, h("input", { type: "number", min: 0, step: 1, value: dr.priority ?? a.priority, disabled: ro, "aria-label": "priority of " + a.id, oninput: set("priority") })),
+          h("td", null, h("input", { type: "number", min: 0, step: 0.1, value: dr.weight ?? a.weight, disabled: ro, "aria-label": "weight of " + a.id, oninput: set("weight") })),
+          h("td", null, h("input", { type: "datetime-local", class: "until-input", value: dr.until ?? "", disabled: ro, "aria-label": "until of " + a.id, oninput: set("until") })),
           h("td", { class: "nowrap" }, ov
             ? h("span", null, "weight " + ov.weight + " until " + clock(ov.until) + " ",
               manage ? h("button", { type: "button", class: "small ghost", onclick: () => saveRouting(a, { until: null }) }, "Cancel") : null)
@@ -1168,7 +1207,7 @@
       const rows = [];
       (j.requests || []).forEach((r) => {
         const open = !!j.open[r.id];
-        rows.push(h("tr", { class: "clickable" + (open ? " open" : ""), tabindex: 0, title: "Show the attempt chain",
+        rows.push(h("tr", { class: "clickable" + (open ? " open" : ""), tabindex: 0, "data-key": "request " + r.id, title: "Show the attempt chain",
           onclick: () => toggleRequest(r.id),
           onkeydown: (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleRequest(r.id); } } },
           h("td", { class: "nowrap dim", text: clock(r.time) }),
@@ -1600,9 +1639,7 @@
   }
   async function refresh() {
     try {
-      const data = await api("GET", "/api/v1/status");
-      ui.data = data;
-      if (data && data.now) ui.skew = Date.parse(data.now) - Date.now();
+      await loadStatus();
     } catch (_) { /* the poll loop reports it */ }
     if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
     render();
@@ -1717,6 +1754,8 @@
     index: 0,
     signin: null,
     timer: null,
+    run: 0, // counts sign-ins begun and the dialog's closing: a late answer to an older one is dropped
+    busy: false, // a code or a confirmation is on its way: a second press would be refused
 
     start(ids) {
       this.queue = ids.slice();
@@ -1747,6 +1786,8 @@
     async begin() {
       clearTimeout(this.timer);
       this.signin = null;
+      this.busy = false;
+      const run = ++this.run;
       const id = this.current();
       // Open the tab now, inside the click, so popup blockers allow it; navigate it once the
       // URL is known. The opener link is cut so the sign-in page cannot script this tab.
@@ -1755,12 +1796,14 @@
       this.show({ status: "Starting sign-in…" });
       try {
         const out = await api("POST", "/api/v1/accounts/" + encodeURIComponent(id) + "/login", { mode: "callback" });
+        if (run !== this.run) { if (tab) tab.close(); return; }
         this.signin = out.signin_id;
         if (tab) tab.location.href = out.authorize_url;
         this.show({ status: "Waiting for you to sign in in the new tab…", link: out.authorize_url, code: true });
         this.timer = setTimeout(() => this.check(), SIGNIN_POLL_MS);
       } catch (e) {
         if (tab) tab.close();
+        if (run !== this.run) return;
         this.show({ status: "Could not start sign-in: " + e.message, err: true, retry: true });
       }
     },
@@ -1772,6 +1815,7 @@
       try {
         v = await api("GET", "/api/v1/signin/" + encodeURIComponent(sid));
       } catch (e) {
+        if (sid !== this.signin) return;
         if (e.status === 404) { this.show({ status: "The sign-in expired.", err: true, retry: true }); return; }
         this.timer = setTimeout(() => this.check(), SIGNIN_POLL_MS);
         return;
@@ -1802,31 +1846,44 @@
     },
 
     async bind() {
+      if (!this.signin || this.busy) return;
+      const run = this.run;
+      this.busy = true;
       try {
         const out = await api("POST", "/api/v1/signin/" + encodeURIComponent(this.signin) + "/bind", {});
+        if (run !== this.run) { refresh(); return; }
         this.done("Bound to " + ((out.identity && out.identity.email) || "this sign-in") + ". Saved.");
       } catch (e) {
-        this.show({ status: "Could not bind: " + e.message, err: true, retry: true });
+        if (run === this.run) this.show({ status: "Could not bind: " + e.message, err: true, retry: true });
+      } finally {
+        if (run === this.run) this.busy = false;
       }
     },
 
     async submitCode(code) {
-      if (!this.signin || !code.trim()) return;
+      if (!this.signin || this.busy || !code.trim()) return;
+      const run = this.run;
+      this.busy = true;
       try {
         await api("POST", "/api/v1/signin/" + encodeURIComponent(this.signin) + "/code", { code: code.trim() });
+        if (run !== this.run) return;
         $("relogin-code-input").value = "";
         this.show({ status: "Code accepted, finishing…" });
         clearTimeout(this.timer);
         this.timer = setTimeout(() => this.check(), 300);
       } catch (e) {
+        if (run !== this.run) return;
         $("relogin-status").textContent = "Code rejected: " + e.message;
         $("relogin-status").className = "status-line bad-text";
+      } finally {
+        if (run === this.run) this.busy = false;
       }
     },
 
     close() {
       clearTimeout(this.timer);
       this.signin = null;
+      this.run++;
       const d = $("relogin");
       if (d.open) d.close();
     },
