@@ -76,6 +76,7 @@ import dev.pooltime.core.util.debugLog
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -183,7 +184,10 @@ fun SessionsScreen(
     val kept by vm.kept.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
-    var searching by remember { mutableStateOf(false) }
+    // The words outlive this screen (a session opened from the list, the phone turned), and so does their field.
+    var searching by rememberSaveable { mutableStateOf(ui.query.isNotEmpty()) }
+    // Opened by a tap it takes the keyboard; come back to, it waits for one.
+    var tapped by remember { mutableStateOf(false) }
     var profileSheet by remember { mutableStateOf(false) }
     var machinesSheet by remember { mutableStateOf(false) }
     // Ages tick without a new snapshot.
@@ -235,7 +239,11 @@ fun SessionsScreen(
                         }
                     },
                     actions = {
-                        IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
+                        IconButton(onClick = {
+                            searching = !searching
+                            tapped = searching
+                            if (!searching) vm.setQuery("")
+                        }) { Icon(Icons.Default.Search, "Search") }
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
                     },
                     // What needs a look wraps under the count instead of being cut off.
@@ -287,7 +295,7 @@ fun SessionsScreen(
                     onValueChange = vm::setQuery,
                     placeholder = { Text("Search  ·  s:needs  n:name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.xs).focusOnShow(),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.xs).then(if (tapped) Modifier.focusOnShow() else Modifier),
                 )
             }
             // The counts wrap onto a second line rather than squeezing; the grouping toggle lives

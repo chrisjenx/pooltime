@@ -198,11 +198,14 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
         frame.set_cursor_position((x, area.y + line as u16));
     }
     if let Some(page) = &app.lists.page {
-        let mut spots: Vec<(Spot, Part)> = Vec::new();
+        let mut spots: Vec<(Spot, bool)> = Vec::new();
+        let mut group = None;
         for r in l.rows.iter().chain(&l.after) {
             if let Some(s) = &r.spot {
                 if spots.last().is_none_or(|(last, _)| last != s) {
-                    spots.push((s.clone(), r.part));
+                    let its = Some((r.part, r.group));
+                    spots.push((s.clone(), group != its));
+                    group = its;
                 }
             }
         }
@@ -241,6 +244,7 @@ fn loading(page: &Page) -> Vec<Row> {
         line: Line::styled(format!("  {text}"), style),
         spot: None,
         part: Part::Questions,
+        group: 0,
         cursor: None,
         seen: None,
         heads: false,
@@ -251,6 +255,7 @@ fn loading(page: &Page) -> Vec<Row> {
 /// above it, and moves only as far as it has to.
 pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     let view = &page.view;
+    let jumped = view.jumped.take();
     let last = rows.len().saturating_sub(room);
     let its = |spot: &Spot| {
         let from = rows.iter().position(|r| r.spot.as_ref() == Some(spot))?;
@@ -268,6 +273,9 @@ pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     let anchor = view.anchor.borrow().clone();
     if let Some((_, y)) = anchor.filter(|(spot, _)| *spot == page.at) {
         top = (from as isize - y).max(0) as usize;
+    }
+    if jumped {
+        top = from.saturating_sub(room / 2);
     }
     if !view.loose.get() {
         let show = |top: &mut usize, from: usize, to: usize| {
@@ -290,7 +298,11 @@ pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
         // What is over it says what it is.
         let over = rows[..from].iter().rev().take(2);
         let over = over.take_while(|r| r.spot.is_none()).count();
-        let from = if from < top + over { from - over } else { from };
+        let tall = to - from + over > room;
+        let from = match tall || from < top + over {
+            true => from - over,
+            false => from,
+        };
         show(&mut top, from, to.max(from + 1));
     }
     let top = top.min(last);
@@ -524,7 +536,10 @@ impl Page {
             let s = data::on(app, read, Some(n))?;
             named(&s.info.session_id)
         };
+        let there = |k: &Key| self.rows.iter().any(|r| r.key == *k);
         match &self.at {
+            // Its row has left: nothing on the screen says where it would lead.
+            Spot::Question(k) if !matches!(k, Key::Change(_)) && !there(k) => None,
             Spot::Question(k)
             | Spot::Pictures(k)
             | Spot::All(k)

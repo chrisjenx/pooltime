@@ -682,6 +682,7 @@ impl Builder<'_> {
 
     /// The line that leads there.
     pub(super) fn leads_there(&mut self, picks: &str) {
+        self.begins();
         let spot = Spot::Decides;
         let mut line = self.sign(&spot, "▸", grey());
         let rules = self.read.whole.rules_of(None).count();
@@ -733,6 +734,7 @@ impl Builder<'_> {
     }
 
     fn area(&mut self, a: Area, open: bool) {
+        self.begins();
         let spot = Spot::Area(a);
         let l = &self.read.whole;
         let is = l.level(a);

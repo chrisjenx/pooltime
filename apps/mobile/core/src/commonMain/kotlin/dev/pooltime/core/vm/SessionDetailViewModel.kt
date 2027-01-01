@@ -111,6 +111,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -328,6 +329,8 @@ class SessionDetailViewModel(
             Built(items, rows, subs, md, backgroundWork(items), entries)
         }
         .flowOn(compute)
+        // Made once for all who read it.
+        .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
 
     val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, outbox.messages, repo.state, tick) { t, b, all, sessions, _ ->
         // Offline: what it was doing is not known now, so nothing runs and no card or chip is offered.
@@ -541,14 +544,24 @@ class SessionDetailViewModel(
         }
         for (i in cur.images) if (i.id !in present) removed[i.id] = Removed(i, null, expireLater(i.id))
         for (f in cur.files) if (f.id !in present) removed[f.id] = Removed(null, f, expireLater(f.id))
-        local.update {
+        val change: (SessionDetailUi) -> SessionDetailUi = {
             it.copy(
                 reply = text, selStart = selStart, selEnd = selEnd,
                 images = (it.images.filter { i -> i.id in present } + back.values.mapNotNull { r -> r.image }).sortedBy { i -> i.id },
                 files = (it.files.filter { f -> f.id in present } + back.values.mapNotNull { r -> r.file }).sortedBy { f -> f.id },
-                replyEdit = if (bump) it.replyEdit + 1 else it.replyEdit,
             )
         }
+        if (bump) edit(change) else local.update(change)
+    }
+
+    /**
+     * Change the reply from here, not by typing: the field takes it over. The suggestions were for the
+     * text as it was typed and go, so that none is put into a text it doesn't fit.
+     */
+    private fun edit(change: (SessionDetailUi) -> SessionDetailUi) {
+        trigger = null
+        lookup?.cancel()
+        local.update { change(it).copy(suggestions = emptyList(), replyEdit = it.replyEdit + 1) }
     }
 
     private fun expireLater(id: Int): Job = viewModelScope.launch {
@@ -682,7 +695,7 @@ class SessionDetailViewModel(
     /** A chip of an option Claude listed: it goes in the reply (on a line of its own after any text). */
     fun useChoice(choice: String) {
         val text = withChoice(local.value.reply, choice)
-        local.update { it.copy(reply = text, selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
+        edit { it.copy(reply = text, selStart = text.length, selEnd = text.length) }
         saveDraft()
     }
 
@@ -783,10 +796,10 @@ class SessionDetailViewModel(
         }.reversed()
         for (i in images) text = text.replace("\u0000${i.id}\u0000", imageToken(i.id))
         val typed = before.reply
-        local.update {
+        edit {
             it.copy(
                 reply = if (typed.isBlank()) text else "$text\n\n$typed", selStart = text.length, selEnd = text.length,
-                images = (it.images + images).sortedBy { i -> i.id }, replyEdit = it.replyEdit + 1,
+                images = (it.images + images).sortedBy { i -> i.id },
             )
         }
         // In the draft first, so it is on the disk all the time.
@@ -799,7 +812,7 @@ class SessionDetailViewModel(
                 // Sent, or written on, since.
                 if (local.value.reply != after) return@Undo
                 if (!keeping { outbox.putBack(kept) }) return@Undo
-                local.update { it.copy(reply = before.reply, selStart = before.selStart, selEnd = before.selEnd, images = before.images, files = before.files, replyEdit = it.replyEdit + 1) }
+                edit { it.copy(reply = before.reply, selStart = before.selStart, selEnd = before.selEnd, images = before.images, files = before.files) }
                 saveNow()
             },
         )
@@ -846,10 +859,10 @@ class SessionDetailViewModel(
      * was (in place of a selection), in line with the text, and the cursor goes after it.
      */
     fun addImage(ext: String, base64: String) {
-        local.update {
+        edit {
             val id = nextAttachmentId(it.images.map { i -> i.id }, it.files.map { f -> f.id }, setAside())
             val put = insertInline(it.reply, it.selStart, it.selEnd, imageToken(id))
-            it.copy(images = it.images + PastedImage(id, ext, base64), reply = put.text, selStart = put.cursor, selEnd = put.cursor, replyEdit = it.replyEdit + 1)
+            it.copy(images = it.images + PastedImage(id, ext, base64), reply = put.text, selStart = put.cursor, selEnd = put.cursor)
         }
         saveDraft()
     }
@@ -925,7 +938,7 @@ class SessionDetailViewModel(
         // One place at a time: it leaves the composer once it is kept, and is a bubble from then on.
         if (!keep(text, l.images)) return
         forgetAll()
-        local.update { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), files = emptyList(), replyEdit = it.replyEdit + 1) }
+        edit { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), files = emptyList()) }
         drafts.clear(draftKey)
     }
 
@@ -1000,7 +1013,7 @@ class SessionDetailViewModel(
     private val uploadComposer = object : UploadComposer {
         override fun add(name: String, mime: String, size: Long?): Int {
             val (put, id) = local.value.toDraft().withUpload(name, mime, size, after = setAside())
-            local.update { it.withDraft(put).copy(replyEdit = it.replyEdit + 1) }
+            edit { it.withDraft(put) }
             saveNow()
             return id
         }
@@ -1019,7 +1032,7 @@ class SessionDetailViewModel(
 
         override fun shared(s: dev.pooltime.core.Shared) {
             val put = local.value.toDraft().withShared(s, session = true, after = setAside())
-            local.update { it.withDraft(put).copy(replyEdit = it.replyEdit + 1) }
+            edit { it.withDraft(put) }
             saveNow()
         }
     }

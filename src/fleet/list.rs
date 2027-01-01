@@ -446,6 +446,16 @@ impl Question {
         self.answer.is_none() && self.settled_at.is_none()
     }
 
+    /// Whether it has an answer that the assistant hasn't read.
+    pub fn unread(&self) -> bool {
+        self.answer.is_some() && self.taken_at.is_none() && self.settled_at.is_none()
+    }
+
+    /// Whether the assistant has read its answer: there is nothing left to do for the owner.
+    pub fn taken(&self) -> bool {
+        self.answer.is_some() && self.taken_at.is_some() && self.settled_at.is_none()
+    }
+
     /// All of it that an answer is to: what it asks, and what a yes does. A view says with an answer
     /// that it showed just this.
     pub fn asks(&self) -> Value {
