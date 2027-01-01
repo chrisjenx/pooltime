@@ -47,9 +47,10 @@ against bro (needs `bun`; not part of CI). Without that copy, say in the PR that
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on Linux (arm64 and
-x86_64). macOS runs clippy, the docs check and the tests, for a pull request only some of them (next
-section).
+CI (`.github/workflows/ci.yml`) runs fmt and clippy on one Linux machine, and the tests and the docs check on Linux
+arm64 and x86_64, compiled once for each and run in two parts (`.github/workflows/tests.yml`). macOS runs the docs check and the tests, for a pull request only some of them (next
+section). `all checks` is the last job of a pull request and green only when every other job of that
+workflow did its part.
 
 ### macOS in CI
 
@@ -64,16 +65,21 @@ can find something:
 - Changes that can't matter on macOS (docs, the phone app, a release's version bump) run the Rust
   checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
   macOS too.
-- For a pull request, macOS leaves out the tests of parts that are the same on every system (the
+- **Linux compiles the macOS tests and Macs only run them** (`macos` in `ci.yml`, `.github/workflows/tests.yml`):
+  compiling takes 10 GB and GitHub's Macs have 7. The Rust compiler is the same; the C code of dependencies and the
+  linking go through `scripts/cross-macos/cc`. Clippy for macOS runs on Linux too. On `main`, `check (macos-latest)`
+  compiles and links on a Mac as well, as the release does, and runs the integration and doc tests with that. So look at
+  it after an update of a dependency with C code, or a call to a system function or framework that is new here.
+- For a pull request, macOS leaves out the doc tests and the tests of parts that are the same on every system (the
   view's screens, push and the API translation, among others); Linux runs them. The
-  list is `profile.ci-macos` in `.config/nextest.toml`. Clippy leaves out the test code there. On
-  `main`, macOS runs every test and lints everything, so what only macOS shows in those parts comes
-  up there, before the release.
-- On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
-  the newer one tests both. Before merging the release pull request, see that the macOS check of the
-  newest commit on `main` that has one is green (a release or docs commit has none), and that the
-  last daily compat run passed. If that newest one shows as cancelled, re-run it: an older commit's
-  re-run can take its place in the queue.
+  list is `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so what only macOS shows in
+  those parts comes up there, before the release.
+- On `main`, macOS jobs that still wait give way to a newer merge's, and show as cancelled;
+  the newer ones test both. Before merging the release pull request, see that `macos` (`macos / build` and both
+  `macos / run`) and `check (macos-latest)` are green on the newest commit on `main` that needed them, and that the last
+  daily compat run passed. Look further back only past a commit where `macos` itself is skipped (a release or docs
+  commit): where `macos / build` failed, its runs show as skipped too, and that is red. If that newest one's show as
+  cancelled, re-run them: an older commit's re-run can take their place in the queue.
 
 ### Review and merge
 
@@ -83,14 +89,14 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
 - **Start all reviews at once, beside CI, as soon as the finished work is pushed**: the code, security where needed,
   and the pictures ("UI changes", step 4), each by an agent of its own.
 - **Wait for all of them, then push all fixes together** and mark the pull request ready (at once if there is nothing
-  to fix). Each push starts CI anew, over 20 minutes for code.
+  to fix). Each push starts CI anew.
 - **Every push of fixes gets a second look, at only what changed since the last one**, beside the new CI run; for
   security too where the fixes touch that. Now push again only for what must not be merged as it is: a bug, a
   security or privacy problem, something untrue. The rest goes into an issue and holds nothing up.
 - **Merge as soon as checks and reviews are good** and the owner has looked where they must ("UI changes", step 5).
   If only checks are left, a background command may wait and merge: only the reviewed commit
   (`gh pr merge N --squash --match-head-commit <sha> --subject "<title> (#N)"`), and only when every expected check passed, none missing or
-  cancelled. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
+  cancelled: `all checks` of CI, and the other workflows' checks. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
 - Take `main` in only for a conflict or a change yours depends on.
 
 ### Leak check (this repository is public)
@@ -218,8 +224,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
     unit tests), never from a `bind("127.0.0.1:0")` that is closed: another test gets that one.
   - Wait for what happens, not for a time: a child that waits for a file the test writes, a poll
     until the state is there. Never assert that something took less than so many seconds.
-  - A test that needs a pipe to be seen closing runs in a process of its own
-    (`crate::test_support::alone`): on macOS another test's child can hold a copy of its end.
+  - A test that needs a pipe to be seen closing, or a port it closed to be free at once, runs in a
+    process of its own (`crate::test_support::alone`): another test's child can hold a copy of it.
   - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
   - Many cases that mostly wait run at once.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,

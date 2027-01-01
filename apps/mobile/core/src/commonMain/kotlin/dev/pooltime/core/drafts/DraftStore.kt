@@ -66,6 +66,9 @@ object DraftKeys {
 
     /** The ids of a session's permission prompts that an answer went out to whose end nobody knows, and which answer. */
     fun promptSent(sessionId: String) = "prompt-sent:$sessionId"
+
+    /** What was typed, answered and said on the assistants' lists and hasn't arrived. */
+    const val LISTS = "lists"
     const val NEW_SESSION = "new-session"
 }
 

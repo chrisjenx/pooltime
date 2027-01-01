@@ -720,7 +720,7 @@ and their signs are those of the set-up (#658).
 **Decided** (31 December, on pictures): the owner found a first version too long and approved the short one, if it is clear why it asks, what
 the script does, and that an automatic check has read it. Pictures 15 to 21 have these three. So scripts come to this
 screen only once #715 is out. **Proposed**, not asked: what a yes covers, a change in the 10 seconds, no reply, masked text, a yes when the check
-couldn't be made, and how steps and sessions look. Not built.
+couldn't be made, and how steps and sessions look.
 
 It is a change like the one above: same place, sign, frame, choices and way back. What differs is that there is something to read before a yes.
 
@@ -758,17 +758,17 @@ It is a change like the one above: same place, sign, frame, choices and way back
 - **How work gets done here** is one more line at the end of the page (on the phone in the menu): each step, what passes it, since when, whether
   its script runs, and the way to take it back. Only the owner can: a session's word is enough again then, also after a second script.
 
-**What the server lacks for it** (31 December):
+**Built** in the view (31 December): scripts, stages, and *How work gets done here* ([beside the pictures](assets/assistant-page/built/)). What the server lacked for it is there: a script's
+change names its step, one yes is to both, taking it back takes the check from the step, a change says who wrote it and which one it follows, and "don't suggest it again" holds for any script for that step
+until the owner asks. Different from the pictures:
 
-- A script's change names no step. Today the script needs one yes and the step that uses it another. It has to be one change, applied together.
-- Taking a script back leaves its step waiting for another one. It has to take the check from the step in the same press.
-- A change doesn't say which session wrote it, and has no place for the result of the check.
-- A script that changed is a new change beside the old one, or after it was withdrawn. The new one has to name the one it follows.
-- "Don't suggest it again" holds only for the very same text or steps. It has to hold for any script for that step, and for steps with the same
-  names, until the owner asks for one.
-- Sessions to take on are no kind of change yet.
+- No past examples, only who wrote it: nothing may run a script before the yes, so nobody knows what it would have said.
+- The text of a doubt is one of pooltime's own sentences with the numbers of the lines, as the check gives no other.
+- A script that looks as if a credential is in it never gets to the page: the server refuses it.
+- One script is for one step, and none takes the place of a check of pooltime's own.
+- *How work gets done here* says what a script last said of a request that waits, in place of when it last ran.
 
-Until a yes does what its frame says, the page doesn't offer it.
+**Not built:** the phone (#662), sessions to take on as a change, and schedules (#663).
 
 Checked twice by somebody who had never seen such a script. What that changed: nothing said who vouches for it, "read" claimed more than anybody
 can know, and a line that deletes could hide among the unchanged ones.

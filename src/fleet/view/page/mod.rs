@@ -16,6 +16,7 @@ mod levels;
 mod message;
 mod pictures;
 mod rows;
+mod script;
 mod setup;
 #[cfg(test)]
 pub(super) mod tests;
@@ -126,6 +127,8 @@ pub enum Fold {
     More(Area),
     /// What isn't to be suggested again.
     Never,
+    /// Who wrote a script that wants a yes.
+    Wrote,
     Waits,
     NotStarted,
     Done,
@@ -169,6 +172,15 @@ pub enum Spot {
     UndoYes(u64),
     UndoNo(u64),
     Again(u64, Area),
+    /// Of a change about a script: all of the script, who wrote it, and what took its place.
+    Script(u64),
+    Wrote(u64),
+    New(u64),
+    /// The way to how work gets done here, and there a step with a script: to read or to take back.
+    Ways,
+    Way(String),
+    ReadWay(String),
+    EndWay(String),
     /// The way to all that it decides.
     Decides,
     Area(Area),
@@ -194,11 +206,13 @@ enum Open {
     Rule(u64),
 }
 
-/// The page behind "What it decides".
+/// The page behind "What it decides", or behind "How work gets done here".
 #[derive(Debug)]
 struct Behind {
-    /// The area that is open there.
+    ways: bool,
+    /// The area that is open there, or the step.
     area: Option<Area>,
+    step: Option<String>,
     /// What was open on the page before, and how far that was scrolled.
     open: Option<Open>,
     top: usize,
@@ -387,7 +401,8 @@ struct Page {
     rows: Vec<Row>,
     /// The changes that waited while it was open: one that is over stays too.
     changes: Vec<u64>,
-    /// "What it decides" is shown in its place.
+    scripts: script::Scripts,
+    /// "What it decides" is shown in its place, or how work gets done.
     behind: Option<Behind>,
     /// The level that the open levels were shown from.
     level_was: Level,
@@ -440,6 +455,8 @@ struct View {
     /// Which rows of the open change were in view, of how many at which width, and whether all were.
     read: RefCell<((u16, usize), BTreeSet<usize>)>,
     read_all: Cell<bool>,
+    /// The open change, with all that a yes is to, as it was last drawn.
+    drawn: RefCell<Option<(u64, serde_json::Value)>>,
     /// A row of it had no room for all that it says.
     cut: Cell<bool>,
 }
@@ -468,6 +485,7 @@ impl Page {
             moved: None,
             rows: Vec::new(),
             changes: Vec::new(),
+            scripts: script::Scripts::default(),
             behind: None,
             level_was: Level::Ask,
             undoing: None,
@@ -971,6 +989,10 @@ impl App {
         let Some(p) = &mut self.lists.page else {
             return;
         };
+        if let Key::Change(n) = &key {
+            p.scripts.was_opened(*n);
+        }
+        p.unfolded.remove(&Fold::Wrote);
         p.at = first;
         p.open = Some(Open::Question(key));
         p.came_up = Some(now);
@@ -979,6 +1001,8 @@ impl App {
         p.view.loose.set(false);
         p.view.read.replace(Default::default());
         p.view.read_all.set(false);
+        p.view.drawn.replace(None);
+        p.scripts.no_yes.set(None);
         self.ask_sync();
         self.dialogs_sync();
         let p = self.lists.page.as_mut().expect("it is open");
@@ -992,6 +1016,11 @@ impl App {
         let p = self.lists.page.as_mut().expect("it is open");
         if let (true, Spot::Question(k)) = (long && height > 0, &p.at) {
             p.at = Spot::All(k.clone());
+        }
+        if let (Some(script::NoYes::Unseen), Spot::Question(Key::Change(n))) =
+            (p.scripts.no_yes.get(), &p.at)
+        {
+            p.at = Spot::Script(*n);
         }
     }
 
@@ -1028,7 +1057,12 @@ impl App {
             Key::Asked(n) => {
                 self.question(*n).is_some_and(|q| q.open()) && self.held(key).is_none()
             }
-            Key::Change(n) => self.change(*n).is_some_and(|c| c.open()) && self.held(key).is_none(),
+            // One that another took the place of waits as that.
+            Key::Change(n) => {
+                let open = self.change(*n).is_some_and(|c| c.open());
+                let next = || self.page_read().and_then(|r| script::successor(r, *n));
+                (open || next().is_some()) && self.held(key).is_none()
+            }
             _ => self.session_waits(key),
         }
     }
@@ -1169,7 +1203,13 @@ impl App {
         };
         // It is open again, and what the owner wrote is still there.
         let h = self.lists.held.remove(i);
-        let text = format!("Your answer was not taken: {why}.");
+        let text = match h.is_yes() {
+            true => format!("Not approved: {why}."),
+            false => format!("Your answer was not taken: {why}."),
+        };
+        if h.is_yes() {
+            self.yes_refused(&s.list, &s.key, &h.shown);
+        }
         let words = self.words_of(&s.list);
         if let Some(w) = h.words.or(h.draft) {
             put_back(words.own.entry(h.key).or_default(), &w);

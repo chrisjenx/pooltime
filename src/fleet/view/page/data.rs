@@ -14,8 +14,9 @@ use super::{Key, Row};
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Area, Decision, Level};
 use crate::fleet::list::setup::Looked;
+pub use crate::fleet::list::stands::Place;
 use crate::fleet::list::work::number;
-use crate::fleet::list::{About, Group, Request, Running, Source, Whole};
+use crate::fleet::list::{About, Request, Running, Source, Whole};
 use crate::fleet::proto::{FleetSession, SessionState};
 
 /// A list, without what is on it.
@@ -66,6 +67,8 @@ pub struct Read {
     /// The levels that the server offers for each area, with what the assistant does at each, in a
     /// sentence and in a few words. None from a server that knows no levels.
     pub offered: BTreeMap<Area, Vec<Offered>>,
+    /// The machines that would run its scripts now.
+    pub runs_on: Vec<String>,
     /// What else holds in an area at every level, where there is something to say.
     pub notes: BTreeMap<Area, String>,
     /// How far its set-up is, for one that was set up.
@@ -158,6 +161,7 @@ impl Read {
             // An older server says nothing of them.
             closed: Vec::deserialize(&v["closed"]).unwrap_or_default(),
             offered: offered(&v["areas"]).ok_or_else(newer)?,
+            runs_on: Vec::deserialize(&v["runs_on"]).unwrap_or_default(),
             notes: notes(&v["areas"]),
             setup: super::setup::How::of(&v["setup"]),
             reads_since: v["setup"]["started_at"].as_u64(),
@@ -340,122 +344,20 @@ pub fn alive(app: &App, id: &str) -> bool {
     session(app, id).is_some_and(|s| !s.info.finished() && s.info.state != SessionState::Failed)
 }
 
-/// Where a request stands on the page.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Place {
-    /// It should move, and nothing moves it.
-    Still,
-    /// A stage of the project's.
-    Stage(String),
-    /// No stage says where it is.
-    InWork,
-    /// Everything passed.
-    Closing,
-    Waits,
-    NotStarted,
-    Done,
-    /// The assistant came across it by itself, and nobody is on it.
-    Found,
-}
-
-impl Place {
-    /// Whether it is counted as in work.
-    pub fn in_work(&self) -> bool {
-        use Place::*;
-        matches!(self, Still | Stage(_) | InWork | Closing)
-    }
-}
-
 /// Where request `n` stands.
 pub fn place(app: &App, read: &Read, n: u64, now: u64) -> Place {
-    let l = &read.whole;
-    let r = &l.requests[&n];
-    if r.closed_at.is_some() {
-        return Place::Done;
-    }
-    let parts: Vec<(u64, &Request)> = (l.requests.iter())
-        .filter(|(_, p)| p.parent == Some(n) && p.closed_at.is_none())
-        .map(|(p, r)| (*p, r))
-        .collect();
-    let its: Vec<u64> = parts.iter().map(|(p, _)| *p).chain([n]).collect();
-    let asked = |n: &u64| l.asked_about(*n).iter().any(|(_, q)| q.open());
-    let who = parts.iter().flat_map(|(_, p)| &p.who).chain(&r.who);
-    let mut who = who.filter_map(|w| session(app, &w.id));
-    if its.iter().any(asked) || who.any(asks) {
-        return Place::Waits;
-    }
-    let stage = l.stage(n);
-    let begun = |r: &Request| r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
-    let begun = begun(r) || l.parts(n).iter().any(|p| begun(p));
-    let waiting = match stage {
-        Some(s) => s.group == Group::Waiting,
-        None => l.about.stages.is_empty() && !begun,
-    };
-    if waiting {
-        return match r.own {
-            Some(_) => Place::Found,
-            None => Place::NotStarted,
-        };
-    }
-    if stage.is_none() && !l.about.stages.is_empty() {
-        return Place::Closing;
-    }
-    let due = |n: &u64| l.due(*n, now, |id| alive(app, id)).is_some();
-    // Somebody on it, or on a part of it, moves all of it.
-    let moves = its.iter().any(|m| {
-        let r = &l.requests[m];
-        r.who.iter().any(|w| alive(app, &w.id))
-    });
-    let still = !moves && its.iter().any(due);
-    match stage {
-        _ if still => Place::Still,
-        Some(s) => Place::Stage(s.name.clone()),
-        None => Place::InWork,
-    }
+    let waits = |id: &str| session(app, id).is_some_and(asks);
+    read.whole.place(n, now, |id| alive(app, id), waits)
 }
 
 /// What happens with a request, in a line: what its assistant says, or what is known without it.
 pub fn line(app: &App, read: &Read, n: u64, place: &Place) -> String {
-    let l = &read.whole;
-    let r = &l.requests[&n];
-    let said = plain(&r.line);
-    let next = r.next.as_ref().map(|n| plain(&n.what));
-    let parts = l.parts(n);
-    let done = parts.iter().filter(|p| p.closed_at.is_some()).count();
-    let counted = (!parts.is_empty()).then(|| format!("{done} of {} parts done", parts.len()));
-    match place {
-        Place::Done => {
-            let note = r.note.as_deref().map(plain).unwrap_or_default();
-            match r.dropped {
-                true => format!("dropped: {note}"),
-                false => note,
-            }
-        }
-        Place::NotStarted | Place::Found => next
-            .or_else(|| Some(said).filter(|s| !s.is_empty()))
-            .or_else(|| r.own.as_deref().map(plain))
-            .unwrap_or_default(),
-        Place::Still => {
-            let ended = !r.who.is_empty() && !r.who.iter().any(|w| alive(app, &w.id));
-            let what = next.or_else(|| Some(said).filter(|s| !s.is_empty()));
-            match (ended, what) {
-                (true, Some(w)) => format!("its session ended · {w}"),
-                (true, None) => "its session ended".into(),
-                (false, Some(w)) => w,
-                (false, None) => "nobody is on it".into(),
-            }
-        }
-        _ if !said.is_empty() => said,
-        _ => next.or(counted).unwrap_or_else(|| match r.who.first() {
-            Some(_) => "started".into(),
-            None => String::new(),
-        }),
-    }
+    read.whole.says(n, place, |id| alive(app, id))
 }
 
 /// Since when it is so.
 pub fn since(r: &Request) -> u64 {
-    r.closed_at.or(r.line_at).unwrap_or(r.asked_at)
+    r.stands_since()
 }
 
 /// What was decided without the owner since `since`, in `area` or all, the newest first.

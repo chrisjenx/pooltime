@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.90.0](https://github.com/chrisjenx/pooltime/compare/v1.89.0...v1.90.0) (2027-01-01)
+
+
+### Features
+
+* **app:** the app reads the assistants' lists, and answers wait for the connection ([#758](https://github.com/chrisjenx/pooltime/issues/758)) ([4f16d66](https://github.com/chrisjenx/pooltime/commit/4f16d6655d2e2f4a200ad715ef61662de6f83c4d))
+* **view:** one command starts the assistant of a list that was taken over ([#745](https://github.com/chrisjenx/pooltime/issues/745)) ([49efacf](https://github.com/chrisjenx/pooltime/commit/49efacfbb98ab24bb47e8f6c499da066a9066acc))
+
+## [1.89.0](https://github.com/chrisjenx/pooltime/compare/v1.88.0...v1.89.0) (2027-01-01)
+
+
+### Features
+
+* **app:** an answer to what a session asked in its text goes straight to it, as its owner's own ([#725](https://github.com/chrisjenx/pooltime/issues/725)) ([705e588](https://github.com/chrisjenx/pooltime/commit/705e5880b39da7450495f1f57b404e782766deeb))
+* **app:** each release carries the phone app, signed with its own key ([#739](https://github.com/chrisjenx/pooltime/issues/739)) ([49a3c70](https://github.com/chrisjenx/pooltime/commit/49a3c7059aa0e63b5dbf200430f4c8facd14e134))
+* **app:** the app offers its own updates, and installs them on a tap ([#741](https://github.com/chrisjenx/pooltime/issues/741)) ([c04fe38](https://github.com/chrisjenx/pooltime/commit/c04fe382d1c4406b8bed0cda15e8da122af3bb9b))
+* **fleet:** a script that an assistant proposes is checked before its owner is asked ([#730](https://github.com/chrisjenx/pooltime/issues/730)) ([a468596](https://github.com/chrisjenx/pooltime/commit/a4685962f23a4902ca159070b0d8c530af1af6d2))
+* **fleet:** sessions ask questions that can be answered from what stands in them ([#729](https://github.com/chrisjenx/pooltime/issues/729)) ([0662ee7](https://github.com/chrisjenx/pooltime/commit/0662ee7c056a425f8f1dca49761b729daa345f97))
+* **fleet:** the fleet server hands phones the app of its own release ([#740](https://github.com/chrisjenx/pooltime/issues/740)) ([67294a7](https://github.com/chrisjenx/pooltime/commit/67294a754bce466cd14ad13d34034712b044a15a))
+* **view:** a machine that is slow to respond says so, and why ([#722](https://github.com/chrisjenx/pooltime/issues/722)) ([f9a65d1](https://github.com/chrisjenx/pooltime/commit/f9a65d1ca431e7f4686261ef22ceb63c846f9aed))
+* **view:** a question is answered on its page in the browser, with pasted pictures ([#736](https://github.com/chrisjenx/pooltime/issues/736)) ([b4d1e2c](https://github.com/chrisjenx/pooltime/commit/b4d1e2c9a1edeeb1c1108512232a410b95d75059))
+* **view:** a session's question on an assistant's page has the message that belongs to it ([#727](https://github.com/chrisjenx/pooltime/issues/727)) ([e338fee](https://github.com/chrisjenx/pooltime/commit/e338fee8278655059f20cc318a10f924f97fba58))
+* **view:** an assistant's set-up is read, changed and approved in the terminal ([#737](https://github.com/chrisjenx/pooltime/issues/737)) ([487c419](https://github.com/chrisjenx/pooltime/commit/487c419021a065bd3956214ad641e76588cc4c2b))
+* **view:** how much an assistant decides is seen and set on its page ([#726](https://github.com/chrisjenx/pooltime/issues/726)) ([618b3a8](https://github.com/chrisjenx/pooltime/commit/618b3a8ec2c2ba5a57f46cf8c961b551e415e5bd))
+* **view:** other sessions' questions and permission prompts are answered on an assistant's page ([#691](https://github.com/chrisjenx/pooltime/issues/691)) ([7d48a75](https://github.com/chrisjenx/pooltime/commit/7d48a75275de42397e1f47d7be752dbcbbb97983))
+* **view:** the owner says yes or no to a script their assistant proposes ([#738](https://github.com/chrisjenx/pooltime/issues/738)) ([db6fd62](https://github.com/chrisjenx/pooltime/commit/db6fd62ab19b452fb34852ee031b9a5d363deb3d))
+
+
+### Bug Fixes
+
+* **cli:** a remote pool whose name doesn't resolve says which setting and why ([#746](https://github.com/chrisjenx/pooltime/issues/746)) ([0e8d711](https://github.com/chrisjenx/pooltime/commit/0e8d711088cbcf434827de2b34e9d855858d781d))
+* **fleet:** a finished move no longer goes back a step when the agent starts again ([#750](https://github.com/chrisjenx/pooltime/issues/750)) ([7e2fff6](https://github.com/chrisjenx/pooltime/commit/7e2fff601aeee80e38a4c8665db22559e5e2c172))
+* **fleet:** a session put to sleep while its command ran on goes on once that is over ([#724](https://github.com/chrisjenx/pooltime/issues/724)) ([5402c1f](https://github.com/chrisjenx/pooltime/commit/5402c1fd3187c5510c54d7431ec552366b973d21))
+
 ## [1.88.0](https://github.com/chrisjenx/pooltime/compare/v1.87.0...v1.88.0) (2026-12-31)
 
 

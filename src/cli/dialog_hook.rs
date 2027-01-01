@@ -1280,6 +1280,8 @@ mod tests {
             c.env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap());
             c.arg("-C").arg(dir);
             c.args(["-c", "user.name=T", "-c", "user.email=user@example.com"]);
+            // What `scripts/test-runner.sh` says of it went with the rest above.
+            c.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
             assert!(c.args(args).output().unwrap().status.success(), "{args:?}");
         };
         let root = tempfile::tempdir().unwrap();

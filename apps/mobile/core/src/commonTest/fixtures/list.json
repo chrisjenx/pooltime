@@ -1,0 +1,258 @@
+{
+  "id": "l1",
+  "profile": "claude",
+  "project": "example/shop",
+  "machine": "mini-1",
+  "rev": 7,
+  "made_at": 1796073776760,
+  "about": {
+    "title": "shop",
+    "assistant": "a1",
+    "running": "on",
+    "stages": [
+      {
+        "name": "not started",
+        "group": "waiting"
+      },
+      {
+        "name": "building",
+        "group": "moving"
+      },
+      {
+        "name": "in review",
+        "group": "moving"
+      },
+      {
+        "name": "live",
+        "group": "done"
+      }
+    ]
+  },
+  "questions": {
+    "Q1": {
+      "text": "Which line for the empty cart?",
+      "options": [
+        {
+          "label": "Nothing here yet",
+          "text": "Short."
+        },
+        {
+          "label": "Your cart is empty"
+        }
+      ],
+      "pick": 1,
+      "why": "You like it short.",
+      "detail": "Today it says nothing.",
+      "pictures": [
+        {
+          "path": "/home/user/shop/1.png",
+          "caption": "Today",
+          "session": "s1"
+        }
+      ],
+      "kind": "wording",
+      "request": 6,
+      "areas": {
+        "look": "all"
+      },
+      "at": 1796073778760,
+      "open": true,
+      "answered": null
+    },
+    "Q2": {
+      "text": "Delete the 340 test orders?",
+      "options": [
+        {
+          "label": "Delete them for good"
+        },
+        {
+          "label": "No"
+        }
+      ],
+      "run": {
+        "text": "shop orders",
+        "on": "mini-1"
+      },
+      "kind": "data",
+      "for_good": true,
+      "at": 1796073777760,
+      "open": true,
+      "answered": null
+    },
+    "Q3": {
+      "text": "Old one",
+      "kind": "look",
+      "at": 1796073776760,
+      "settled_at": 1796073776760,
+      "open": false,
+      "answered": null
+    }
+  },
+  "messages": {},
+  "requests": {
+    "R1": {
+      "title": "Address step",
+      "words": "Ask for the address first",
+      "asked_at": 1796073776760,
+      "who": [
+        {
+          "id": "s1",
+          "name": "Shop: address"
+        }
+      ],
+      "links": [
+        "https://github.com/example/shop/pull/12"
+      ],
+      "line": "2nd review, one remark left",
+      "line_at": 1796073777760,
+      "passed": {
+        "building": {
+          "by": "session",
+          "proof": "it says so",
+          "at": 1796073776760
+        },
+        "not started": {
+          "by": "session",
+          "proof": "it says so",
+          "at": 1796073776760
+        }
+      },
+      "stage": {
+        "name": "in review",
+        "group": "moving"
+      },
+      "stands": {
+        "at": "stage",
+        "line": "2nd review, one remark left",
+        "since": 1796073777760,
+        "stage": "in review"
+      }
+    },
+    "R2": {
+      "title": "Coupons can be combined",
+      "words": "Let people use two coupons",
+      "asked_at": 1796073776760,
+      "who": [
+        {
+          "id": "s1",
+          "name": "Shop: address"
+        }
+      ],
+      "passed": {
+        "not started": {
+          "by": "session",
+          "proof": "it says so",
+          "at": 1796073776760
+        }
+      },
+      "stage": {
+        "name": "building",
+        "group": "moving"
+      },
+      "stands": {
+        "at": "stage",
+        "line": "1 of 1 parts done",
+        "since": 1796073776760,
+        "stage": "building"
+      }
+    },
+    "R3": {
+      "title": "One of its parts",
+      "words": "w",
+      "asked_at": 1796073776760,
+      "parent": 2,
+      "closed_at": 1796073776760,
+      "stage": null,
+      "stands": {
+        "at": "done",
+        "line": "",
+        "since": 1796073776760
+      }
+    },
+    "R4": {
+      "title": "Search by colour",
+      "words": "Search by colour too",
+      "asked_at": 1796073776760,
+      "who": [
+        {
+          "id": "gone",
+          "name": "Shop: search"
+        }
+      ],
+      "passed": {
+        "not started": {
+          "by": "session",
+          "proof": "it says so",
+          "at": 1796073776760
+        }
+      },
+      "stage": {
+        "name": "building",
+        "group": "moving"
+      },
+      "stands": {
+        "at": "still",
+        "line": "its session ended",
+        "since": 1796073776760
+      }
+    },
+    "R5": {
+      "title": "Gift wrapping",
+      "words": "Offer gift wrapping",
+      "asked_at": 1796073776760,
+      "stage": {
+        "name": "not started",
+        "group": "waiting"
+      },
+      "stands": {
+        "at": "not_started",
+        "line": "",
+        "since": 1796073776760
+      }
+    },
+    "R6": {
+      "title": "Empty cart",
+      "words": "Say something nice there",
+      "asked_at": 1796073776760,
+      "who": [
+        {
+          "id": "s1",
+          "name": "Shop: address"
+        }
+      ],
+      "passed": {
+        "not started": {
+          "by": "session",
+          "proof": "it says so",
+          "at": 1796073776760
+        }
+      },
+      "stage": {
+        "name": "building",
+        "group": "moving"
+      },
+      "stands": {
+        "at": "waits",
+        "line": "started",
+        "since": 1796073776760
+      }
+    },
+    "R7": {
+      "title": "Postcode check",
+      "words": "Check the postcode",
+      "asked_at": 1796073776760,
+      "closed_at": 1796073776765,
+      "note": "it is out",
+      "stage": null,
+      "stands": {
+        "at": "done",
+        "line": "it is out",
+        "since": 1796073776765
+      }
+    }
+  },
+  "changes": {},
+  "rules": {},
+  "decisions": {},
+  "now": 1796073836760
+}

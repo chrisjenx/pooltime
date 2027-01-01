@@ -2483,11 +2483,12 @@ pub(crate) fn cut(one: String, max: usize) -> String {
     format!("{}…", head.trim_end_matches([' ', ',', ';', ':', '.', '…']))
 }
 
-/// Whether `c` shows nothing itself.
+/// Whether `c` shows nothing itself, or only a blank that isn't a space.
 pub(crate) fn hides(c: char) -> bool {
     matches!(c,
         '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
         | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
         | '\u{E0000}'..='\u{E01EF}')
 }
 

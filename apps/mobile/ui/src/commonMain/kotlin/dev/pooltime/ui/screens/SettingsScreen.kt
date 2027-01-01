@@ -1,5 +1,7 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.components.AppVersionLine
+import dev.pooltime.ui.components.rememberAppUpdate
 import dev.pooltime.ui.components.scaffoldTopAndSides
 import dev.pooltime.ui.theme.Spacing
 import androidx.compose.ui.text.style.TextOverflow
@@ -171,7 +173,7 @@ fun SettingsScreen(
                 Text("Leave this fleet", color = MaterialTheme.colorScheme.error)
             }
             Gap(24)
-            Text("pooltime ${dev.pooltime.ui.platform.appVersion()}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            AppVersionLine(rememberAppUpdate(dev.pooltime.ui.platform.rememberAppInstaller()))
         }
     }
     if (confirmLeave) {

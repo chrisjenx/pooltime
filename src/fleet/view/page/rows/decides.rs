@@ -7,10 +7,10 @@ use unicode_width::UnicodeWidthStr;
 
 use super::super::super::model::{age, plain, wrap};
 use super::super::super::news::cut;
-use super::super::super::ui::{grey, AMBER};
+use super::super::super::ui::{grey, AMBER, RED};
 use super::super::levels::{self, Went};
-use super::super::{data, Fold, Held, HeldState, Key, Open, Spot};
-use super::{bold, ends, fit, green, on_day, width, Builder, Part, LOW, NARROW};
+use super::super::{data, script, Fold, Held, HeldState, Key, Open, Spot};
+use super::{bold, ends, fit, green, on_day, scripts, width, Builder, Part, LOW, NARROW};
 use crate::fleet::list::levels::{Area, Change, Decision, Level, Moved, Mover, Said, What, MONTH};
 
 /// The columns of a level's name with its sign, and of an area's.
@@ -18,6 +18,11 @@ pub(super) const LEVEL: usize = 20;
 pub(super) const AREA: usize = 17;
 /// The rows of an area's decisions before the rest is one line.
 const LATEST: usize = 2;
+
+/// What can't be chosen yet.
+fn faint() -> Style {
+    Style::new().fg(super::DARK_GREY)
+}
 
 fn white() -> Style {
     Style::new().fg(Color::White)
@@ -43,8 +48,18 @@ pub(super) fn fill(mut spans: Vec<Span<'static>>, to: usize) -> Vec<Span<'static
 fn name(c: &Change) -> String {
     match &c.what {
         What::Rule { area, .. } => format!("{}, a new rule", area.name()),
-        _ => c.area().map_or("", Area::name).to_owned(),
+        What::Level { area, .. } => area.name().to_owned(),
+        What::Stages { .. } | What::Check { .. } => scripts::name(c),
     }
+}
+
+/// The same with what it is a part of.
+fn title(c: &Change) -> String {
+    let of = match &c.what {
+        What::Level { .. } | What::Rule { .. } => "What it decides",
+        What::Stages { .. } | What::Check { .. } => "How work gets done",
+    };
+    format!("{of}: {}", name(c))
 }
 
 impl Builder<'_> {
@@ -87,7 +102,7 @@ impl Builder<'_> {
         // Where there is little room, both levels say what it is about.
         let title = match self.width < NARROW {
             true => name(c),
-            false => format!("What it decides: {}", name(c)),
+            false => title(c),
         };
         left.push(Span::styled(title, self.style(&spot, Style::new())));
         left.push(Span::raw("   "));
@@ -100,7 +115,9 @@ impl Builder<'_> {
             What::Rule { text, .. } => left.push(Span::styled(plain(text), grey())),
             What::Stages { .. } | What::Check { .. } => {}
         }
-        let line = ends(left, self.who("", Some(c.at)), self.width);
+        let who = c.by.as_ref().map(|w| self.read.short(&w.name));
+        let who = self.who(&who.unwrap_or_default(), Some(c.at));
+        let line = ends(left, who, self.width);
         self.push(line, Some(spot));
     }
 
@@ -158,26 +175,69 @@ impl Builder<'_> {
     }
 
     fn framed_change(&mut self, key: &Key, c: &Change) {
+        self.page.scripts.no_yes.set(None);
+        match c.what {
+            What::Check { .. } => self.framed_script(key, c),
+            _ => self.framed_as(key, c, true),
+        }
+    }
+
+    /// The frame; `whole`: with all of the script in it, if it is about one.
+    pub(super) fn framed_as(&mut self, key: &Key, c: &Change, whole: bool) {
         let head = Spot::Question(key.clone());
-        let title = format!("What it decides: {}", name(c));
-        let title = vec![Span::styled(title, bold())];
+        let title = vec![Span::styled(title(c), bold())];
         let amber = Style::new().fg(AMBER);
+        let choices = self.offers(c);
+        let deletes = match script::text_of(c) {
+            Some(s) => crate::fleet::list::reading::deletes(s).len(),
+            None => 0,
+        };
         let cut = self.framed(title, &head, amber, |b| {
-            b.says(c, &head);
+            let no_yes = match &c.what {
+                What::Check { .. } => b.script(c, &head, whole),
+                What::Stages { .. } => {
+                    b.other_stages(c, &head);
+                    None
+                }
+                What::Level { .. } | What::Rule { .. } => {
+                    b.says(c, &head);
+                    None
+                }
+            };
+            b.page.scripts.no_yes.set(no_yes);
             // What has no room is gone through with ↓, a window at a time.
             let long = b.out.len() + 3 + levels::SAYS.len() + 1 > b.room;
             let step = b.room.saturating_sub(2).max(1);
             for (i, r) in b.out.iter_mut().enumerate().filter(|_| long) {
-                if i >= step {
+                // What can be opened stays that.
+                if i >= step && r.spot.as_ref().is_none_or(|s| *s == head) {
                     r.spot = Some(Spot::Read(key.clone(), i / step));
                 }
             }
             b.gap();
-            for (i, says) in levels::SAYS.iter().enumerate() {
+            for (i, says) in choices.iter().enumerate() {
                 let spot = Spot::Choice(key.clone(), i + 1);
+                let no = no_yes.filter(|_| i == 0);
                 let style = b.style(&spot, Style::new());
+                let style = if no.is_some() {
+                    b.style(&spot, faint())
+                } else {
+                    style
+                };
                 let text = Span::styled(format!("{} {says}", i + 1), style);
-                b.push(vec![b.lead(&spot, 0, 2), text], Some(spot));
+                let mut line = vec![b.lead(&spot, 0, 2), text];
+                match no {
+                    Some(why) => {
+                        line.push(Span::styled(format!("   {}", why.says()), grey()));
+                    }
+                    None if i == 0 && deletes > 0 => {
+                        let of = if deletes == 1 { "" } else { "s" };
+                        let with = format!(", with the {deletes} delete{of}");
+                        line.push(Span::styled(with, Style::new().fg(RED)));
+                    }
+                    None => {}
+                }
+                b.push(Line::from(fit(line, b.width)), Some(spot));
             }
             let n = levels::SAYS.len() + 1;
             let spot = Spot::Choice(key.clone(), n);
@@ -322,10 +382,7 @@ impl Builder<'_> {
     fn changed(&mut self, n: u64, c: &Change, held: Option<&Held>) {
         let head = Spot::Question(Key::Change(n));
         let title = match held {
-            Some(_) => vec![Span::styled(
-                format!("What it decides: {}", name(c)),
-                bold(),
-            )],
+            Some(_) => vec![Span::styled(title(c), bold())],
             None => vec![
                 Span::styled("✓ ", green()),
                 Span::styled(format!("Changed: {}", name(c)), bold()),
@@ -360,7 +417,22 @@ impl Builder<'_> {
                 (*to, plain(then), format!("{}{brief}", from.name()))
             }
             What::Rule { level, text, .. } => (*level, plain(text), "without this rule".to_owned()),
-            What::Stages { .. } | What::Check { .. } => return,
+            What::Stages { .. } | What::Check { .. } => {
+                let (first, rest) = when.split_at(1);
+                let when = format!("{}{rest}", first.to_uppercase());
+                let says = self.holds_now(c, &when);
+                let back = self.back(c, held.is_some());
+                let can = held.is_none() || self.app.can_change(&Key::Change(n));
+                self.framed(title, &head, grey(), |b| {
+                    for t in &says {
+                        b.text(t, 0, Style::new(), Some(head.clone()));
+                    }
+                    if can {
+                        b.take_back(n, &back);
+                    }
+                });
+                return;
+            }
         };
         let can = held.is_none() || self.app.can_change(&Key::Change(n));
         self.framed(title, &head, grey(), |b| {
@@ -368,30 +440,35 @@ impl Builder<'_> {
             b.push(line, Some(head.clone()));
             b.text(&text, 0, Style::new(), Some(head.clone()));
             if can {
-                b.gap();
-                let spot = Spot::Back(n);
-                let text = format!("Take it back: {back}");
-                let text = Span::styled(text, b.style(&spot, Style::new()));
-                b.push(vec![b.lead(&spot, 0, 2), text], Some(spot));
+                b.take_back(n, &back);
             }
         });
+    }
+
+    fn take_back(&mut self, n: u64, back: &str) {
+        self.gap();
+        let spot = Spot::Back(n);
+        let text = format!("Take it back: {back}");
+        let text = Span::styled(text, self.style(&spot, Style::new()));
+        self.push(vec![self.lead(&spot, 0, 2), text], Some(spot));
     }
 
     /// One that brings nothing, or no longer does, in a row.
     fn no_change(&mut self, key: &Key, c: &Change, held: Option<&Held>) {
         let spot = Spot::Question(key.clone());
         let Key::Change(n) = key else { return };
-        let title = format!("What it decides: {}", name(c));
+        let title = title(c);
+        let choices = self.offers(c);
         let own = |m: u64| Some(plain(&self.read.whole.messages.get(&m)?.text));
         let answer = match (held, &c.verdict) {
             (Some(h), _) => h.words.as_deref().map(plain).or_else(|| {
-                let says = levels::SAYS.get(h.picked?.checked_sub(1)?)?;
-                Some((*says).to_owned())
+                let says = choices.get(h.picked?.checked_sub(1)?)?;
+                Some(says.clone())
             }),
             (None, Some(v)) => match v.said {
                 Said::Yes => None,
-                Said::No => Some(levels::SAYS[1].into()),
-                Said::Never => Some(levels::SAYS[2].into()),
+                Said::No => Some(choices[1].clone()),
+                Said::Never => Some(choices[2].clone()),
                 Said::Words => v.message.and_then(own),
             },
             (None, None) => None,
@@ -627,7 +704,7 @@ impl Builder<'_> {
             .map(|(_, c)| match &c.what {
                 What::Level { area, to, .. } => format!("{}: {}", area.name(), to.name()),
                 What::Rule { area, text, .. } => format!("{}: {}", area.name(), plain(text)),
-                _ => String::new(),
+                What::Stages { .. } | What::Check { .. } => name(c),
             })
             .collect();
         if !never.is_empty() {

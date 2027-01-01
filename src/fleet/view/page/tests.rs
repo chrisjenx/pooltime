@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 mod asked;
 mod levels;
+mod scripts;
 pub(in crate::fleet::view) mod setup;
 pub(in crate::fleet::view) mod shots;
 

@@ -1,0 +1,142 @@
+name: Tests
+
+# The tests of one system: compiled once, run in parts on several machines. `ci.yml` calls it.
+#
+# The macOS tests are compiled on Linux. They need 10 GB for that, and GitHub's Macs have 7 and are
+# few (#444, #752); only running them needs a Mac. On main, a Mac also compiles the program itself and
+# runs the integration tests with it (`check` in ci.yml), and the release is built there.
+on:
+  workflow_call:
+    inputs:
+      only:
+        description: Which tests to compile, as arguments to cargo. Empty compiles all.
+        type: string
+        default: ""
+      build-on:
+        description: The runner that compiles.
+        type: string
+        required: true
+      run-on:
+        description: The runner the tests run on. Empty runs none; the archive is kept if `only` is set.
+        type: string
+        default: ""
+      macos:
+        description: Whether the tests are for macOS.
+        type: boolean
+        default: false
+      profile:
+        description: The nextest profile (`.config/nextest.toml`).
+        type: string
+        default: ci
+      parts:
+        description: The parts the tests run in, as a JSON list `["1/2", "2/2"]`.
+        type: string
+        default: '["1/1"]'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build
+    runs-on: ${{ inputs.build-on }}
+    timeout-minutes: 30
+    env:
+      # The checkout's path on the machine that runs the tests: they have it compiled in.
+      ROOT: ${{ inputs.macos && '/Users/runner/work/pooltime/pooltime' || github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: compile for macOS
+        if: inputs.macos
+        run: |
+          sudo mkdir -p "$ROOT"
+          sudo mount --bind "$GITHUB_WORKSPACE" "$ROOT"
+          pip install --break-system-packages --only-binary=ziglang --require-hashes -r scripts/cross-macos/requirements.txt
+          tools=$ROOT/scripts/cross-macos
+          cat >> "$GITHUB_ENV" <<EOF
+          CARGO_BUILD_TARGET=aarch64-apple-darwin
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$tools/cc
+          CC_aarch64_apple_darwin=$tools/cc
+          CXX_aarch64_apple_darwin=$tools/c++
+          AR_aarch64_apple_darwin=$tools/ar
+          CARGO_PROFILE_DEV_DEBUG=none
+          EOF
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: ${{ inputs.macos && 'aarch64-apple-darwin' || '' }}
+      # Saved from main only, as in ci.yml.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ env.ROOT }}
+          # With the compiler for the C code, whose output is in the cache.
+          shared-key: tests-${{ inputs.macos && format('macos-{0}', hashFiles('scripts/cross-macos/*')) || inputs.build-on }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
+      - name: compile the tests
+        working-directory: ${{ env.ROOT }}
+        run: cargo nextest archive $ONLY --archive-file "$RUNNER_TEMP/tests.tar.zst"
+        env:
+          ONLY: ${{ inputs.only }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Compiled for the cache alone otherwise.
+        if: inputs.run-on != '' || inputs.only != ''
+        with:
+          name: tests-${{ inputs.macos && 'macos' || inputs.build-on }}
+          path: ${{ runner.temp }}/tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+      # They have no part in the archive. macOS runs them on main.
+      - name: doc tests
+        if: ${{ !inputs.macos && inputs.only == '' }}
+        run: cargo test --doc
+
+  run:
+    name: run ${{ matrix.part }}
+    needs: build
+    if: inputs.run-on != ''
+    runs-on: ${{ inputs.run-on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.parts) }}
+    env:
+      NEXTEST_PROFILE: ${{ inputs.profile }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests-${{ inputs.macos && 'macos' || inputs.build-on }}
+          path: ${{ runner.temp }}
+      # Each test in its own process; a hung one is killed and named (`.config/nextest.toml`).
+      - name: test
+        run: >
+          cargo nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst"
+          --extract-to . --extract-overwrite --partition "hash:${{ matrix.part }}"
+      - name: failed tests
+        if: failure()
+        run: sh scripts/name-failed-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
+      - name: slow tests
+        if: always()
+        run: sh scripts/check-slow-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
+      # Once per system, by the first part.
+      - name: docs
+        if: startsWith(matrix.part, '1/')
+        run: sh scripts/check-docs.sh
+        env:
+          POOLTIME_BIN: target/${{ inputs.macos && 'aarch64-apple-darwin/' || '' }}debug/pooltime
+      - name: homebrew formula
+        if: startsWith(matrix.part, '1/')
+        run: bash scripts/tests/homebrew-formula-test.sh

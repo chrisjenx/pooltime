@@ -1,5 +1,6 @@
 package dev.pooltime.ui
 
+import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.SemanticsMatcher
 import dev.pooltime.ui.screens.prompt.CALL_LEAST
@@ -168,8 +169,7 @@ class PromptTest {
 
     @After
     fun tearDown() {
-        koin.close()
-        AppForeground.set(false)
+        rule.endApp(koin)
     }
 
     private fun show(session: String = "cards", theme: ThemeMode = ThemeMode.Light) {
@@ -780,7 +780,7 @@ class PromptTest {
         ready()
         rule.onNodeWithText(told).assertDoesNotExist()
         rule.onNodeWithTag(NEWS_STRIP).assertDoesNotExist()
-        rule.onNodeWithText("2 for you").assertIsDisplayed()
+        rule.onNode(hasStateDescription("2 waiting")).assertIsDisplayed()
     }
 
     private fun longWithLongNews() {
@@ -852,7 +852,7 @@ class PromptTest {
         if (session == "shop") {
             // On For you they are at a question, and go back to the prompt.
             show(session)
-            shown("2 for you")
+            until("2 waiting") { rule.onAllNodes(hasStateDescription("2 waiting")).fetchSemanticsNodes().isNotEmpty() }
             rule.onNodeWithContentDescription("Next question").performClick()
             shown("Build the cart card?")
         } else {
@@ -1055,7 +1055,7 @@ class PromptTest {
         show("shop")
         shown("Wants to run a command")
         rule.onNodeWithTag(FOR_YOU_TAB).assertExists()
-        rule.onNodeWithText("2 for you").assertIsDisplayed()
+        rule.onNode(hasStateDescription("2 waiting")).assertIsDisplayed()
         rule.onNodeWithText("1 of 2").assertIsDisplayed()
         rule.onNodeWithText("Shop: cards").assertIsDisplayed()
         ready()
@@ -1070,7 +1070,7 @@ class PromptTest {
         hold()
         shown("Build the cart card?")
         rule.onNodeWithTag(PROMPT_TAKEN).assertIsDisplayed()
-        rule.onNodeWithText("1 for you").assertIsDisplayed()
+        rule.onNode(hasStateDescription("1 waiting")).assertIsDisplayed()
         shot("assistant-next")
         assertEquals(listOf(allowed("p1")), answers)
         assertTrue("the owner answers, not the assistant", server.sent.none { "/reply" in it })
@@ -1094,7 +1094,7 @@ class PromptTest {
         third = true
         server.prompts["stock"] = prompt("p9", "ls stock", minutes = 1)
         show("shop")
-        shown("3 for you")
+        until("3 waiting") { rule.onAllNodes(hasStateDescription("3 waiting")).fetchSemanticsNodes().isNotEmpty() }
         ready()
         val prompts = koin.koin.get<Prompts>()
         fun known() = prompts.of("stock").value.items.size
@@ -1132,7 +1132,7 @@ class PromptTest {
         ready()
         stands()
         shown("It was answered already.")
-        rule.onNodeWithText("1 for you").assertIsDisplayed()
+        rule.onNode(hasStateDescription("1 waiting")).assertIsDisplayed()
         shot("assistant-answered")
         rule.onNodeWithTag(PROMPT_ANSWERS).assertExists()
         rule.onNodeWithText("Next").performClick()

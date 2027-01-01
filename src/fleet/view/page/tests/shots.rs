@@ -261,6 +261,131 @@ fn levels_shots(s: &mut Shots) {
     }
 }
 
+/// Pictures 15 to 20.
+fn scripts_shots(s: &mut Shots) {
+    use super::levels::at;
+    use super::scripts::*;
+    let refused = || {
+        anyhow::Error::from(retry::Refused {
+            status: reqwest::StatusCode::CONFLICT,
+            retry_after: None,
+            message: "C1 isn't just what you were shown".into(),
+            code: None,
+        })
+    };
+    for (w, h, tag) in [(104, 36, ""), (80, 24, "-80"), (56, 24, "-narrow")] {
+        let size = (w, h);
+        let mut l = steps(&["Q2"]);
+        let mut p = asked(&mut l, proposal("announced", NEWS), size);
+        p.key(KeyCode::Esc);
+        s.take(&format!("15{tag}"), "Closed", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("15{tag}"), "Open", &mut p);
+        at(&mut p, Spot::Wrote(1));
+        p.key(KeyCode::Enter);
+        s.take(&format!("15{tag}"), "Who wrote it", &mut p);
+
+        let (a, b) = (
+            live("a.shop.example b.shop.example"),
+            live("a.shop.example b.shop.example c.shop.example"),
+        );
+        let mut c = proposal("live", &a);
+        c["reading"] = doubt(&a);
+        let mut p = asked(&mut steps(&["Q2"]), c, size);
+        s.take(&format!("16{tag}"), "A long script", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("16{tag}"), "Enter: the whole window", &mut p);
+        while !p.screen().contains("That was all of it.") {
+            p.key(KeyCode::PageDown);
+        }
+        s.take(&format!("16{tag}"), "Its end", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("16{tag}"), "Back in the frame", &mut p);
+
+        let mut l = steps(&["Q2"]);
+        approved(&mut l, "live", &a, 70, 13 * DAY);
+        let mut c = proposal("live", &b);
+        c["what"]["before"] = json!(a);
+        c["what"]["does"] = json!("Asks the third server, too.");
+        c["why"] = json!("The shop has a third server now, and the script asks only two.");
+        c["reading"] = doubt(&b);
+        let mut p = asked(&mut l, c, size);
+        s.take(&format!("17{tag}"), "Another script for a step", &mut p);
+
+        let mut l = steps(&["Q2"]);
+        let mut p = asked(&mut l, proposal("announced", NEWS), size);
+        replaced(&mut l, &blog());
+        l["rev"] = json!(6);
+        p.come(&l);
+        s.take(&format!("17{tag}"), "It changes while it is open", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("17{tag}"), "What is new", &mut p);
+
+        if tag.is_empty() {
+            let mut l = steps(&["Q2"]);
+            let mut p = asked(&mut l, proposal("announced", NEWS), size);
+            p.key(KeyCode::Char('1'));
+            p.key(KeyCode::Enter);
+            p.now += HOLD_FOR_GOOD;
+            let sent = p.app.answers_due(p.now, false, false).remove(0);
+            replaced(&mut l, &blog());
+            l["rev"] = json!(6);
+            p.come(&l);
+            let now = p.now;
+            p.app.answer_sent(&sent, Err(refused()), now);
+            l["rev"] = json!(7);
+            p.come(&l);
+            s.take("17", "Your yes came in the same moment", &mut p);
+        }
+
+        let mut l = steps(&["Q2"]);
+        let c = more_steps(&l);
+        let mut p = asked(&mut l, c, size);
+        s.take(&format!("18{tag}"), "Steps", &mut p);
+
+        let mut l = steps(&["Q2"]);
+        approved(&mut l, "live", &a, 70, 13 * DAY);
+        let mut p = asked(&mut l, proposal("announced", NEWS), size);
+        at(&mut p, Spot::Script(1));
+        if p.key(KeyCode::Enter) == Action::None && p.page().scripts.reader.is_some() {
+            while !p.screen().contains("That was all of it.") {
+                p.key(KeyCode::PageDown);
+            }
+            p.key(KeyCode::Enter);
+        }
+        p.key(KeyCode::Char('1'));
+        p.key(KeyCode::Enter);
+        s.take(&format!("19{tag}"), "In the first 10 seconds", &mut p);
+        p.app.lists.held.clear();
+        l["changes"]["C1"]["verdict"] =
+            json!({"said": "yes", "at": NOW, "digest": "", "view": "me"});
+        approved(&mut l, "announced", NEWS, 1, 0);
+        l["rev"] = json!(6);
+        p.come(&l);
+        s.take(&format!("19{tag}"), "Right after", &mut p);
+        let mut p = open(&l, less(&["Q2"]).1, (w, 44));
+        p.quick(KeyCode::Esc);
+        at(&mut p, Spot::Ways);
+        s.take(
+            &format!("19{tag}"),
+            "Later: the line that leads there",
+            &mut p,
+        );
+        p.size = size;
+        p.key(KeyCode::Enter);
+        p.key(KeyCode::Enter);
+        s.take(&format!("19{tag}"), "How work gets done here", &mut p);
+
+        let mut c = proposal("announced", NEWS);
+        c.as_object_mut().unwrap().remove("reading");
+        let mut p = asked(&mut steps(&["Q2"]), c.clone(), size);
+        s.take(&format!("20{tag}"), "Nothing has checked it", &mut p);
+        c["at"] = json!(NOW - MINUTE);
+        let mut p = asked(&mut steps(&["Q2"]), c, size);
+        s.take(&format!("20{tag}"), "It is being read", &mut p);
+    }
+}
+
 #[test]
 #[ignore = "writes pictures: see above"]
 fn shots() {
@@ -607,6 +732,7 @@ fn shots() {
     }
 
     levels_shots(&mut s);
+    scripts_shots(&mut s);
     for (i, (picture, says, body)) in s.0.iter().enumerate() {
         let file = Path::new(&folder).join(format!("{picture}_{i:02}.html"));
         let page = format!("<h3>{says}</h3><pre>{body}</pre>");

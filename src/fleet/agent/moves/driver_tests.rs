@@ -302,6 +302,20 @@ impl Machine {
             .collect()
     }
 
+    /// The calls, once the session was started again: a move waits for that only so long, and
+    /// then ends while it goes on.
+    async fn calls_with_respawn(&self) -> Vec<String> {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let calls = self.calls();
+            if calls.iter().any(|c| c.starts_with("respawn")) {
+                return calls;
+            }
+            assert!(std::time::Instant::now() < until, "no respawn in {calls:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     fn rec(&self, id: &str) -> AgentMove {
         self.ctx.moves.get(id).unwrap()
     }
@@ -858,7 +872,7 @@ async fn source_failure_after_stop_respawns() {
     assert!(err.starts_with("uploading failed"), "{err}");
     assert!(err.contains("runs again here"), "{err}");
     assert!(rec.respawned);
-    let calls = w.src.calls();
+    let calls = w.src.calls_with_respawn().await;
     assert!(
         index_of(&calls, "stop") < index_of(&calls, "respawn"),
         "{calls:?}"
@@ -3589,7 +3603,8 @@ async fn an_older_sources_home_folders_are_refused_before_the_commit() {
         source::abort(&src, &id, Some(&why)).unwrap();
         let back = settle_ctx(&src, &id).await;
         assert_eq!(back.step, MoveStep::Aborted, "{:?}", back.error);
-        let calls = w.src.calls();
+        assert!(back.respawned, "{:?}", back.detail);
+        let calls = w.src.calls_with_respawn().await;
         assert!(
             index_of(&calls, "stop") < index_of(&calls, "respawn"),
             "{calls:?}"

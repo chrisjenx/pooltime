@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod answers;
+mod app;
 mod close_dialog;
 mod elsewhere;
 mod fleet_mcp;
@@ -141,6 +142,8 @@ pub fn router(state: Shared) -> Router {
             post(command_result).layer(axum::extract::DefaultBodyLimit::max(RESULT_LIMIT)),
         )
         .route("/fleet/v1/files/{machine}", get(file))
+        .route("/fleet/v1/app", get(app::offered))
+        .route("/fleet/v1/app/{version}", get(app::part))
         .route("/fleet/v1/sessions", get(sessions))
         .route("/fleet/v1/events", get(events))
         .route(
@@ -254,6 +257,10 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/fleet/v1/lists/{id}/levels", post(lists::set_level))
         .route("/fleet/v1/lists/{id}/rules", post(lists::add_rule))
+        .route(
+            "/fleet/v1/lists/{id}/changes/{change}/back",
+            post(lists::take_back),
+        )
         .route("/fleet/v1/lists/{id}/checks/end", post(lists::end_check))
         .route(
             "/fleet/v1/lists/{id}/rules/{rule}/end",

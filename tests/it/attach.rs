@@ -506,6 +506,7 @@ esac
         child: std::process::Child,
         master: std::os::fd::OwnedFd,
         out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        reader: std::thread::JoinHandle<()>,
         _home: tempfile::TempDir,
     }
 
@@ -545,7 +546,7 @@ esac
         let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut reader = std::fs::File::from(master.try_clone().unwrap());
         let sink = out.clone();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             // EIO once the helper (the slave's last holder) is gone.
             while let Ok(n) = reader.read(&mut buf) {
@@ -559,6 +560,7 @@ esac
             child,
             master,
             out,
+            reader,
             _home: home,
         }
     }
@@ -600,16 +602,22 @@ esac
             unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGWINCH) };
         }
 
+        /// How it ended, once all it printed is in [`Helper::output`].
         async fn exit_code(&mut self) -> Option<i32> {
             let child = &mut self.child;
-            crate::support::until(
+            let code = crate::support::until(
                 "the helper exits",
                 Duration::from_secs(15),
                 Duration::from_millis(20),
                 async || child.try_wait().unwrap(),
             )
             .await
-            .code()
+            .code();
+            crate::support::eventually("the helper's last words are read", || async {
+                self.reader.is_finished()
+            })
+            .await;
+            code
         }
     }
 

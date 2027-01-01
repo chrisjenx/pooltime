@@ -15,6 +15,7 @@ pub mod levels;
 pub mod news;
 pub mod reading;
 pub mod setup;
+pub mod stands;
 pub mod steps;
 pub mod takeover;
 pub mod work;

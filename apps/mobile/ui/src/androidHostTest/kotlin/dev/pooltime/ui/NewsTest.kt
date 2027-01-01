@@ -153,8 +153,7 @@ class NewsTest {
 
     @After
     fun tearDown() {
-        koin.close()
-        AppForeground.set(false)
+        rule.endApp(koin)
     }
 
     private fun show(theme: ThemeMode = ThemeMode.Dark) {

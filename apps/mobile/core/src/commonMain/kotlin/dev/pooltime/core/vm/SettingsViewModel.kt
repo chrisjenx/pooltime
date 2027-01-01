@@ -22,6 +22,8 @@ class SettingsViewModel(
     private val profileFilter: dev.pooltime.core.repo.ProfileFilterStore,
     private val outbox: dev.pooltime.core.outbox.Outbox,
     private val boards: dev.pooltime.core.board.Boards,
+    private val lists: dev.pooltime.core.lists.Lists,
+    private val listAnswers: dev.pooltime.core.lists.ListAnswers,
 ) : ViewModel() {
     val push: StateFlow<dev.pooltime.core.push.PushStatus> = pushRegistrar.status
 
@@ -50,6 +52,8 @@ class SettingsViewModel(
                 sessions.reset()
                 chat.clearAll()
                 boards.clearAll()
+                listAnswers.clearAll()
+                lists.clearAll()
                 drafts.clearAll()
                 outbox.clearAll()
                 transcripts.clearAll()

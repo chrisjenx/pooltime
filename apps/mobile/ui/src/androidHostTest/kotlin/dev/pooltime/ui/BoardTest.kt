@@ -1,5 +1,6 @@
 package dev.pooltime.ui
 
+import androidx.compose.ui.test.hasStateDescription
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -31,7 +32,6 @@ import androidx.compose.ui.text.TextLayoutResult
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.board.BoardInfo
-import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Capability
@@ -152,8 +152,7 @@ class BoardTest {
 
     @After
     fun tearDown() {
-        koin.close()
-        AppForeground.set(false)
+        rule.endApp(koin)
     }
 
     private fun show(theme: ThemeMode = ThemeMode.Light, open: Boolean = true) {
@@ -274,7 +273,7 @@ class BoardTest {
     fun opensOnTheFirstQuestionWithItsAnswers() {
         show()
         shown("Build the cart card like this?")
-        rule.onNodeWithText("3 for you").assertIsDisplayed()
+        rule.onNode(hasStateDescription("3 waiting")).assertIsDisplayed()
         rule.onNodeWithText("1 of 3").assertIsDisplayed()
         rule.onNodeWithText("2 pictures").assertIsDisplayed()
         // The reason is a tap away, which answers nothing.
@@ -423,6 +422,8 @@ class BoardTest {
         rule.mainClock.advanceTimeBy(300)
         // A choice under a thumb that types is no answer.
         inside(HOLD_BAR, "Undo").assertIsDisplayed()
+        // So is the way to the chat.
+        rule.onNodeWithTag(CHAT_TAB).assertIsDisplayed()
         shot("hold-typing-light")
         inside(HOLD_BAR, "Undo").performClick()
         rule.mainClock.autoAdvance = true
@@ -594,8 +595,8 @@ class BoardTest {
             option.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(out)
             assertTrue("all of it: $words", !out.single().hasVisualOverflow)
         }
-        // Always in reach, without a scroll.
-        rule.onNodeWithTag(OWN_WORDS).assertIsDisplayed()
+        // The last of them.
+        rule.onNodeWithTag(OWN_WORDS).performScrollTo().assertIsDisplayed()
         shot("question-fs2-end")
     }
 

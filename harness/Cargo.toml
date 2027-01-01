@@ -1,6 +1,6 @@
 [package]
 name = "harness"
-version = "1.88.0"
+version = "1.90.0"
 edition = "2021"
 license = "MIT"
 publish = false

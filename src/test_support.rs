@@ -48,9 +48,10 @@ pub(crate) fn ensure_callsites_stay_enabled() {
 /// Whether the calling test, `name` (its path in this crate), has this process for itself. If not,
 /// it is run again in one of its own, and must pass there: `if !alone("a::tests::b") { return; }`.
 ///
-/// For tests in which something must see a pipe close. Under `cargo test` the tests share one
-/// process, and on macOS, where a pipe is made and marked close-on-exec in two steps, a child
-/// another test starts in between keeps a copy of its end for as long as it lives.
+/// For tests in which something must see a pipe close, or take a port that was just let go. Under
+/// `cargo test` the tests share one process, and a child another test starts has a copy of what is
+/// open until it runs its program. On macOS, where a pipe is made and marked close-on-exec in two
+/// steps, one started in between keeps it for as long as it lives.
 pub(crate) fn alone(name: &str) -> bool {
     const ALONE: &str = "POOLTIME_TEST_ALONE";
     if std::env::var_os(ALONE).is_some_and(|n| n == name) {

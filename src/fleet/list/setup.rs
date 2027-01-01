@@ -467,6 +467,7 @@ impl Whole {
             levels.insert(c.area, c.level);
         }
         self.set_stages(page.stages)?;
+        self.settle_stale(now);
         for (area, to) in levels {
             if to == self.level(area) {
                 continue;
@@ -508,6 +509,27 @@ impl Whole {
             at: now,
             view: view.to_owned(),
             digest: crate::release::sha256_hex(all.as_bytes()),
+            more: Map::new(),
+        });
+        s.goes_on = Some(GoesOn::Approved);
+        s.let_work = true;
+        Ok(())
+    }
+
+    /// The owner starts an assistant for a list that was taken over, whose stages and levels they decided
+    /// there, so that it needs no page. `digest` is of the levels that they were shown. Else it is as one
+    /// that was approved.
+    pub fn start_on_taken(&mut self, view: &str, digest: String, now: u64) -> Done {
+        if !self.is_set_up_now() {
+            return refuse("it was turned off meanwhile");
+        }
+        self.about.running = Running::On;
+        let s = self.about.setup.as_mut().expect("it is being set up");
+        s.page = None;
+        s.approved = Some(Approved {
+            at: now,
+            view: view.to_owned(),
+            digest,
             more: Map::new(),
         });
         s.goes_on = Some(GoesOn::Approved);

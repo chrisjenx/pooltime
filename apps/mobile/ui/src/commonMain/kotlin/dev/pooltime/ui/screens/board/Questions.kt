@@ -1,5 +1,7 @@
 package dev.pooltime.ui.screens.board
 
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -126,7 +128,7 @@ internal fun Modifier.leadingRule(color: Color): Modifier = drawBehind {
 fun BoardTabs(ui: BoardUi, tab: BoardTab, onTab: (BoardTab) -> Unit, modifier: Modifier = Modifier) {
     val waits = ui.waiting > 0
     Row(modifier.fillMaxWidth().padding(horizontal = Spacing.edge).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-        TabPill(if (waits) "${ui.waiting} for you" else "For you", tab == BoardTab.ForYou, if (waits) LocalStatusColors.current.needsInput else null, Modifier.testTag(FOR_YOU_TAB)) { onTab(BoardTab.ForYou) }
+        TabPill("For you", tab == BoardTab.ForYou, if (waits) LocalStatusColors.current.needsInput else null, Modifier.testTag(FOR_YOU_TAB).semantics { if (waits) stateDescription = "${ui.waiting} waiting" }) { onTab(BoardTab.ForYou) }
         TabPill("Chat", tab == BoardTab.Chat, null, Modifier.testTag(CHAT_TAB)) { onTab(BoardTab.Chat) }
     }
 }

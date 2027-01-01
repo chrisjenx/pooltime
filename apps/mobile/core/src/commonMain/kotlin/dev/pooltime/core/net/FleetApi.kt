@@ -10,6 +10,9 @@ import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinResponse
 import dev.pooltime.core.proto.LastMessage
+import dev.pooltime.core.proto.ListAnswerRequest
+import dev.pooltime.core.proto.ListChanged
+import dev.pooltime.core.proto.ListMessageRequest
 import dev.pooltime.core.proto.MoveRecord
 import dev.pooltime.core.proto.MoveRequest
 import dev.pooltime.core.proto.MoveStarted
@@ -378,6 +381,45 @@ class FleetApi(
         if (!decodeQuietly(checked(resp).bodyAsText(), PromptTaken.serializer()).ok) throw ApiError.DecodeQuietly()
     }
 
+    /** The assistants' lists there are, as JSON ([dev.pooltime.core.lists.parseHeads]). No error of these says what is on one. */
+    suspend fun lists(): String = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/lists")
+            timeout { requestTimeoutMillis = LIST_TIMEOUT }
+        }
+        checked(resp).bodyAsText()
+    }
+
+    /** All of list [id], as JSON ([dev.pooltime.core.lists.parseList]). */
+    suspend fun list(id: String): String = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/lists/${seg(id)}")
+            timeout { requestTimeoutMillis = LIST_TIMEOUT }
+        }
+        checked(resp).bodyAsText()
+    }
+
+    /**
+     * Answer [question] of list [id] with option [picked] (from 1) or [words]. [shown] is what its owner
+     * had before them: refused (409) when the question isn't just that. The list's `rev` with it.
+     */
+    suspend fun answerQuestion(id: String, question: String, shown: JsonObject, picked: Int?, words: String?): Long =
+        onList(id, "/questions/${seg(question)}/answer", ListAnswerRequest(shown, picked, words), ListAnswerRequest.serializer())
+
+    /** Say [text] to the assistant of list [id]; with the same [sendId] it is there once however often it is sent. */
+    suspend fun tellAssistant(id: String, text: String, sendId: String): Long =
+        onList(id, "/messages", ListMessageRequest(text, sendId), ListMessageRequest.serializer())
+
+    private suspend fun <T> onList(id: String, path: String, body: T, s: kotlinx.serialization.KSerializer<T>): Long = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/lists/${seg(id)}$path")
+            timeout { requestTimeoutMillis = LIST_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(FleetJson.encodeToString(s, body))
+        }
+        decodeQuietly(checked(resp).bodyAsText(), ListChanged.serializer()).rev
+    }
+
     /**
      * Change the session's model and/or effort ([model] `sonnet`, [effort] `low`; null keeps one,
      * `default` goes back to the profile's). The answer's `result.modelChange` says when it applies
@@ -592,6 +634,28 @@ class FleetApi(
         decode(checked(resp).bodyAsText(), Weights.serializer())
     }
 
+    /** The app that belongs to the server's release; null from a server that offers none. */
+    suspend fun appOffer(): dev.pooltime.core.update.AppAnswer? = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/app")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+        }
+        // One from before it handed out apps.
+        if (resp.status.value == 404) return@call null
+        decode(checked(resp).bodyAsText(), dev.pooltime.core.update.AppAnswer.serializer())
+    }
+
+    /** At most [len] bytes of the app of [version] from [offset], with its whole size. */
+    suspend fun appPart(version: String, offset: Long, len: Long): FetchedFile = call {
+        val ok = checked(
+            http.request {
+                fleet(HttpMethod.Get, "/app/${seg(version)}?offset=$offset&len=$len")
+                timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+            },
+        )
+        FetchedFile(ok.readRawBytes(), at = null, size = ok.headers[FILE_SIZE_HEADER]?.toLongOrNull())
+    }
+
     /** `GET /fleet/v1/push`: whether the server sends pushes, and Android's Firebase identifiers. */
     suspend fun pushConfig(): dev.pooltime.core.push.PushConfig = call {
         val resp = http.request {
@@ -712,6 +776,7 @@ class FleetApi(
          */
         const val REWIND_TIMEOUT = 10 * 60_000L
         const val SNAPSHOT_TIMEOUT = 15_000L
+        const val LIST_TIMEOUT = 15_000L
 
         /** Its owner waits for it before they answer. */
         const val PEEK_TIMEOUT = 10_000L

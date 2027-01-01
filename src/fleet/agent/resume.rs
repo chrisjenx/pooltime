@@ -433,6 +433,8 @@ pub struct Resumer {
     on: bool,
     timing: Timing,
     boot: String,
+    /// See [`keeper`]. By the home this agent started with: it is looked for on other threads, too.
+    keeper: Option<PathBuf>,
     /// When the machine came up, or, where only the sessions had ended, this agent (Unix ms).
     up: u64,
     started: Instant,
@@ -499,6 +501,7 @@ impl Resumer {
         timing: Timing,
     ) -> Arc<Resumer> {
         let (boot, booted) = this_boot();
+        let keeper = keeper();
         let restart = Restart::load(state_dir);
         let mut inner = Inner::default();
         let mut up = now_ms();
@@ -512,6 +515,7 @@ impl Resumer {
             let now = Now {
                 boot: &boot,
                 machine,
+                keeper: keeper.as_deref(),
                 up,
                 rebooted: inner.rebooted,
                 settle: timing.settle.as_millis() as u64,
@@ -543,6 +547,7 @@ impl Resumer {
             on,
             timing,
             boot,
+            keeper,
             up,
             started: Instant::now(),
             served: Default::default(),
@@ -707,7 +712,7 @@ impl Resumer {
         let mut all: Vec<Resume> = Vec::new();
         for mut f in inner.found.take().unwrap_or_default() {
             if f.unread {
-                look_up(&mut f, profiles);
+                look_up(&mut f, profiles, self.keeper.as_deref());
             }
             let row = inner.rows.get(&f.session).copied();
             if !f.rebooted && row.is_some_and(|(pid, _)| pid.is_some()) {
@@ -973,8 +978,8 @@ impl Resumer {
             }
             _ => {}
         }
-        let (dir, job) = (p.dir.clone(), r.was.job.clone());
-        let kept = move || board::is_there(&dir, &job) && keeper_is_here();
+        let (dir, job, keeper) = (p.dir.clone(), r.was.job.clone(), self.keeper.clone());
+        let kept = move || board::is_there(&dir, &job) && keeper.is_some_and(|k| k.exists());
         if tokio::task::spawn_blocking(kept).await.ok()? {
             return left(r, Reason::Kept);
         }
@@ -1302,6 +1307,7 @@ fn write(path: &Path, value: &impl Serialize) {
 struct Now<'a> {
     boot: &'a str,
     machine: &'a str,
+    keeper: Option<&'a Path>,
     up: u64,
     rebooted: bool,
     settle: u64,
@@ -1336,7 +1342,7 @@ fn find(
             rebooted: now.rebooted,
             tries,
         };
-        look_up(&mut f, profiles);
+        look_up(&mut f, profiles, now.keeper);
         f
     };
     // Started, and the machine went down before it got to anything: what it was at before still holds.
@@ -1500,7 +1506,7 @@ fn took_up(r: &Resume, was: &Was, machine: &str, profiles: &ProfileSet) -> bool 
 }
 
 /// Read what the files say of `f`.
-fn look_up(f: &mut Found, profiles: &ProfileSet) {
+fn look_up(f: &mut Found, profiles: &ProfileSet, keeper: Option<&Path>) {
     let Some(p) = profiles.get(&f.was.profile) else {
         f.was.what = was::settle(f.was.what, f.down, None, &was::End::Over, None);
         return;
@@ -1522,14 +1528,14 @@ fn look_up(f: &mut Found, profiles: &ProfileSet) {
         || ended::stopped(dir, &f.was.job, stop_counts_from(&f.was, f.down));
     f.there = dir.join("jobs").join(&f.was.job).is_dir();
     f.readable = job.is_some();
-    f.kept = board::is_there(dir, &f.was.job) && keeper_is_here();
+    f.kept = board::is_there(dir, &f.was.job) && keeper.is_some_and(Path::exists);
 }
 
-/// Whether the assistants of this machine are started again by their own keeper (`assistant keep`, which
-/// launchd runs). Other sessions have a board, too.
-fn keeper_is_here() -> bool {
+/// What launchd has where the assistants of this machine are started again by their own keeper
+/// (`assistant keep`). Other sessions have a board, too.
+fn keeper() -> Option<PathBuf> {
     const KEEPER: &str = "Library/LaunchAgents/dev.pooltime.assistants-keep.plist";
-    crate::config::home_dir().is_some_and(|h| h.join(KEEPER).exists())
+    crate::config::home_dir().map(|h| h.join(KEEPER))
 }
 
 /// What becomes of a session whose process is gone. `listed`: Claude Code still lists it.

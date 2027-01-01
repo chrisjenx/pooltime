@@ -87,7 +87,10 @@ val coreModule: Module = module {
             dev.pooltime.core.board.BoardPictures(get(), main),
         )
     }
-    single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull()) }
+    // The assistants' lists, and what their owner answers on them: on the main thread, as the drafts.
+    single { dev.pooltime.core.lists.Lists(get<SessionsRepository>().state, CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
+    single { dev.pooltime.core.lists.ListAnswers(get<SessionsRepository>().state, get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
+    single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull(), get()) }
     // Permission prompts: an answer under way outlives the screen. On the main thread, as its words' drafts are.
     single { dev.pooltime.core.prompt.Prompts(get<SessionsRepository>().state, { get<ConnectionRepository>().api() }, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get(), prompts = get()) }

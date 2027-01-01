@@ -1,5 +1,6 @@
 package dev.pooltime.ui.screens.board
 
+import dev.pooltime.ui.components.roomy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -269,7 +270,7 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
             !ui.loaded -> NoListYet(ui, vm::reload)
             dialog || forYou.calm || item == null -> QuestionList(ui, now, null, forYou::select, forYou::showChat, barShown = true, header = { ListLead(ui, dialog) })
             else -> {
-                val head = @Composable { if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession) }
+                val head = @Composable { if (!typing || roomy()) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession) }
                 if (desk != null) return@Column GiveWay(desk.ui.first?.id, CALL_LEAST, bars = bars, head = head) { PromptBody(desk, now) }
                 val alone = alone(ui, item)
                 if (!alone) head()
@@ -317,6 +318,7 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
     val item = ui.current
     val now = rememberNow(counting(ui))
     val alone = item != null && alone(ui, item)
+    val brief = typing && !roomy()
     Scaffold(
         modifier = Modifier.testTag(QUESTION_PANE),
         topBar = {
@@ -324,10 +326,10 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
                 title = {
                     Column {
                         Text(if (item.stand == Stand.Asks) "Question ${placeOf(ui, item)}" else placeOf(ui, item), maxLines = 1)
-                        if (!typing) AskerLine(ui, item, now, onOpenSession, room = 0.dp)
+                        if (!brief) AskerLine(ui, item, now, onOpenSession, room = 0.dp)
                     }
                 },
-                expandedHeight = barHeight(lines = if (typing || (item.question == null && item.prompt == null)) 1 else 2, compact = typing),
+                expandedHeight = barHeight(lines = if (brief || (item.question == null && item.prompt == null)) 1 else 2, compact = brief),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
