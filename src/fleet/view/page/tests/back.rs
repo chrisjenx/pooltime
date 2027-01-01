@@ -112,7 +112,7 @@ fn steps(p: &mut Page_, at: impl IntoIterator<Item = u64>) -> usize {
         }
         drawn |= p.app.left_due(p.now);
         if drawn {
-            p.screen();
+            // Only when it is on the screen counts here, not what: drawing hundreds of pages takes a minute.
             p.app.page_shown(p.now);
         }
         if keys.peek().is_none() && ms > last + 1000 {
@@ -240,7 +240,7 @@ fn a_tap_that_waited_is_not_lost_to_the_next() {
 #[test]
 fn fast_taps_are_not_taken_for_a_held_key() {
     for gap in (0..400).step_by(10) {
-        let mut p = Page_::open(&day(), (120, 60));
+        let mut p = Page_::open(&day(), (80, 24));
         p.returns(&End::Returned);
         assert_eq!(
             steps(&mut p, [150, 150 + gap]),
@@ -248,7 +248,7 @@ fn fast_taps_are_not_taken_for_a_held_key() {
             "out of a session, {gap}"
         );
         // The same, after the key was held there.
-        let mut p = Page_::open(&day(), (120, 60));
+        let mut p = Page_::open(&day(), (80, 24));
         p.returns(&End::Returned);
         let mut all = held(375, 30, 0).split_off(1);
         let last = *all.last().unwrap();
@@ -257,7 +257,7 @@ fn fast_taps_are_not_taken_for_a_held_key() {
     }
     for first in (80..320).step_by(20) {
         for second in (80..320).step_by(20) {
-            let mut p = Page_::open(&day(), (120, 60));
+            let mut p = Page_::open(&day(), (80, 24));
             let all = [0, first, first + second];
             assert_eq!(steps(&mut p, all), 2, "{first} {second}");
         }
