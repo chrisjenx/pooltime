@@ -264,7 +264,7 @@ pub(super) fn hides_something(text: &str) -> bool {
 }
 
 /// A character that doesn't show, or turns the text around.
-fn odd(c: char) -> bool {
+pub(in crate::fleet) fn odd(c: char) -> bool {
     unseen(c)
         || super::proto::hides(c)
         || (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))

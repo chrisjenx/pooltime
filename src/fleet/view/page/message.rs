@@ -94,13 +94,6 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
     out
 }
 
-/// The same as plain text.
-pub fn text(text: &str, room: usize) -> String {
-    let line = |r: &Row| r.iter().map(|s| s.content.as_ref()).collect::<String>();
-    let all: Vec<String> = rows(text, room).iter().map(line).collect();
-    all.join("\n")
-}
-
 fn is_rule(line: &str) -> bool {
     let bare: String = line.chars().filter(|c| !c.is_whitespace()).collect();
     bare.len() >= 3
@@ -310,6 +303,13 @@ pub fn bar() -> Span<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same as plain text.
+    fn text(text: &str, room: usize) -> String {
+        let line = |r: &Row| r.iter().map(|s| s.content.as_ref()).collect::<String>();
+        let all: Vec<String> = rows(text, room).iter().map(line).collect();
+        all.join("\n")
+    }
 
     #[test]
     fn its_markdown_is_readable() {

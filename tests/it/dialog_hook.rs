@@ -24,13 +24,13 @@ use serde_json::{json, Value};
 use crate::fleet_server::{machine, start, Fleet};
 use crate::support::{eventually, procs};
 
-const SID: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+pub(crate) const SID: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 /// Far more than anything here takes.
 const LONG: Duration = Duration::from_secs(60);
 
 /// A pooltime home whose agent serves one made-up profile, with a session in it.
-struct Home {
-    root: PathBuf,
+pub(crate) struct Home {
+    pub(crate) root: PathBuf,
     transcript: PathBuf,
     cfg: AgentConfig,
     _tmp: tempfile::TempDir,
@@ -43,7 +43,7 @@ struct Agent {
 }
 
 /// Killed when a test fails.
-struct Hook(Child);
+pub(crate) struct Hook(Child);
 
 impl Drop for Hook {
     fn drop(&mut self) {
@@ -57,7 +57,7 @@ impl Drop for Hook {
 }
 
 impl Home {
-    fn new() -> Home {
+    pub(crate) fn new() -> Home {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (profile, fleet) = (root.join("claude"), root.join("fleet"));
@@ -85,12 +85,12 @@ impl Home {
         }
     }
 
-    fn row(&self, v: Value) {
+    pub(crate) fn row(&self, v: Value) {
         append(&self.transcript, &v);
     }
 
     /// Its agent, joined to a fleet.
-    fn serves(&self) -> Stops {
+    pub(crate) fn serves(&self) -> Stops {
         let mut cli = ClaudeCli::new(vec!["sh".into(), self.claude()]);
         cli.config_dir = self.cfg.claude_config_dir.clone();
         let run = agent::run(self.cfg.clone(), cli, std::future::pending::<()>());
@@ -100,7 +100,7 @@ impl Home {
     }
 
     /// Joins the fleet of `f` as `mini-1`.
-    async fn join(&mut self, f: &Fleet) {
+    pub(crate) async fn join(&mut self, f: &Fleet) {
         let fleet = self.root.join("fleet");
         std::fs::remove_file(AgentConfig::path(&fleet)).unwrap();
         let trust = CodeTrust::Pinned(&f.fingerprint);
@@ -144,7 +144,7 @@ impl Home {
     }
 
     /// The hook as Claude Code runs it, beside the open question.
-    fn hook(&self, questions: &Value) -> Hook {
+    pub(crate) fn hook(&self, questions: &Value) -> Hook {
         Hook(run_hook(&self.root, &self.input(questions)))
     }
 
@@ -227,7 +227,7 @@ async fn until(what: &str, mut is: impl FnMut() -> bool) {
 }
 
 /// What a hook that ended printed.
-async fn printed(mut hook: Hook) -> String {
+pub(crate) async fn printed(mut hook: Hook) -> String {
     use std::io::Read;
     until("the end of the hook", || {
         hook.0.try_wait().unwrap().is_some()
@@ -550,7 +550,7 @@ async fn told_past_the_board(down: bool) {
 }
 
 /// Ends the task it has.
-struct Stops(tokio::task::JoinHandle<()>);
+pub(crate) struct Stops(tokio::task::JoinHandle<()>);
 
 impl Drop for Stops {
     fn drop(&mut self) {

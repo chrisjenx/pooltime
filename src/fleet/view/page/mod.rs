@@ -35,11 +35,12 @@ use crate::fleet::list::Running;
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
+pub(super) use asked::{came, title_of, Came};
 pub use asked::{tried_again, Asks, Reply};
 pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read};
 pub(super) use draw::{layout, paint, Layout};
-pub(super) use pictures::open as open_pictures;
+pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use setup::Ask as SetupAsk;
 
 /// How often the lists are asked for while one is open, and while none is.
@@ -559,6 +560,23 @@ impl Page {
         match key {
             Key::Dialog(_, id) => self.words.asks.get_mut(id),
             _ => None,
+        }
+    }
+
+    /// What opens the question `key` in the browser, to answer it there. A permission prompt never does.
+    fn in_browser(&self, key: &Key) -> Option<super::ask_page::Of> {
+        use super::ask_page::Of;
+        match key {
+            Key::Asked(n) => Some(Of::List {
+                list: self.list.clone(),
+                n: *n,
+            }),
+            Key::Dialog(session, dialog) => Some(Of::Dialog {
+                session: session.clone(),
+                dialog: dialog.clone(),
+                of: None,
+            }),
+            Key::Prompt(..) | Key::Session(_) | Key::Change(_) => None,
         }
     }
 

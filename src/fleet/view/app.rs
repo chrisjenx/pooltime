@@ -95,6 +95,8 @@ fn ends_reply(key: &KeyEvent) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     None,
+    /// Open a question in the browser, to answer it there.
+    Answer(super::ask_page::Of),
     Quit,
     Attach(FleetSession),
     Dispatch {
@@ -511,6 +513,8 @@ pub struct App {
     /// The link server for remote sessions' files ([`super::links::serve`]); none when it could
     /// not start.
     pub links: Option<super::links::Links>,
+    /// The pages in the browser on which questions are answered.
+    pub pages: Option<super::ask_page::Pages>,
     /// Where new sessions go (ctrl+o): a machine, `@remote` or `@local`; `None` is the fleet's
     /// default. Kept between runs; the header shows it beside the default.
     pub place: Option<String>,
@@ -638,6 +642,7 @@ impl App {
             cleared: false,
             opening: None,
             links: None,
+            pages: None,
             place: None,
             here: None,
             profile: ProfileFilter::All,
@@ -698,6 +703,7 @@ impl App {
             && self.ask_told()
             && told
             && !in_browser
+            && self.pages.as_ref().is_none_or(|p| p.settled(now))
             && on_list
             && !(typing || open || asked || opening)
             && self.pending.settled(now)
@@ -986,6 +992,45 @@ impl App {
     pub fn selected_session(&self) -> Option<&FleetSession> {
         let id = self.selected.as_ref()?.session_id()?;
         self.snap.sessions.iter().find(|s| s.info.session_id == id)
+    }
+
+    /// The question that the session under the cursor asks, or the first on its board, in the browser.
+    fn in_browser(&mut self, now: Instant) -> Action {
+        use super::ask_page::Of;
+        let its = self.selected_session().and_then(|s| {
+            let session = s.info.session_id.clone();
+            let dialog = s.info.dialog_hook.clone().or(s.info.dialog.clone());
+            let asks = s.info.board.as_ref().is_some_and(|b| b.waiting > 0);
+            match dialog {
+                Some(dialog) => Some(Of::Dialog {
+                    session,
+                    dialog,
+                    of: None,
+                }),
+                None => asks.then_some(Of::Board { session, id: None }),
+            }
+        });
+        match its {
+            Some(of) => {
+                self.set_status("opening it in your browser…", false, now);
+                Action::Answer(of)
+            }
+            None => {
+                self.set_status("it asks nothing that opens in the browser", false, now);
+                Action::None
+            }
+        }
+    }
+
+    /// What was sent on a page in the browser and may not have arrived, for the end of the view.
+    pub(super) fn pages_unsent(&self) -> Vec<String> {
+        let going = self
+            .pages
+            .as_ref()
+            .is_some_and(super::ask_page::Pages::going);
+        let text =
+            "An answer you gave in the browser may not have arrived: look at its question again.";
+        going.then(|| text.to_owned()).into_iter().collect()
     }
 
     /// The group header under the cursor.
@@ -2534,6 +2579,7 @@ impl App {
                 self.switch_view();
                 Action::None
             }
+            KeyCode::Char('p') if ctrl => self.in_browser(now),
             KeyCode::Char('f') if ctrl => {
                 self.finding = true;
                 self.help = false;
