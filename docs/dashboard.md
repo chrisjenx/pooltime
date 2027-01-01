@@ -51,7 +51,7 @@ is `pooltime` on another machine, not a browser.
 | **Projects** | Usage by project and by session over the last 24 hours, 7 days or 30 days: requests, input / output / cache tokens, share of all tokens, estimated quota, the accounts that served them, sessions and last seen; both tables sort by any column (click a header, again to reverse), most usage first by default |
 | **Requests** | Recent requests (filter to errors, or to one client key), click one for its attempt chain; per-account error rate and p50/p95 latency over 24 h; storage used |
 | **Events** | Every account state change, newest first, with the reason |
-| **Keys** | [Client keys](remote-access.md#client-keys-for-ci-and-scripts) for programs outside the fleet (a CI job, a script): add one (shown once, with the base URL to use it with), see [how much of a subscription](remote-access.md#what-a-key-uses) each used this week, when it was last used and its requests, tokens and errors over 24 hours and 7 days, jump to its failed requests, remove it |
+| **Keys** | [Client keys](remote-access.md#client-keys-for-ci) for Claude Code outside the fleet (in a CI job, say): add one (shown once, with the base URL to use it with), see [how much of a subscription](remote-access.md#what-a-key-uses) each used this week, when it was last used and its requests, tokens and errors over 24 hours and 7 days, jump to its failed requests, remove it |
 | **Settings** | Connected Claude Code profiles (connect / disconnect); about: version, data dir, theme |
 
 Projects, Requests, Events, Keys, the weekly burn and the routing preview need the key (they are not in

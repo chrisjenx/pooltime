@@ -27,10 +27,10 @@ Placeholders used here: `mini-1` is the host that runs the pool and the fleet se
 
 | Listener | Default | Paths | Auth |
 |---|---|---|---|
-| pool (`pooltime serve`) | `http://127.0.0.1:3460` | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`: inference for Claude Code | `proxy_key`, a machine's own key from the fleet, or a [client key](#client-keys-for-ci-and-scripts) (`/v1/models` is open) |
+| pool (`pooltime serve`) | `http://127.0.0.1:3460` | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`: inference for Claude Code | `proxy_key`, a machine's own key from the fleet, or a [client key](#client-keys-for-ci) (`/v1/models` is open) |
 | | | `/`, `/assets/*`, `/api/*`, `/mcp`: dashboard, management API, MCP | local key, and only with a `127.0.0.1` / `localhost` `Host`; `/api/*` also takes the [remote admin key](#manage-a-pool-on-another-machine) under any `Host` |
 | | | `/health` | none |
-| fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, (admin tokens) the pool through `/fleet/v1/pool/*`, and (machine tokens and [client keys](#client-keys-for-ci-and-scripts)) inference through `/fleet/v1/inference/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
+| fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, (admin tokens) the pool through `/fleet/v1/pool/*`, and (machine tokens and [client keys](#client-keys-for-ci)) inference through `/fleet/v1/inference/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
 | a fleet machine's inference relay (`pooltime agent run`) | `http://127.0.0.1:3466` | `/v1/*`, `/health`: its own Claude Code's inference, passed on to the fleet server | loopback only (loopback `Host`, no `Origin`); the pool checks the key Claude Code sends |
 
 The phone app needs only the fleet server: its chat and pool tabs go through
@@ -560,7 +560,7 @@ strip that header at the proxy.
 
 | Path | On a mesh VPN | On the public internet |
 |---|---|---|
-| fleet `/fleet/v1/*` (inference of fleet machines and [client keys](#client-keys-for-ci-and-scripts) included) | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
+| fleet `/fleet/v1/*` (inference of fleet machines and [client keys](#client-keys-for-ci) included) | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
 | pool `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models` | yes, with `proxy_key` | only behind TLS, with `proxy_key` set, rate limited |
 | pool `/health` | harmless | no need: leave it off the proxy |
 | pool `/api/*` with the remote admin key | yes, from your own machines | **never** |
@@ -575,11 +575,11 @@ ssh -N -L 3460:127.0.0.1:3460 me@mini-1   # then open http://127.0.0.1:3460/ on 
 pooltime unlock                           # on mini-1, or here once remote management is set up
 ```
 
-## Client keys for CI and scripts
+## Client keys for CI
 
 Something outside the fleet, such as a CI job that runs Claude Code, uses the pool with a **client
 key**: it buys inference and nothing else (no management, no fleet), has its own name and usage, and
-ends the moment it is removed.
+ends the moment it is removed. Only Claude Code gets answers with it: Anthropic refuses other requests.
 
 ```sh
 pooltime keys add ci-app | gh secret set POOLTIME_KEY --repo me/app   # the key goes only to the pipe
@@ -622,6 +622,10 @@ In GitHub Actions, with `anthropics/claude-code-action`:
   standalone `pooltime server run` takes the keys of the pool that shares its pooltime home only.
 - A client that gets `401` with "unknown or was removed" has a wrong or removed key. A rejected key
   belongs to no name, so it doesn't show in `keys list`.
+- A `429` with the header `x-pool-upstream-rejected: 1` and nothing about a limit: Anthropic refused the
+  request, most likely because it doesn't come from Claude Code. The key and the pool are fine: run
+  Claude Code (`claude -p`, say) instead of calling the Messages API yourself. It counts as an error
+  of the key.
 
 ### What a key uses
 

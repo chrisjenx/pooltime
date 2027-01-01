@@ -160,7 +160,11 @@ Once, at the console (or Screen Sharing):
    your macOS supports unlocking FileVault that way (Remote Login on), or make planned restarts
    with `sudo fdesetup authrestart` (unlocks once on the way back up). After a power cut the mini
    waits at the unlock screen until someone unlocks it.
-4. **System Settings > Energy:** prevent sleep, and start up after a power failure.
+4. **System Settings > Energy:** prevent automatic sleep, and have the mini start by itself when the
+   power is back: set *Start up when power is connected* to Always
+   (`sudo pmset -a autorestartatconnect 1`) or, on a Mac without that setting, turn on *Start up
+   automatically after a power failure* (`sudo pmset -a autorestart 1`). One is enough: turning one
+   on turns the other off.
 5. Set the host name (`sudo scutil --set LocalHostName mini-1`, likewise `HostName` and
    `ComputerName`) so `mini-1.example.lan` resolves.
 
@@ -195,8 +199,9 @@ The headless agent runs without a login session, so the login Keychain stays loc
 - An SSH key the agent pushes or fetches with must have no passphrase (a key readable only by
   that user, e.g. a deploy key): a passphrase kept in the Keychain (`UseKeychain`) and the login
   ssh-agent are not available to it.
-- Claude Code must use the pool (step 5), not a `/login` kept in the Keychain. MCP servers that
-  signed in with OAuth keep their tokens in the Keychain and won't work in agent sessions.
+- Claude Code must use the pool (step 5), not a `/login` kept in the Keychain. MCP servers
+  signed in with OAuth on the mini itself keep their tokens in the Keychain and won't work in agent
+  sessions: sign them in [for every machine](fleet.md#mcp-servers-that-sign-in-oauth).
 
 ## 2. Install pooltime
 
@@ -256,9 +261,8 @@ pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh 
 - `pooltime agent set --auto-update off` stops the agent updating itself (`on` is the default; see
   [Updates](fleet.md#updates)). `max_sessions` in `~/.pooltime/fleet/agent.toml` is the older
   capacity setting: the default 8 counts as unset; leave it, and use `--capacity`.
-- Trust each repo once: `cd ~/git/app && claude`, accept the workspace prompt, quit. Sessions
-  refuse to start in an untrusted folder. (With a custom config dir, run it as
-  `CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet claude`.)
+- Trust the repos once: `pooltime agent trust --all` (every `--repo`, in every profile the agent
+  serves), or `pooltime agent trust NAME`. Sessions refuse to start in an untrusted folder.
 
 A running agent reads these settings when it starts: restart it after changing them (step 6).
 
@@ -386,7 +390,8 @@ they keep working with the laptop off.
    `--secrets-profile`). The machines screen shows `claude files shared via the fleet server · N
    files`. Every machine with a token can now change what runs on the others (hooks, skills,
    plugins): revoke one you retire.
-4. **On each mini, per OAuth MCP server** (linear, slack, sentry): sign in once over SSH, as
+4. **Only for an OAuth MCP server the broker doesn't have** (step 2 moves the laptop's there): sign in
+   once on each mini over SSH, as
    [MCP servers that sign in](fleet.md#mcp-servers-that-sign-in-oauth) explains:
 
    ```sh
@@ -400,7 +405,9 @@ they keep working with the laptop off.
    lists the github plugin's server as connected, and a memory written in a session on the mini
    shows up on the laptop for the same repo within half a minute.
 
-The pooltime MCP server stays on the laptop (it answers on loopback only).
+A fleet server inside `pooltime serve` also gives every machine the pooltime MCP server, read-only
+([The pool's MCP server on every machine](fleet.md#the-pools-mcp-server-on-every-machine)); with a
+standalone one it stays on the pool's machine.
 
 ## Upgrades
 

@@ -92,7 +92,7 @@ one subscription. Keep one signed in before you start.
 3. Where each profile points now (record it):
 
    ```sh
-   pooltime connect --direct --dry-run --all              # lists profiles and their current pool; writes nothing
+   pooltime connect --direct    # without a name: lists every profile and its pool, writes nothing (exits 2)
    ```
 
 4. A copy of each profile's settings, just in case:
@@ -203,6 +203,7 @@ sudo ufw allow in on tailscale0 to any port 3460 && sudo ufw deny 3460
 **3d. Laptop: a test request through a throwaway profile.**
 
 ```sh
+( umask 077; sed -n 's/^proxy_key = "\(.*\)"$/\1/p' ~/.pooltime/config.toml > ~/.pooltime/pool-key )
 mkdir -p ~/.claude-pooltest && echo '{}' > ~/.claude-pooltest/settings.json
 pooltime connect --remote http://pool-host.example-tailnet.ts.net:3460 \
     --auth-token-file ~/.pooltime/pool-key ~/.claude-pooltest
@@ -211,12 +212,7 @@ pooltime connect --direct ~/.claude-pooltest && rm -rf ~/.claude-pooltest
 rm ~/.pooltime/pool-key
 ```
 
-Make the key file first; it holds the laptop's `proxy_key` (never print it), and the last line
-above removes it again:
-
-```sh
-( umask 077; sed -n 's/^proxy_key = "\(.*\)"$/\1/p' ~/.pooltime/config.toml > ~/.pooltime/pool-key )
-```
+The first line writes the laptop's `proxy_key` to a private file (never print it); the last one removes it.
 
 `connect --remote` first checks the pool answers and takes the key (without using any quota).
 
@@ -246,6 +242,11 @@ running Claude sessions.
   pooltime connect --local claude-personal
   ```
 
+  If `connect` says "pooltime is not running", the service is still starting: run it again after a
+  few seconds. If the host already runs the fleet server (step 6), its `[fleet]` settings came back
+  with the import: remove them from the laptop's `~/.pooltime/config.toml` before
+  `pooltime service install`.
+
   If the host is unreachable: `pooltime accounts reclaim`, `pooltime service install`,
   `pooltime connect --local claude-personal`; any account that shows `needs login` was refreshed
   on the host meanwhile: `pooltime accounts login <name>`. If even that fails: break-glass (top).
@@ -253,14 +254,15 @@ running Claude sessions.
 **3f. Laptop: stop the laptop's pool (keep everything else).**
 
 ```sh
-pooltime connect --direct --dry-run --all      # no profile may still point at the laptop's pool
+pooltime connect --direct    # lists every profile: none may still point at the laptop's pool
 pooltime service uninstall
 ```
 
 `service uninstall` releases only profiles still connected to the laptop's pool; remote-pointed
 ones are not touched. The binary, `~/.pooltime` and the `transferred/` copy stay.
 
-- **Check:** `pooltime doctor` says `this machine uses a pool on another machine`.
+- **Check:** `pooltime doctor` says `this machine uses a pool on another machine` (`agent-only
+  machine` if the laptop is a fleet machine too), and its `remote pool` line is ✓.
 - **Rollback:** `pooltime service install` brings the laptop's (empty) pool back; then follow the
   3e rollback to bring the accounts with it.
 
