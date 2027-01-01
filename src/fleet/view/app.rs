@@ -55,6 +55,9 @@ const TRAIL_MAX: usize = 10;
 /// its dispatch's `client_ref`.
 pub const STARTING_ID: &str = "\u{2}starting";
 
+/// Said of a key for the session under the cursor while the list shows none.
+const NONE_PICKED: &str = "no session is picked while you type a task: esc esc clears it";
+
 /// Whether `id` is a starting row's.
 pub fn is_starting(id: &str) -> bool {
     id.starts_with(STARTING_ID)
@@ -2675,6 +2678,19 @@ impl App {
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, second_esc);
         }
+        // No row shows the cursor while a task is typed: nobody sees which session such a key would change.
+        let on_a_session = match key.code {
+            KeyCode::Char('x' | 't' | 'r' | 'l' | 'g' | 'p') => ctrl,
+            KeyCode::Char('a' | 'd') => alt,
+            _ => false,
+        };
+        if on_a_session {
+            if !self.input.is_empty() && !self.finding {
+                self.set_status(NONE_PICKED, false, now);
+                return Action::None;
+            }
+            self.status.take_if(|s| s.text == NONE_PICKED);
+        }
         match key.code {
             KeyCode::Tab if self.ask.is_some() && self.input.is_empty() && !self.finding => {
                 self.ask_step_in(true, now);
@@ -3115,7 +3131,7 @@ impl App {
     }
 
     /// Machines that can take a new session, in fleet order.
-    fn placeable(&self) -> Vec<String> {
+    pub(super) fn placeable(&self) -> Vec<String> {
         self.snap
             .machines
             .iter()
