@@ -290,6 +290,15 @@ fn a_broken_config_is_said_without_what_is_in_it() {
         assert!(said.contains("line 1, column"), "{args:?}: {said}");
         assert!(!said.contains("SEKRIT"), "{args:?}: {said}");
     }
+    // Commands that edit the file keep its comments, so they read it another way.
+    for args in [
+        &["server", "weights", "--set", "app=heavy"][..],
+        &["server", "cleanup", "mini", "--set", "old_days=3"][..],
+    ] {
+        let said = run(args);
+        assert!(said.contains("line 1, column"), "{args:?}: {said}");
+        assert!(!said.contains("SEKRIT"), "{args:?}: {said}");
+    }
 }
 
 /// What is missing names every way to give it, not only one.

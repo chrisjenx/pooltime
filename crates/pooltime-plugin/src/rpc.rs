@@ -402,19 +402,24 @@ impl Peer {
     pub async fn call_raw(&self, method: &str, params: Value) -> Result<Value, Error> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let id = Value::from(id);
+        let bytes = Message::Request {
+            id: id.clone(),
+            method: method.to_owned(),
+            params,
+        }
+        .encode();
+        // The other side would drop it without knowing whose call it was.
+        let n = bytes.len() - 1;
+        if n > MAX_LINE {
+            let why = format!("the call is {n} bytes, over the {MAX_LINE} byte limit of a message");
+            return Err(Error::Rpc(RpcError::new(codes::LIMIT, why)));
+        }
         let (tx, rx) = oneshot::channel();
         match lock(&self.pending).as_mut() {
             Some(p) => p.insert(key(&id), tx),
             None => return Err(Error::Closed),
         };
-        let sent = self.enqueue(
-            Message::Request {
-                id: id.clone(),
-                method: method.to_owned(),
-                params,
-            }
-            .encode(),
-        );
+        let sent = self.enqueue(bytes);
         if sent != Ok(true) {
             if let Some(p) = lock(&self.pending).as_mut() {
                 p.remove(&key(&id));
@@ -656,6 +661,10 @@ mod tests {
         });
         let limit = std::time::Duration::from_secs(20);
         let r = tokio::time::timeout(limit, a.call_raw("files.read", Value::Null)).await;
+        assert_eq!(r.expect("no wait").unwrap_err().code(), Some(codes::LIMIT));
+        // So is a call that is too long itself.
+        let long = Value::from("x".repeat(MAX_LINE));
+        let r = tokio::time::timeout(limit, a.call_raw("files.read", long)).await;
         assert_eq!(r.expect("no wait").unwrap_err().code(), Some(codes::LIMIT));
     }
 }

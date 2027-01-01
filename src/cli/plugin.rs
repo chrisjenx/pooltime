@@ -254,9 +254,8 @@ async fn logs(paths: &Paths, name: &str, follow: bool, n: usize) -> anyhow::Resu
             return Ok(0);
         }
     };
-    let mut out = std::io::stdout();
     for l in tail(&text, n) {
-        writeln!(out, "{l}")?;
+        println!("{l}");
     }
     if !follow {
         return Ok(0);
@@ -277,8 +276,8 @@ async fn logs(paths: &Paths, name: &str, follow: bool, n: usize) -> anyhow::Resu
             let mut buf = Vec::new();
             f.read_to_end(&mut buf)?;
             pos += buf.len() as u64;
-            out.write_all(&buf)?;
-            out.flush()?;
+            print!("{}", String::from_utf8_lossy(&buf));
+            std::io::stdout().flush()?;
         }
     }
 }

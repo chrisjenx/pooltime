@@ -150,8 +150,8 @@ pub struct SignInFlags {
     /// How to finish the sign-in (default: paste when headless, else callback).
     #[arg(long, value_enum)]
     pub mode: Option<Mode>,
-    /// The `code#state` line to submit instead of prompting for it.
-    #[arg(long, value_name = "CODE#STATE")]
+    /// Never worked (see `mode_of`); kept so that giving it says why.
+    #[arg(long, value_name = "CODE#STATE", hide = true)]
     pub code: Option<String>,
     /// Bind a first sign-in to the account without asking.
     #[arg(long, short)]
@@ -427,17 +427,21 @@ fn save_codex_import(paths: &Paths, name: &str, imp: CodexAuthImport) -> anyhow:
 /// callback listener is on that machine's loopback, which this machine's browser cannot reach),
 /// else callback.
 fn mode_of(flags: &SignInFlags, remote: bool) -> anyhow::Result<Mode> {
+    // Each run starts a sign-in of its own, and a code belongs to the one whose link it came from:
+    // a code given up front can never fit.
+    if flags.code.is_some() {
+        bail!(
+            "--code can't work: a code belongs to the link of one sign-in, and each run makes a new \
+             link; run this with --mode paste and paste the code when asked"
+        );
+    }
     match flags.mode {
         Some(Mode::Callback) if remote => bail!(
             "--mode callback cannot finish for a pool on another machine (its sign-in callback \
              listens on that machine only); use --mode paste"
         ),
-        // The browser brings the code back by itself there: this one would never be looked at.
-        Some(Mode::Callback) if flags.code.is_some() => {
-            bail!("--code is for --mode paste, not --mode callback")
-        }
         Some(m) => Ok(m),
-        None if remote || flags.code.is_some() || client::headless() => Ok(Mode::Paste),
+        None if remote || client::headless() => Ok(Mode::Paste),
         None => Ok(Mode::Callback),
     }
 }
@@ -534,11 +538,8 @@ impl Backend<'_> {
     }
 }
 
-/// Read pasted codes until one is accepted (`--code` is tried once, with no prompt).
-async fn paste(backend: &Backend<'_>, flags: &SignInFlags) -> anyhow::Result<()> {
-    if let Some(code) = &flags.code {
-        return backend.submit(code).await.map_err(|e| anyhow!(e));
-    }
+/// Read pasted codes until one is accepted.
+async fn paste(backend: &Backend<'_>) -> anyhow::Result<()> {
     for _ in 0..3 {
         print!("Code: ");
         std::io::Write::flush(&mut std::io::stdout())?;
@@ -621,7 +622,7 @@ pub async fn login(
                 signin: signin.clone(),
             };
             if mode == Mode::Paste {
-                paste(&backend, flags).await?;
+                paste(&backend).await?;
             }
             let outcome = wait_daemon(c, &signin).await?;
             conclude(name, &backend, outcome, flags).await
@@ -636,7 +637,7 @@ pub async fn login(
             let backend = Backend::Local {
                 handle: pending.handle(),
             };
-            let outcome = finish_local(&account, pending, &backend, mode, flags).await?;
+            let outcome = finish_local(&account, pending, &backend, mode).await?;
             let saved = conclude(name, &backend, outcome, flags).await?;
             // The login cleared a dead-refresh marker: make sure it is on disk before exit.
             local.state.flush().await?;
@@ -650,10 +651,9 @@ async fn finish_local(
     pending: PendingSignIn,
     backend: &Backend<'_>,
     mode: Mode,
-    flags: &SignInFlags,
 ) -> anyhow::Result<Outcome> {
     if mode == Mode::Paste {
-        paste(backend, flags).await?;
+        paste(backend).await?;
     }
     Ok(outcome_of(account, pending.wait().await))
 }
@@ -771,7 +771,7 @@ async fn spike_login_hint(paths: &Paths, hint: &str, flags: &SignInFlags) -> any
     let backend = Backend::Local {
         handle: pending.handle(),
     };
-    let outcome = finish_local(&id, pending, &backend, mode, flags).await?;
+    let outcome = finish_local(&id, pending, &backend, mode).await?;
     let got = match outcome {
         Outcome::NeedsBinding(got) | Outcome::Saved(got) => got,
         Outcome::Mismatch(m) | Outcome::Failed(m) => {
@@ -840,16 +840,6 @@ fn select_relogin(status: &Value, expiring: Option<u32>, dead: bool, all: bool) 
         .collect()
 }
 
-/// A pasted code belongs to exactly one sign-in (its `state`), so it cannot drive a batch.
-fn check_relogin_flags(flags: &SignInFlags) -> anyhow::Result<()> {
-    if flags.code.is_some() {
-        bail!(
-            "--code belongs to a single sign-in; use it with `accounts login <name>`, not relogin"
-        );
-    }
-    Ok(())
-}
-
 async fn relogin(
     paths: &Paths,
     expiring: Option<u32>,
@@ -857,7 +847,7 @@ async fn relogin(
     all: bool,
     flags: &SignInFlags,
 ) -> anyhow::Result<i32> {
-    check_relogin_flags(flags)?;
+    mode_of(flags, false)?;
     let c = client::find_for_signin(paths)
         .await?
         .ok_or_else(|| anyhow!(client::not_running_hint(paths)))?;
@@ -955,25 +945,17 @@ mod tests {
     }
 
     #[test]
-    fn a_given_code_is_pasted_never_ignored() {
-        let flags = |mode| SignInFlags {
-            code: Some("c#s".into()),
-            mode,
-            ..SignInFlags::default()
-        };
-        assert_eq!(mode_of(&flags(None), false).unwrap(), Mode::Paste);
-        assert!(mode_of(&flags(Some(Mode::Callback)), false).is_err());
-    }
-
-    #[test]
-    fn relogin_refuses_a_code() {
-        assert!(check_relogin_flags(&SignInFlags::default()).is_ok());
-        let flags = SignInFlags {
-            code: Some("c#s".into()),
-            ..SignInFlags::default()
-        };
-        let e = check_relogin_flags(&flags).unwrap_err().to_string();
-        assert!(e.contains("--code"), "{e}");
+    fn a_code_given_up_front_is_refused_with_the_reason() {
+        assert!(mode_of(&SignInFlags::default(), true).is_ok());
+        for mode in [None, Some(Mode::Paste), Some(Mode::Callback)] {
+            let flags = SignInFlags {
+                code: Some("c#s".into()),
+                mode,
+                ..SignInFlags::default()
+            };
+            let e = mode_of(&flags, false).unwrap_err().to_string();
+            assert!(e.contains("--mode paste"), "{e}");
+        }
     }
 
     #[test]

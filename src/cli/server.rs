@@ -636,25 +636,20 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
         }
         ServerCmd::Revoke { name, role } => {
             let auth = open_auth(&dir)?;
-            let codes = auth
-                .pending_codes()?
-                .iter()
-                .filter(|c| c.name == name && role.is_none_or(|r| r == c.role))
-                .count();
-            let revoked = auth.revoke_roles(&name, role)?;
-            if revoked.is_empty() && codes > 0 {
-                println!("{name} had not joined yet: its join code no longer works");
-                return Ok(0);
-            }
-            if revoked.is_empty() {
+            let (revoked, codes) = auth.revoke_roles(&name, role)?;
+            if revoked.is_empty() && codes == 0 {
                 match role {
                     Some(r) => eprintln!("no active {} token named {name}", r.as_str()),
                     None => eprintln!("no active token named {name}"),
                 }
                 return Ok(1);
             }
-            let roles: Vec<&str> = revoked.iter().map(|r| r.as_str()).collect();
-            println!("revoked {name} ({})", roles.join(", "));
+            if revoked.is_empty() {
+                println!("the unused join code of {name} no longer works");
+            } else {
+                let roles: Vec<&str> = revoked.iter().map(|r| r.as_str()).collect();
+                println!("revoked {name} ({})", roles.join(", "));
+            }
             // A machine joined again under this name starts without the MCP adopt permission.
             if role.is_none_or(|r| r == Role::Machine)
                 && dir.join(crate::fleet::server::mcp::DB_FILE).exists()

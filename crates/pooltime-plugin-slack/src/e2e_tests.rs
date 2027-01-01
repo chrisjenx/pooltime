@@ -555,7 +555,7 @@ async fn a_reply_with_a_file_or_also_sent_to_the_channel_counts() {
     let send = |id: &str, subtype: &str, text: &str| {
         let event = json!({"type": "message", "subtype": subtype, "channel_type": "im",
             "user": OWNER, "channel": "D0123456789", "ts": format!("300.{id}"),
-            "thread_ts": ts, "text": text});
+            "thread_ts": ts, "text": text, "files": [{"id": "F1"}]});
         let frame = json!({"envelope_id": id, "type": "events_api", "payload": {"event": event}});
         h.frames.send(frame.to_string()).unwrap();
     };
@@ -576,6 +576,14 @@ async fn a_reply_with_a_file_or_also_sent_to_the_channel_counts() {
     until("the reply", || !h.replies.lock().unwrap().is_empty()).await;
     let replies = h.replies.lock().unwrap().clone();
     assert_eq!(replies, vec![("s8".to_string(), "take B".to_string())]);
+    // It had a file too: that one is said not to arrive.
+    until("the second note", || {
+        let posts = h.slack.calls("chat.postMessage");
+        posts
+            .iter()
+            .any(|c| c.body["text"] == "Files don't reach the job: it got only your text.")
+    })
+    .await;
     h.shutdown().await;
 }
 

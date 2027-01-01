@@ -1194,15 +1194,27 @@ impl App {
             sid
         };
         match sid {
-            // A file alone: its job gets only text.
-            Some(sid) if text.trim().is_empty() => {
-                self.save_card(&sid).await;
-                let _ = self.bot("chat.postMessage", json!({"channel": ch, "thread_ts": thread_ts,
-                    "text": "Files don't reach the job, only text: write your reply as a message."})).await;
-            }
+            // Its job gets only the text.
             Some(sid) => {
                 self.save_card(&sid).await;
-                self.deliver(&sid, &text, Some((&ch, &ts))).await
+                let alone = text.trim().is_empty();
+                if !alone {
+                    self.deliver(&sid, &text, Some((&ch, &ts))).await;
+                }
+                let files = ev["files"].as_array().is_some_and(|f| !f.is_empty());
+                if alone || files {
+                    let note = if alone {
+                        "Files don't reach the job, only text: write your reply as a message."
+                    } else {
+                        "Files don't reach the job: it got only your text."
+                    };
+                    let _ = self
+                        .bot(
+                            "chat.postMessage",
+                            json!({"channel": ch, "thread_ts": thread_ts, "text": note}),
+                        )
+                        .await;
+                }
             }
             None => {
                 let _ = self

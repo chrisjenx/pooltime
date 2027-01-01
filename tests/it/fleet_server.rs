@@ -2070,7 +2070,10 @@ fn server_commands_print_join_codes_and_list_tokens() {
     // It never joined: its code goes, and that is said.
     let out = run(&["server", "revoke", "mini"]);
     let said = String::from_utf8(out.stdout).unwrap();
-    assert!(said.contains("mini had not joined yet"), "{said}");
+    assert!(
+        said.contains("the unused join code of mini no longer works"),
+        "{said}"
+    );
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(run(&["server", "revoke", "mini"]).status.code(), Some(1));
     // A saved join URL is what codes carry from then on, with its trust.

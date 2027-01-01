@@ -805,8 +805,17 @@ pub struct AndroidPushCfg {
 /// Why a TOML file that may hold a key or token does not parse: the place and the reason. The error's own
 /// text quotes the line, which may be the one with the key.
 pub(crate) fn unquoted(text: &str, e: &toml::de::Error) -> anyhow::Error {
-    let Some(at) = e
-        .span()
+    unquoted_at(text, e.span(), e.message())
+}
+
+/// `text` to edit with its comments; an error names the place, as [`unquoted`] does.
+pub(crate) fn parse_to_edit(text: &str) -> anyhow::Result<toml_edit::DocumentMut> {
+    text.parse()
+        .map_err(|e: toml_edit::TomlError| unquoted_at(text, e.span(), e.message()))
+}
+
+fn unquoted_at(text: &str, span: Option<std::ops::Range<usize>>, message: &str) -> anyhow::Error {
+    let Some(at) = span
         .map(|s| s.start)
         .filter(|at| text.is_char_boundary(*at))
     else {
@@ -821,7 +830,7 @@ pub(crate) fn unquoted(text: &str, e: &toml::de::Error) -> anyhow::Error {
     );
     // The reason can name the value (`invalid type: integer `1``).
     if crate::redact::redact(line, "") == line {
-        anyhow!("{place}: {}", e.message())
+        anyhow!("{place}: {message}")
     } else {
         anyhow!("{place} (not shown: it may hold a key)")
     }

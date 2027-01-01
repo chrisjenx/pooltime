@@ -2547,7 +2547,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             };
             if only_prompts {
                 AgentConfig::save_prompts(&dir, &prompts)?;
-            } else {
+            } else if cfg != before {
                 cfg.save(&dir)?;
             }
             drop(lock);

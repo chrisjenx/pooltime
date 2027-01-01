@@ -524,7 +524,7 @@ impl PromptsChange {
     /// `text` (an `agent.toml`) with these keys of `[prompts]` set and nothing else touched: every other
     /// setting, comment and blank line stays as it is, and so does a comment beside a key that is replaced.
     pub fn edit(&self, text: &str) -> anyhow::Result<String> {
-        use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+        use toml_edit::{Array, Item, Table, TableLike, Value};
         fn put(table: &mut dyn TableLike, key: &str, mut new: Value) {
             match table.get_mut(key) {
                 Some(old) => {
@@ -538,7 +538,7 @@ impl PromptsChange {
                 }
             }
         }
-        let mut doc: DocumentMut = text.parse().context("parse agent.toml")?;
+        let mut doc = crate::config::parse_to_edit(text).context("parse agent.toml")?;
         let root = doc.as_table_mut();
         if !root.contains_key("prompts") {
             root.insert("prompts", Item::Table(Table::new()));
