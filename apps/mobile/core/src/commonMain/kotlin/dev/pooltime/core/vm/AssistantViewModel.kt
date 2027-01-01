@@ -175,6 +175,8 @@ class AssistantViewModel(
             was.items.firstOrNull { it.id == id }?.takeIf { it.waits }?.let { gone(it) }
             go(after(id, was.items, items))
         }
+        // Done: it stays as it was while the screen goes.
+        if (answering && began && open == null) return
         val current = items.firstOrNull { it.id == open }
         val shows = current?.let { listOf(it.id, it.asked, it.question) }
         if (own) changed = null else if (shows != showing && shows != null) changed = ticks()

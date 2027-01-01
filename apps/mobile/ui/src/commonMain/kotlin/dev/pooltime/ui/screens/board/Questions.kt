@@ -125,10 +125,10 @@ internal fun Modifier.leadingRule(color: Color): Modifier = drawBehind {
 
 /** The two tabs of a session with a board, under its bar. */
 @Composable
-fun BoardTabs(ui: BoardUi, tab: BoardTab, onTab: (BoardTab) -> Unit, modifier: Modifier = Modifier) {
-    val waits = ui.waiting > 0
+fun BoardTabs(waiting: Int, tab: BoardTab, onTab: (BoardTab) -> Unit, modifier: Modifier = Modifier) {
+    val waits = waiting > 0
     Row(modifier.fillMaxWidth().padding(horizontal = Spacing.edge).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-        TabPill("For you", tab == BoardTab.ForYou, if (waits) LocalStatusColors.current.needsInput else null, Modifier.testTag(FOR_YOU_TAB).semantics { if (waits) stateDescription = "${ui.waiting} waiting" }) { onTab(BoardTab.ForYou) }
+        TabPill("For you", tab == BoardTab.ForYou, if (waits) LocalStatusColors.current.needsInput else null, Modifier.testTag(FOR_YOU_TAB).semantics { if (waits) stateDescription = "$waiting waiting" }) { onTab(BoardTab.ForYou) }
         TabPill("Chat", tab == BoardTab.Chat, null, Modifier.testTag(CHAT_TAB)) { onTab(BoardTab.Chat) }
     }
 }
@@ -170,7 +170,6 @@ fun BoardAgeLine(ui: BoardUi, onRetry: () -> Unit) {
 /** Where the question shown is in the list (a tap opens it), who asks and since when, and the way to its neighbours. */
 @Composable
 fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, onStep: (Int) -> Unit, onOpenSession: (String) -> Unit, modifier: Modifier = Modifier) {
-    val at = ui.items.indexOfFirst { it.id == item.id }
     Row(modifier.fillMaxWidth().padding(horizontal = Spacing.edge), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.heightIn(min = 48.dp).clickable(onClickLabel = "Show the list", role = Role.Button, onClick = onList).testTag(PLACE), contentAlignment = Alignment.Center) {
             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
@@ -181,12 +180,18 @@ fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, on
             }
         }
         AskerLine(ui, item, now, onOpenSession, Modifier.weight(1f).padding(horizontal = Spacing.s))
-        if (ui.items.size > 1) {
-            StepButton(Icons.Default.KeyboardArrowLeft, "Previous question", at > 0) { onStep(-1) }
-            Spacer(Modifier.width(Spacing.s))
-            StepButton(Icons.Default.KeyboardArrowRight, "Next question", at < ui.items.lastIndex) { onStep(1) }
-        }
+        Steps(ui, item, onStep)
     }
+}
+
+/** To the questions before and after [item]; nothing where there is no other. */
+@Composable
+internal fun Steps(ui: BoardUi, item: BoardItem, onStep: (Int) -> Unit) {
+    if (ui.items.size < 2) return
+    val at = ui.items.indexOfFirst { it.id == item.id }
+    StepButton(Icons.Default.KeyboardArrowLeft, "Previous question", at > 0) { onStep(-1) }
+    Spacer(Modifier.width(Spacing.s))
+    StepButton(Icons.Default.KeyboardArrowRight, "Next question", at < ui.items.lastIndex) { onStep(1) }
 }
 
 /** `1 of 7` among those that need an answer, else how it stands. */
@@ -215,6 +220,10 @@ internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (
         return Text(line, modifier.then(link).padding(vertical = room), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        item.of?.let {
+            Text(it, style = style, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            if (from != null || old.isNotEmpty()) Text(" · ", style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (from != null) Text(from.name, style = style, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).then(link).padding(vertical = room))
         if (old.isNotEmpty()) Text((if (from != null) " · " else "") + old, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
@@ -408,7 +417,7 @@ fun QuestionList(ui: BoardUi, now: Long, selected: String?, onSelect: (String) -
 
 /** Questions the list has and this app can't show: they can be answered in the chat. */
 @Composable
-private fun UnreadLine(n: Int, onOpenChat: () -> Unit) {
+internal fun UnreadLine(n: Int, onOpenChat: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(start = Spacing.edge, end = Spacing.xs, top = Spacing.xs, bottom = Spacing.xs).testTag(UNREAD), verticalAlignment = Alignment.CenterVertically) {
         Text(if (n == 1) "1 question can’t be shown here" else "$n questions can’t be shown here", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         TextButton(onClick = onOpenChat) { Text("Open chat") }
@@ -432,6 +441,8 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
                 item.prompt?.prompts?.first?.takeIf { item.waits }?.let {
                     Text(lineOf(it.prompt), style = Mono.copy(textDirection = TextDirection.Ltr), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                // Whose it is, where the list is of several.
+                item.of?.let { Text(listOfNotNull(it, item.asker ?: item.question?.from?.name).joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 if (!quiet) (if (brief) standWord(item) else standLine(item, ui.name, now))?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = if (failed || item.stand == Stand.Unsent) status.failed else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
