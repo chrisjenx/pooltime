@@ -17,7 +17,8 @@
 //! | transport failure | record, `Retry(Transport)` with a 502 `api_error` + `x-pool-retryable-transport: 1` |
 //! | API host DNS lookup failed | nothing recorded, `Retry(Network(Dns))`: the provider's other accounts (same host) are skipped (see [`network_unavailable`]) |
 //! | token host DNS lookup failed (expired token) | nothing recorded, `Retry(Refresh(Network(Dns)))` (see [`refresh_failure_outcome`]) |
-//! | refresh failure | `Retry(Refresh)` with a 401 `authentication_error` (see [`refresh_failure_outcome`]) |
+//! | refresh failed on the network or with a 5xx | `Retry(Refresh)` with a retryable 502 `api_error` (see [`refresh_failure_outcome`]) |
+//! | refresh refused, or any other refresh failure | `Retry(Refresh)` with a 401 `authentication_error` (see [`refresh_failure_outcome`]) |
 //!
 //! Session pins are not owned here: the caller evicts the account's pins when an attempt returns
 //! `Retry` with `Quota`, `AccessDenied` or `Billing`.
@@ -601,27 +602,28 @@ impl Provider for AnthropicProvider {
     }
 }
 
-/// Outcome when no usable access token could be obtained for an account: 401
-/// `authentication_error`, fail over. The refresh path has already recorded the error. A refresh
-/// whose token host did not resolve (nothing recorded) fails over too, with the
-/// [`network_unavailable_response`] as the fallback: an account with a fresh token may still be
-/// served.
+/// Outcome when no usable access token could be obtained for an account: fail over. The refresh
+/// path has already recorded the error (a token host that did not resolve: nothing recorded).
+/// The fallback is what the client gets when no other account serves:
+///
+/// * a passing failure ([`RefreshErrorKind::is_passing`]: the network, or a 5xx) is a
+///   [`retryable_502`]. Claude Code takes a 401 as its own sign-in having ended, and stops;
+/// * anything else (the refresh was refused) is a 401 `authentication_error`.
 pub fn refresh_failure_outcome(kind: RefreshErrorKind) -> AttemptOutcome {
-    if kind.is_dns() {
-        return AttemptOutcome::Retry {
-            reason: FailReason::Refresh(kind),
-            fallback_response: network_unavailable_response(),
-        };
-    }
+    let fallback_response = if kind.is_dns() {
+        network_unavailable_response()
+    } else if kind.is_passing() {
+        retryable_502(&format!("{REFRESH_FAILED_MESSAGE} ({})", kind.detail()))
+    } else {
+        anthropic_error(401, "authentication_error", REFRESH_FAILED_MESSAGE)
+    };
     AttemptOutcome::Retry {
         reason: FailReason::Refresh(kind),
-        fallback_response: anthropic_error(
-            401,
-            "authentication_error",
-            "Could not refresh the account's access token",
-        ),
+        fallback_response,
     }
 }
+
+const REFRESH_FAILED_MESSAGE: &str = "Could not refresh the account's access token";
 
 /// Message of the [`network_unavailable_response`].
 pub const NETWORK_UNAVAILABLE_MESSAGE: &str = "pooltime: network unavailable (DNS lookup failed)";
@@ -636,13 +638,18 @@ pub fn network_unavailable(kind: TransportKind) -> AttemptOutcome {
     }
 }
 
-/// The response when every remaining account sits behind a host that does not resolve: a 502
-/// `api_error` with `x-should-retry: true` (Claude Code retries a 5xx with backoff and honours
-/// that header) and `x-pool-retryable-transport: 1` (a mapped request may still hop to the other
-/// provider, another host). Not 503/529 `overloaded_error`: Claude Code reads overload as a
-/// capacity problem (repeated overloads can switch it to its fallback model).
+/// The response when every remaining account sits behind a host that does not resolve.
 pub fn network_unavailable_response() -> Response {
-    let mut r = anthropic_error(502, "api_error", NETWORK_UNAVAILABLE_MESSAGE);
+    retryable_502(NETWORK_UNAVAILABLE_MESSAGE)
+}
+
+/// A failure that may be over moments later: a 502 `api_error` with `x-should-retry: true`
+/// (Claude Code retries a 5xx with backoff and honours that header) and
+/// `x-pool-retryable-transport: 1` (a mapped request may still hop to the other provider, another
+/// host). Not 503/529 `overloaded_error`: Claude Code reads overload as a capacity problem
+/// (repeated overloads can switch it to its fallback model).
+fn retryable_502(message: &str) -> Response {
+    let mut r = anthropic_error(502, "api_error", message);
     r.headers_mut().insert(
         HeaderName::from_static("x-should-retry"),
         HeaderValue::from_static("true"),
