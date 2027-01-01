@@ -52,7 +52,7 @@ jobs:
         run: |
           sudo mkdir -p "$ROOT"
           sudo mount --bind "$GITHUB_WORKSPACE" "$ROOT"
-          pip install --break-system-packages --only-binary :all: --require-hashes -r scripts/cross-macos/requirements.txt
+          pip install --break-system-packages --only-binary=ziglang --require-hashes -r scripts/cross-macos/requirements.txt
           tools=$ROOT/scripts/cross-macos
           cat >> "$GITHUB_ENV" <<EOF
           CARGO_BUILD_TARGET=aarch64-apple-darwin
