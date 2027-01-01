@@ -17,9 +17,10 @@ use crate::fleet::list::levels::{Area, Level, Said};
 use crate::fleet::list::takeover::Files;
 use crate::fleet::list::work::number;
 use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
-use crate::fleet::proto::{capability, valid_github_project, FleetSession};
+use crate::fleet::proto::{capability, valid_github_project, FleetSession, SessionState};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{runs_on, Head, ListError, ListStore, Wish};
+use crate::fleet::server::push::watch::needs_owner;
 use crate::util::now_ms;
 
 /// Characters of a list's title.
@@ -136,6 +137,19 @@ fn shown(head: &Head, list: &Whole) -> Value {
     v["own_checks"] = Fact::ALL.iter().map(own).collect();
     v["areas"] = Area::ALL.iter().map(|a| area(list, *a)).collect();
     v
+}
+
+/// Say of each request in `v` where it stands for the owner, with these sessions there
+/// ([`crate::fleet::list::stands`]).
+fn stand(v: &mut Value, list: &Whole, here: &[FleetSession], now: u64) {
+    let session = |id: &str| here.iter().find(|s| s.info.is(id));
+    let alive = |id: &str| {
+        session(id).is_some_and(|s| !s.info.finished() && s.info.state != SessionState::Failed)
+    };
+    let waits = |id: &str| session(id).is_some_and(|s| s.offline_since.is_none() && needs_owner(s));
+    for n in list.requests.keys() {
+        v["requests"][format!("R{n}")]["stands"] = list.stands(*n, now, alive, waits);
+    }
 }
 
 /// An area with its level and what each level lets the assistant do, in the words that a view shows.
@@ -321,6 +335,7 @@ pub(super) async fn read(
     })
     .await?;
     let mut v = shown(&head, &list);
+    stand(&mut v, &list, &state.snapshot().sessions, now_ms());
     // It takes the registry's lock itself.
     if let Some(s) = setup::shown(&state, &head, &list, now_ms()) {
         v["setup"] = s;
@@ -944,6 +959,11 @@ mod tests {
             "Make the cart button green"
         );
         assert_eq!(list["messages"]["M1"]["source"], "imported");
+        for (r, its) in list["requests"].as_object().unwrap() {
+            let (at, closed) = (&its["stands"]["at"], its["closed_at"].is_u64());
+            assert_eq!(at == "done", closed, "{r} stands at {at}");
+            assert!(its["stands"]["line"].is_string());
+        }
         assert_eq!(list["taken_over"]["made"], true);
 
         // Said again, or run again: nothing.
@@ -978,6 +998,95 @@ mod tests {
         work["profile"] = json!("../x");
         let (status, _) = over(json!({"files": work})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// What the phone app reads, written from the types here: change one and this fails until the
+    /// fixture and the app's reading of it are in step. `UPDATE_MOBILE_FIXTURES=1` writes it.
+    #[test]
+    fn the_phone_app_reads_a_list_as_it_is_sent() {
+        const T: u64 = 1_796_073_776_760;
+        let passed = json!({"by": "session", "proof": "it says so", "at": T});
+        let begun = json!({"not started": passed});
+        let on = |id: &str, name: &str| json!([{"id": id, "name": name}]);
+        let read = |v: Value| -> Map<String, Value> { serde_json::from_value(v).unwrap() };
+        fn all<T: serde::de::DeserializeOwned>(v: Map<String, Value>) -> BTreeMap<u64, T> {
+            let one = |(k, v): (String, Value)| (k.parse().unwrap(), serde_json::from_value(v));
+            v.into_iter()
+                .map(one)
+                .map(|(k, v)| (k, v.unwrap()))
+                .collect()
+        }
+        let list = Whole {
+            about: serde_json::from_value(json!({
+                "title": "shop", "assistant": "a1", "running": "on",
+                "stages": [
+                    {"name": "not started", "group": "waiting"}, {"name": "building", "group": "moving"},
+                    {"name": "in review", "group": "moving"}, {"name": "live", "group": "done"},
+                ],
+            }))
+            .unwrap(),
+            requests: all(read(json!({
+                "1": {"title": "Address step", "words": "Ask for the address first", "asked_at": T,
+                    "passed": {"not started": passed, "building": passed}, "who": on("s1", "Shop: address"),
+                    "line": "2nd review, one remark left", "line_at": T + 1000, "links": ["https://github.com/example/shop/pull/12"]},
+                "2": {"title": "Coupons can be combined", "words": "Let people use two coupons", "asked_at": T,
+                    "passed": begun, "who": on("s1", "Shop: address")},
+                "3": {"title": "One of its parts", "words": "w", "asked_at": T, "parent": 2, "closed_at": T},
+                "4": {"title": "Search by colour", "words": "Search by colour too", "asked_at": T,
+                    "passed": begun, "who": on("gone", "Shop: search")},
+                "5": {"title": "Gift wrapping", "words": "Offer gift wrapping", "asked_at": T},
+                "6": {"title": "Empty cart", "words": "Say something nice there", "asked_at": T,
+                    "passed": begun, "who": on("s1", "Shop: address")},
+                "7": {"title": "Postcode check", "words": "Check the postcode", "asked_at": T,
+                    "closed_at": T + 5, "note": "it is out"},
+            }))),
+            questions: all(read(json!({
+                "1": {"text": "Which line for the empty cart?", "options": [
+                        {"label": "Nothing here yet", "text": "Short."}, {"label": "Your cart is empty"}],
+                    "pick": 1, "why": "You like it short.", "detail": "Today it says nothing.", "kind": "wording",
+                    "pictures": [{"path": "/home/user/shop/1.png", "caption": "Today", "session": "s1"}],
+                    "request": 6, "areas": {"look": "all"}, "at": T + 2000},
+                "2": {"text": "Delete the 340 test orders?", "options": [{"label": "Delete them for good"}, {"label": "No"}],
+                    "kind": "data", "for_good": true, "run": {"text": "shop orders", "on": "mini-1"}, "at": T + 1000},
+                "3": {"text": "Old one", "kind": "look", "at": T, "settled_at": T},
+            }))),
+            ..Whole::default()
+        };
+        let head = Head {
+            id: "l1".into(),
+            profile: "claude".into(),
+            project: "example/shop".into(),
+            machine: Some("mini-1".into()),
+            rev: 7,
+            made_at: T,
+        };
+        let s1 = FleetSession {
+            machine: "mini-1".into(),
+            info: SessionInfo {
+                session_id: "s1".into(),
+                state: SessionState::Working,
+                ..SessionInfo::default()
+            },
+            placement: None,
+            offline_since: None,
+        };
+        let mut v = shown(&head, &list);
+        stand(&mut v, &list, &[s1], T + 60_000);
+        v["now"] = json!(T + 60_000);
+        // What the app doesn't read would only make the file change more often.
+        let its = v.as_object_mut().unwrap();
+        its.retain(|k, _| !["own_checks", "areas"].contains(&k.as_str()));
+        let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"));
+        let path = root.join("apps/mobile/core/src/commonTest/fixtures/list.json");
+        if std::env::var_os("UPDATE_MOBILE_FIXTURES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let there = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            there == text,
+            "run UPDATE_MOBILE_FIXTURES=1 cargo test --lib the_phone_app_reads and mend the app"
+        );
     }
 
     #[tokio::test]
