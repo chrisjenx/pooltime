@@ -1852,3 +1852,44 @@ async fn an_answer_that_may_have_arrived_is_not_called_unsent() {
     assert_eq!(v["maybe"], true, "{v}");
     assert!(!v["note"].as_str().unwrap().starts_with("Not sent"), "{v}");
 }
+
+/// Left for an earlier answer, a question is not lost: the page comes back to it before it goes on.
+#[tokio::test]
+async fn one_that_was_left_to_change_an_earlier_answer_comes_back() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.yes().await;
+    t.next().await;
+    assert_eq!(t.move_on("go", json!({"to": 0})).await["stack"]["more"], 2);
+    let v = t.next().await;
+    assert_eq!((asked(&v), &v["step"]), ("Which colour?", &json!(1)), "{v}");
+    t.yes().await;
+    assert_eq!(asked(&t.next().await), "Send it Friday?");
+}
+
+/// Whether the answer from here is the one that went is said of the question on the screen.
+#[tokio::test]
+async fn the_page_is_told_whether_its_own_answer_went() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    assert_eq!(t.now().await["ours"], false);
+    t.yes().await;
+    assert_eq!(t.now().await["ours"], true);
+    t.next().await;
+    assert_eq!(t.move_on("go", json!({"to": 0})).await["ours"], true);
+}
+
+/// An earlier one that may have arrived before what is there keeps its line.
+#[tokio::test]
+async fn an_earlier_answer_that_may_have_arrived_keeps_its_line() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    *f.lost.lock().unwrap() = true;
+    t.answer(json!({"picked": [2]})).await;
+    t.next().await;
+    f.list.lock().unwrap()["questions"]["Q7"]["answer"] =
+        json!({"picked": 1, "at": 2, "source": "pressed"});
+    until(|| matches!(t.told.lock().unwrap().last(), Some(Tell::Back(_)))).await;
+    let v = t.now().await;
+    assert_eq!(v["stack"]["lines"][0]["state"], "unsure", "{v}");
+}

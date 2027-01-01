@@ -94,7 +94,14 @@ page can answer all that waits on that assistant's page. It stays as narrow as t
   question came up.
 - A second page with the key ends every step.
 
+A question left for an earlier answer comes back before anything new. A board's questions are named at the end, not
+shown in turn.
+
 A page opened from a session, by `Ctrl+P` there or by a click on a board, has its one question as before.
+
+While a session is open in the view, the view says nothing more to the page. The page goes by what was answered there
+for 5 seconds, then reads the question itself: an answer of the view's that has not arrived by then shows as open
+again.
 
 ## When something is different by then
 

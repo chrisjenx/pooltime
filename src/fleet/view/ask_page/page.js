@@ -281,6 +281,7 @@ function row(l) {
     waiting: ['warn', `Not there yet, trying again: ${l.who}`, l.back && 'Take back',
       () => call('back', {}, undefined, l.step).then(() => move('go', { to: l.step }), err => err.status === undefined && lost())],
     failed: ['warn', `Your answer to ${l.who} was not sent`, 'Go to it', () => move('go', { to: l.step })],
+    unsure: ['warn', `Your answer to ${l.who} may have arrived before another one`, 'Go to it', () => move('go', { to: l.step })],
   }[l.state];
   return el('div', { className: `done ${kind}`, role: 'status' }, el('span', {}, el('b', {}, title), quoted(l.said)), what && !gone && does(what, press(click)));
 }
@@ -450,7 +451,9 @@ function take({ ask: asks, note, maybe, ...now }) {
   heard = now;
   sending = false;
   out = ['sending', 'waiting'].includes(now.state);
-  if (went && (now.state === 'answered' || (now.state === 'open' && (asks ?? ask)?.answer))) {
+  // Left with its answer on the way: it went only where the view says so.
+  if (went && now.state === 'open' && !now.ours) went = false;
+  if (went && now.ours && (now.state === 'answered' || (now.state === 'open' && (asks ?? ask)?.answer))) {
     mine = { given: copy(given) };
     base = mine.given;
     for (const p of given.flatMap(g => g.pictures)) p.id = undefined;

@@ -88,6 +88,18 @@ impl Steps {
             .filter(|w| w.of.is_some() && w.key.as_ref().is_some_and(|k| !self.had(k)))
     }
 
+    /// Those beside the one on the screen that were left without an answer, and not by skipping: to change an
+    /// earlier one, say.
+    fn unanswered<'a>(&'a self, all: &'a [Waiting]) -> impl Iterator<Item = usize> + 'a {
+        (self.all.iter().enumerate())
+            .filter(move |(i, s)| {
+                let n = s.page.now();
+                let open = n.is == Is::Open && n.said.is_none();
+                open && !s.skipped && *i != self.at && all.iter().any(|w| w.key == s.key)
+            })
+            .map(|(i, _)| i)
+    }
+
     /// The answers that the page says something of, beside the one on the screen.
     fn lines(&self) -> Vec<Value> {
         let mut all = Vec::new();
@@ -125,7 +137,8 @@ impl Steps {
         let theirs = all.iter().filter(|w| w.of.is_none()).map(|w| &w.title);
         let found = (self.only.iter()).filter(|(k, _)| stands(&Some(k.clone())).is_some());
         let only: Vec<&String> = theirs.chain(found.map(|(_, t)| t)).collect();
-        json!({"more": self.left(all).count(), "lines": self.lines(), "end": self.end,
+        let more = self.left(all).count() + self.unanswered(all).count();
+        json!({"more": more, "lines": self.lines(), "end": self.end,
             "skipped": skipped, "only": only})
     }
 }
@@ -136,6 +149,9 @@ impl Now {
     fn line(&self) -> Option<(&'static str, bool, bool)> {
         if self.failed {
             return Some(("failed", false, false));
+        }
+        if self.unsure {
+            return Some(("unsure", false, false));
         }
         let list = matches!(&self.it, Some(i) if matches!(i.to, question::To::List { .. }));
         let answered = matches!(&self.it, Some(i) if i.ask.answer.is_some());
@@ -244,11 +260,17 @@ impl Pages {
         self.stacks().get(list).cloned().unwrap_or_default()
     }
 
-    /// `out`, which is of the question on the screen, with where that is among the others.
-    pub(super) fn among(&self, tab: &Tab, mut out: Value) -> Value {
-        if let Some(list) = &tab.list {
-            let all = self.stack(list);
-            let steps = tab.steps();
+    /// What `of` says of the question on the screen, with where that is among the others: both of one moment.
+    pub(super) fn among(&self, tab: &Tab, of: impl FnOnce(&mut Now) -> Value) -> Value {
+        let all = tab.list.as_ref().map(|l| self.stack(l));
+        let steps = tab.steps();
+        let (mut out, ours) = {
+            let mut n = steps.all[steps.at].page.now();
+            let ours = n.said.is_some() && !n.failed && !n.unsure;
+            (of(&mut n), ours)
+        };
+        if let Some(all) = all {
+            out["ours"] = json!(ours);
             out["step"] = json!(steps.at);
             out["turn"] = json!(steps.turn);
             out["stack"] = steps.told(&all);
@@ -282,6 +304,16 @@ impl Pages {
         }
         loop {
             let all = self.stack(list);
+            {
+                let mut s = tab.steps();
+                let back = s.unanswered(&all).next();
+                if let Some(i) = back {
+                    (s.at, s.end, s.turn) = (i, false, s.turn + 1);
+                    let mut n = s.all[i].page.now();
+                    (n.came_up, n.read_at) = (Some(Instant::now()), None);
+                    break;
+                }
+            }
             let next = {
                 let s = tab.steps();
                 let w = s.left(&all).next();

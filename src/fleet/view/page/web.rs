@@ -188,7 +188,9 @@ impl App {
         for r in p.rows.iter().filter(|r| open(&r.key)) {
             // One whose machine is away can't be answered before that is back.
             let away = matches!(self.shut_now(&r.key), Some(super::Shut::Offline(_)));
-            let of = p.in_browser(&r.key).or_else(|| self.on_board(&r.key));
+            // Not a board's: its row is the session's, whatever it asks, so its next question would not be told
+            // from the one just answered.
+            let of = p.in_browser(&r.key);
             all.push(Waiting {
                 key: Some(r.key.clone()),
                 of: of.filter(|_| !away),

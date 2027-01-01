@@ -527,6 +527,29 @@ tests['an answer that may have arrived is not listed as unsent'] = async () => {
   assert.ok(!p.leaves());
 };
 
+tests['back on one whose answer did not go, the words are still unsent'] = async () => {
+  for (const change of [false, true]) {
+    const had = change ? has(2, 'No') : {};
+    let now = among(0, 1, asks('v1', 'Build it?', had));
+    const p = await open({
+      now: () => now, answer: () => (now = among(0, 1, { state: 'waiting', why: 'Away.', back: true, ours: true })),
+      next: () => (now = second({ lines: [line({ state: 'failed' })] })),
+      go: () => (now = among(0, 1, { ...asks('v3', 'Build it?', has(1, 'Never mind')), turn: 2, ours: false })),
+    });
+    if (change) { p.wait(2000); await p.press(p.button('Change it')); }
+    p.write('MY WORDS');
+    p.wait(2000);
+    await p.send();
+    p.wait(2000);
+    await p.press(p.button('Go to it'));
+    const seen = p.main.textContent + (p.main.querySelector('textarea')?.value ?? '');
+    assert.match(seen, /MY WORDS/, `change: ${change}`);
+    // In the field again where they were changing an answer, else beside the one that is there, to copy.
+    if (change) assert.ok(p.leaves());
+    else assert.match(seen, /Not sent:/);
+  }
+};
+
 const began = performance.now();
 for (const [name, t] of Object.entries(tests)) {
   await t().catch(e => { throw new Error(`${name}: ${e.stack}`); });

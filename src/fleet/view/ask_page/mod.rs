@@ -157,6 +157,8 @@ struct Now {
     said: Option<(String, Instant)>,
     /// That answer did not go.
     failed: bool,
+    /// It may have arrived before the answer that is there now.
+    unsure: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -566,13 +568,12 @@ impl Pages {
         let (mut turned, mut listed) = (tab.turned.subscribe(), self.0.listed.clone());
         let until = tokio::time::Instant::now() + EVERY;
         let other = || {
-            let page = tab.current();
-            let (stands, version) = {
-                let n = page.now();
-                let version = n.it.as_ref().map(|i| i.ask.version.clone());
-                (n.stands(), version)
-            };
-            has.is.as_ref() != Some(&self.among(tab, stands)) || has.version != version
+            let mut version = None;
+            let is = self.among(tab, |n| {
+                version = n.it.as_ref().map(|i| i.ask.version.clone());
+                n.stands()
+            });
+            has.is.as_ref() != Some(&is) || has.version != version
         };
         loop {
             if other() {
@@ -704,7 +705,8 @@ impl Pages {
         }
         n.turn += 1;
         n.is = Is::Sending;
-        (n.said, n.failed) = (Some((says(&it, &a.answers), Instant::now())), false);
+        (n.said, n.failed, n.unsure) =
+            (Some((says(&it, &a.answers), Instant::now())), false, false);
         let (pages, its, turn) = (self.clone(), page.clone(), n.turn);
         let way = Way::new(pictures.len());
         let goes = it.answer(&a.answers, &way);
@@ -763,11 +765,7 @@ impl Pages {
                     is(&mut |n| {
                         n.is = Is::Open;
                         read.take().into_iter().for_each(|r| n.take(r));
-                        n.maybe = maybe;
-                        if maybe {
-                            // No line on a later question says that this one is there.
-                            n.said = None;
-                        }
+                        (n.maybe, n.unsure) = (maybe, maybe);
                         n.note = Some(match maybe {
                             true => "Your answer from here may have arrived before what is there now. Look at it.".into(),
                             false => "Not sent: the question changed. Look at it again.".into(),
@@ -1091,10 +1089,7 @@ async fn told(
     };
     let page = &page;
     // How the question on the screen stands, among the others.
-    let now = |has: Option<&str>| {
-        let told = tab.current().now().told(has);
-        axum::Json(pages.among(tab, told)).into_response()
-    };
+    let now = |has: Option<&str>| axum::Json(pages.among(tab, |n| n.told(has))).into_response();
     match path {
         "/now" => {
             let has: Has = serde_json::from_slice(body).map_err(|_| bad())?;
