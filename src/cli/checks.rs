@@ -194,6 +194,7 @@ impl Waiter {
     fn run(&self) -> End {
         // The time slept, not the clock: a laptop that was asleep hasn't waited.
         let mut waited = Duration::ZERO;
+        let pull = matches!(self.what, What::Pull { .. });
         let mut failures = 0;
         let mut before: Option<Vec<Check>> = None;
         // What `gh pr checks` didn't take for the end, and when it said so.
@@ -238,7 +239,7 @@ impl Waiter {
                             Some((_, PENDING)) => not_yet = Some((now.clone(), waited)),
                             Some(end) => return end,
                             // It may know of a later run in place of the failed one.
-                            None if any("pending") => not_yet = Some((now.clone(), waited)),
+                            None if pull && any("pending") => not_yet = Some((now.clone(), waited)),
                             None => {
                                 let code = if any("fail") { FAILED } else { PASSED };
                                 return (table(&now), code);
@@ -417,6 +418,10 @@ esac"#,
         assert_eq!((said.as_str(), code), ("a\tpass\thttps://x/a", PASSED));
         assert_eq!(asked_gh(&calls), 0);
         assert!(calls[0].contains("repos/acme/app/commits/main/check-runs"));
+        // One that failed ends it, whatever still waits.
+        let looks = [runs(&[("a", "completed", "failure"), ("b", "queued", "")])];
+        let ((_, code), _) = wait("acme/app@main", "", &looks, "", 1);
+        assert_eq!((code, slept()), (FAILED, 0));
     }
 
     #[test]
