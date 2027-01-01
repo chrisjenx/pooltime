@@ -138,7 +138,10 @@ import dev.pooltime.ui.components.DismissedFlag
 import dev.pooltime.ui.components.FLAG_TEXT
 import dev.pooltime.ui.components.WITH_TEXT
 import dev.pooltime.ui.components.LinkBanner
+import dev.pooltime.ui.components.AppUpdateBar
 import dev.pooltime.ui.components.UpdateBar
+import dev.pooltime.ui.components.rememberAppUpdate
+import dev.pooltime.ui.platform.rememberAppInstaller
 import dev.pooltime.ui.components.SessionColorBarWidth
 import dev.pooltime.ui.components.sessionColor
 import dev.pooltime.ui.components.sessionColorBar
@@ -228,6 +231,9 @@ fun SessionsScreen(
                     KeptBar(notes) { haptics.tap(); onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.session, name = it.name)) }
                 }
                 ui.updateProblem?.let { UpdateBar(it, onDismiss = { vm.dismissUpdate(it) }) }
+                // Beside an open session (a wide window) the installer never opens by itself: it may be typed in.
+                val update = rememberAppUpdate(rememberAppInstaller(), here = selectedId == null)
+                if (update != null && (ui.link == Link.Live || update.ui.wanted)) AppUpdateBar(update)
             }
         },
         floatingActionButton = {

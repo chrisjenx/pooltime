@@ -26,5 +26,6 @@ class AndroidFileCache(private val context: Context) : FileCache {
         File(context.cacheDir, "shared").deleteRecursively()
         File(context.cacheDir, dev.pooltime.core.media.AndroidMediaFiles.DIR).deleteRecursively()
         File(context.cacheDir, dev.pooltime.core.update.AndroidAppPackages.DIR).deleteRecursively()
+        File(context.cacheDir, dev.pooltime.core.update.AndroidAppPackages.OWN).deleteRecursively()
     }
 }

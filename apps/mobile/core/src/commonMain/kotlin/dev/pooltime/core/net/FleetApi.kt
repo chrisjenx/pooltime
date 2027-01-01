@@ -586,6 +586,28 @@ class FleetApi(
     }
 
     /** `GET /fleet/v1/push`: whether the server sends pushes, and Android's Firebase identifiers. */
+    /** The app that belongs to the server's release; null from a server that offers none. */
+    suspend fun appOffer(): dev.pooltime.core.update.AppAnswer? = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/app")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+        }
+        // One from before it handed out apps.
+        if (resp.status.value == 404) return@call null
+        decode(checked(resp).bodyAsText(), dev.pooltime.core.update.AppAnswer.serializer())
+    }
+
+    /** At most [len] bytes of the app of [version] from [offset], with its whole size. */
+    suspend fun appPart(version: String, offset: Long, len: Long): FetchedFile = call {
+        val ok = checked(
+            http.request {
+                fleet(HttpMethod.Get, "/app/${seg(version)}?offset=$offset&len=$len")
+                timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+            },
+        )
+        FetchedFile(ok.readRawBytes(), at = null, size = ok.headers[FILE_SIZE_HEADER]?.toLongOrNull())
+    }
+
     suspend fun pushConfig(): dev.pooltime.core.push.PushConfig = call {
         val resp = http.request {
             fleet(HttpMethod.Get, "/push")
