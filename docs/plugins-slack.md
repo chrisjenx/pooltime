@@ -105,8 +105,8 @@ machine, and whether your phone gets pooltime's push notifications).
   its card, edited in place. History stays in the Home tab and the session itself.
 - Your own thread replies are deleted with their card when the user token is set; without it,
   Slack leaves a "message deleted" stub.
-- Cards are remembered across restarts: on start, cards whose session still waits are kept, the
-  rest are deleted.
+- Cards are remembered when the plugin restarts: cards whose session still waits are kept, the
+  rest are deleted. When pooltime itself restarts they may be posted again.
 
 ## With the pooltime app on your phone
 
@@ -146,7 +146,7 @@ Escalation timers live in memory: after a plugin restart, a session that still w
   `ACME-123` link to Linear when `linear_workspace` and `linear_prefix` are set. Local file links
   show as names.
 - Local images the session pointed at since your last message (mocks, screenshots;
-  png/jpg/gif/webp, up to 4, 8 MB each) are read from its machine and uploaded into the card's
+  png/jpg/gif/webp, up to 4, 6 MB each) are read from its machine and uploaded into the card's
   thread, and deleted with it. This needs the `files:write` scope; without it the thread says so
   once.
 - Then the ask: each question, or the session's "needs" line in bold.
@@ -161,9 +161,9 @@ Escalation timers live in memory: after a plugin restart, a session that still w
 ## Answering from Slack
 
 - **Question prompts:** each question is listed once on the card.
-  - One question: a button per option, plus **Other…**. The "(Recommended)" option comes first
+  - One question with one answer: a button per option, plus **Other…**. The "(Recommended)" option comes first
     and is highlighted.
-  - Several questions: **Answer…**, plus **Go with recommended** when every question has a
+  - Several questions, or one that takes several answers: **Answer…**, plus **Go with recommended** when every question has a
     recommended option.
   - **Answer…** opens a form mirroring the terminal dialog: each question's options (radio
     buttons, or checkboxes for pick-any questions), plus "Or answer in your own words". A
@@ -173,7 +173,8 @@ Escalation timers live in memory: after a plugin restart, a session that still w
 - **Suggested reply** button when Claude Code offers one, and **Stop job** (asks to confirm).
 - **Dismiss** hides a card without answering. The session keeps waiting (still in the Home
   tab); you get a fresh card when it asks something new.
-- **Thread reply:** any text in a card's thread goes to that session, as your next message.
+- **Thread reply:** any text in a card's thread goes to that session, as your next message
+  (of a message with a file, only the text).
 - Every form opens at once with "Loading…" and fills in a moment later, so a slow machine never
   makes Slack reject the click.
 
@@ -184,7 +185,7 @@ Escalation timers live in memory: after a plugin restart, a session that still w
   session finishes, or on **Stop watching**, and is then deleted. Tool output is never posted;
   summaries are short, and anything after `Bearer `, `xoxb-`, `ghp_`, `sk-`, `token=` and the
   like is masked.
-- **Home tab:** a live list of sessions on all machines, waiting ones first, each with
+- **Home tab:** a live list of sessions on all machines (30 at most), waiting ones first, each with
   **Reply…**, **Watch** and **Stop**. It refreshes when a session's state changes; activity
   changes at most every 15 s.
 - **Start a job…** on the Home tab: prompt, repo, model and an optional name. The repo picker

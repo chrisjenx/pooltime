@@ -927,7 +927,8 @@ async fn e2e_a_question_closed_as_no_longer_needed_lets_its_session_go_on() {
     assert!(r.json(&running).send().await.unwrap().status().is_success());
 
     let s = rig.start_session(&shop).await;
-    let script = "while sleep 1; do echo on >> beats; done\n";
+    // It ends with its folder, and by itself: stopping Claude Code leaves it running.
+    let script = "i=0\nwhile [ -e beat.sh ] && [ $((i += 1)) -lt 1800 ] && sleep 1; do echo on >> beats; done\n";
     std::fs::write(s.folder.join("beat.sh"), script).unwrap();
     let (code, out) = reply(&rig, &s.sid, json!({ "text": "ASK-IT" })).await;
     assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");

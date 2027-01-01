@@ -30,7 +30,7 @@ use crate::fleet::peers::entry::{
 };
 use crate::fleet::peers::line;
 use crate::fleet::peers::standin::{sock_dir_or, FromChild, ToChild, FALLBACK_SOCK_DIR};
-use crate::fleet::proto::{Command, PeerEntry, RemotePeer, SessionInfo, PEER_ASLEEP};
+use crate::fleet::proto::{Command, PeerEntry, RemotePeer, SessionInfo, FOLDER_GONE, PEER_ASLEEP};
 
 /// `(profile, machine, session_id)` of a session that has a stand-in here: a remote one, or a
 /// sleeping one of this machine.
@@ -1686,7 +1686,10 @@ impl std::fmt::Display for RelayError {
         match self {
             RelayError::UnknownSender => f.write_str("unknown sender"),
             RelayError::UnknownTarget => f.write_str("unknown target"),
-            RelayError::Refused(e) => write!(f, "refused: {e}"),
+            // The target's own words may say it already.
+            RelayError::Refused(e) => {
+                write!(f, "refused: {}", e.strip_prefix("refused: ").unwrap_or(e))
+            }
             RelayError::Timeout => f.write_str("timed out"),
             RelayError::Unreachable(e) => write!(f, "unreachable: {e}"),
         }
@@ -2443,8 +2446,14 @@ impl PeerManager {
         if let Some(s) = self.live_socket(profile, session_id, None).await {
             return Ok((s, None));
         }
-        let not_started =
-            |why: &str| anyhow::anyhow!("that session is asleep and did not start: {why}");
+        let not_started = |why: &str| {
+            // What to do about it is its user's to read: making an empty folder helps no session.
+            let why = match why.starts_with(FOLDER_GONE) {
+                true => FOLDER_GONE,
+                false => why,
+            };
+            anyhow::anyhow!("that session is asleep and did not start: {why}")
+        };
         let asked_ms = crate::util::now_ms();
         let mut woken = match (&self.waker, wake_until) {
             (Some(w), Some(until)) => {
@@ -4715,7 +4724,7 @@ mod tests {
             woken.restart = Some(tokio::spawn(async move {
                 tokio::time::sleep(slow).await;
                 if fails {
-                    bail!("claude respawn failed: its folder is gone");
+                    bail!("its folder is gone. Make it again, then try again: mkdir -p '/r/app'");
                 }
                 match up_after {
                     None => up(),
@@ -4875,10 +4884,11 @@ mod tests {
         assert!(
             c.contains(
                 "message to watcher item on mini-1 not delivered: that session is asleep and \
-                 did not start: claude respawn failed: its folder is gone."
+                 did not start: its folder is gone."
             ),
             "{c}"
         );
+        assert!(!c.contains("mkdir"), "that is its user's to do: {c}");
         assert_eq!(m.standins().await.len(), 1, "it still sleeps");
     }
 
@@ -4983,7 +4993,7 @@ mod tests {
         let out = beside_reports(&m, sid, m.on_inbound(&k, &line, &relay)).await;
         assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
         let got = fake.delivered.lock().unwrap().clone();
-        assert!(content_of(&got[0].1).contains("did not start: claude respawn failed"));
+        assert!(content_of(&got[0].1).contains("did not start: its folder is gone."));
         assert_eq!(m.standins().await, [k], "listed all along");
     }
 

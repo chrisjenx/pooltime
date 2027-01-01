@@ -147,9 +147,12 @@ fn logs_shows_the_last_lines() {
     let (ok, out, _) = run(home.path(), &["logs", "demo", "-n", "2"]);
     assert!(ok);
     assert_eq!(out, "two\nthree\n");
-    let (ok, _, err) = run(home.path(), &["logs", "other"]);
+    let (ok, _, err) = run(home.path(), &["logs", "slack"]);
     assert!(ok);
     assert!(err.contains("No log"), "{err}");
+    let (ok, _, err) = run(home.path(), &["logs", "other"]);
+    assert!(!ok);
+    assert!(err.contains("no plugin other"), "{err}");
 }
 
 fn status(home: &Path) -> String {

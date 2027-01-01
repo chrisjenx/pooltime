@@ -81,7 +81,7 @@ Response headers worth knowing:
 |---|---|
 | `x-pooltime-request-id` | the journal id (every response) |
 | `x-pool-account` | the account that served |
-| `x-pool-upstream-rejected: 1` | Anthropic refused the request itself (e.g. a header-less 429); passed through, no account benched, no failover |
+| `x-pool-upstream-rejected: 1` | Anthropic refused the request itself (e.g. a header-less 429, as for a request that isn't from Claude Code); passed through, no account benched, no failover |
 | `x-pool-route` | the request was routed as Claude Code's auto-mode safety classifier |
 
 ## 4. Account history

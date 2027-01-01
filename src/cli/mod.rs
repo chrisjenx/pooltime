@@ -155,7 +155,8 @@ pub enum Command {
     /// Set up an assistant for this folder's repository, or open its page: you say what you want, it
     /// runs the sessions.
     Assistant(assistant::AssistantArgs),
-    /// Manage the fleet from a joined admin view: onboard a machine over SSH in one command.
+    /// Manage the fleet from a joined view: set up, update and rename machines, move and restart
+    /// sessions, and see which permission prompts come up.
     #[command(subcommand)]
     Fleet(fleet::FleetCmd),
     /// Plugins: list, install, enable or disable them, read their logs, run one in the foreground.
@@ -231,12 +232,40 @@ pub(crate) fn path_or_empty() -> impl clap::builder::TypedValueParser<Value = st
     clap::builder::OsStringValueParser::new().map(std::path::PathBuf::from)
 }
 
+/// What a shell reports for a command that SIGPIPE ended: 128 + 13.
+const CLOSED_PIPE: i32 = 141;
+
+/// [`run`], ending quietly when what reads the output closes it first (`pooltime status | head -1`).
+/// Rust ignores SIGPIPE, so `println!` panics there; the panic still unwinds, so what a command undoes
+/// on its way out is undone, but it prints nothing.
+pub fn run_quiet_on_closed_pipe(args: Vec<OsString>) -> anyhow::Result<i32> {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !closed_pipe(info.payload()) {
+            default(info);
+        }
+    }));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args))) {
+        Ok(done) => done,
+        Err(p) if closed_pipe(p.as_ref()) => Ok(CLOSED_PIPE),
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// Whether a panic is `println!`'s for a standard output that nobody reads any more.
+fn closed_pipe(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload
+        .downcast_ref::<String>()
+        .is_some_and(|m| m.starts_with("failed printing to stdout") && m.contains("Broken pipe"))
+}
+
 /// Parse `args` (including argv[0]) and run; returns the process exit code.
 pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(e) => {
-            e.print()?;
+            // The reader may be gone (`pooltime --help | head -1`): nothing to say then.
+            let _ = e.print();
             return Ok(e.exit_code());
         }
     };

@@ -206,6 +206,16 @@ fn clean(policy: &CleanupConfig, cx: &Setup<'_>, dry: bool, tally: &mut Tally) -
     let after = |n: u64| (n > 0).then(|| days(n));
     let extras_after = after(policy.conversation_extras_days);
     let all_after = after(policy.conversation_days);
+    // What goes of a session next, and when: its bytes matter only to who asks with a dry run.
+    let next = |s: &Session| {
+        let extras = extras_after.filter(|_| !s.targets(Part::Extras).is_empty());
+        let (part, after) = match extras {
+            Some(a) => (Part::Extras, a),
+            None => (Part::All, all_after?),
+        };
+        let bytes = s.files_of(part).iter().map(|f| f.len).sum();
+        Some((s.written()?.checked_add(after)?, bytes))
+    };
     let gone_file = cx.state_dir.join(GONE_FILE);
     let now_ms = ms(cx.now);
     let pause = Duration::from_secs(policy.interval_minutes.saturating_mul(120));
@@ -231,12 +241,13 @@ fn clean(policy: &CleanupConfig, cx: &Setup<'_>, dry: bool, tally: &mut Tally) -
             } else if extras_after.is_some_and(|a| quiet >= a) {
                 Part::Extras
             } else {
-                tally.keep(&l.profile, "not old enough", 0);
+                tally.wait(&l.profile, "not old enough", next(&s), cx.dry_run);
                 continue;
             };
             let targets = s.targets(part);
             if targets.is_empty() {
-                tally.keep(&l.profile, "only the conversation is left", 0);
+                let why = "only the conversation is left";
+                tally.wait(&l.profile, why, next(&s), cx.dry_run);
             } else if Duration::from_millis(now_ms.saturating_sub(since)) < GONE_FOR {
                 tally.keep(&l.profile, "on no list for less than a day", size(&targets));
             } else {
@@ -675,6 +686,8 @@ struct Count {
     action: Action,
     sessions: u32,
     bytes: u64,
+    /// When the first and the last of them go, for a dry run.
+    due: Option<(SystemTime, SystemTime)>,
 }
 
 impl Tally {
@@ -684,6 +697,7 @@ impl Tally {
             action,
             sessions: 0,
             bytes: 0,
+            due: None,
         });
         e.sessions += 1;
         e.bytes = e.bytes.saturating_add(bytes);
@@ -691,6 +705,20 @@ impl Tally {
 
     fn keep(&mut self, profile: &Path, why: &str, bytes: u64) {
         self.count(profile, 2, Action::Kept, why.to_owned(), bytes);
+    }
+
+    /// Kept until `next`, when that is known: its time and what it frees. Said in a dry run only, as the
+    /// dates would make every pass's line in the log another one.
+    fn wait(&mut self, profile: &Path, why: &str, next: Option<(SystemTime, u64)>, say: bool) {
+        let Some((at, bytes)) = next.filter(|_| say) else {
+            return self.keep(profile, why, 0);
+        };
+        self.keep(profile, why, bytes);
+        let key = (profile.join("projects"), 2, why.to_owned());
+        if let Some(c) = self.0.get_mut(&key) {
+            let (first, last) = c.due.unwrap_or((at, at));
+            c.due = Some((first.min(at), last.max(at)));
+        }
     }
 
     fn fail(&mut self, profile: &Path, why: String) {
@@ -706,7 +734,14 @@ impl Tally {
     }
 
     fn report(self, report: &mut PassReport) {
-        for ((target, _, why), count) in self.0 {
+        for ((target, _, mut why), count) in self.0 {
+            if let Some((first, last)) = count.due {
+                let day = |t: SystemTime| time::OffsetDateTime::from(t).date();
+                why.push_str(&match (day(first), day(last)) {
+                    (a, b) if a == b => format!(", goes on {a}"),
+                    (a, b) => format!(", goes between {a} and {b}"),
+                });
+            }
             let (action, n, bytes) = (count.action, count.sessions, count.bytes);
             let (at, target) = (crate::util::now_ms(), target.to_string_lossy().into_owned());
             match action {

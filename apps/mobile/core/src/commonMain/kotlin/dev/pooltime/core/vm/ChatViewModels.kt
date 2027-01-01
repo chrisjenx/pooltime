@@ -160,7 +160,7 @@ class ChatViewModel(
         val l = local.value
         if (l.draft.isBlank() && l.images.isEmpty()) return
         if (l.editing) {
-            chat.editLast(conversationId, l.draft)
+            chat.editLast(conversationId, l.draft, l.images)
             // Back to the draft that was put aside for the edit, if any.
             val d = drafts.load(draftKey)
             local.value = ChatUi(draft = d.text, images = d.images.map { ChatImage(it.type, it.data) })

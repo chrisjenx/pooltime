@@ -20,6 +20,7 @@ mod script;
 mod setup;
 #[cfg(test)]
 pub(super) mod tests;
+mod web;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -43,6 +44,7 @@ pub use data::{heads, Head, NotRead, Read, Waits};
 pub(super) use draw::{layout, paint, Layout};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use setup::Ask as SetupAsk;
+pub(super) use web::{FromWeb, Here};
 
 /// How often the lists are asked for while one is open, and while none is.
 const EVERY: Duration = Duration::from_millis(1500);
@@ -246,6 +248,8 @@ struct Held {
     state: HeldState,
     /// To the task that sends it, while a session is open.
     go: Option<watch::Sender<Go>>,
+    /// The id of one from a page in the browser, which sends it.
+    web: Option<String>,
 }
 
 /// What an answer that is on its way by itself is to do.
@@ -335,6 +339,8 @@ pub struct Lists {
     just: HashMap<String, (Instant, Option<String>)>,
     /// The answers to prompts on their way, by the prompt's id.
     prompts: HashMap<String, Pressed>,
+    /// The answers on their way from the browser, by their ids, whose dialogs are among `given` only for them.
+    web: HashSet<String>,
 }
 
 /// An answer to a permission prompt on its way.
@@ -1272,6 +1278,7 @@ impl App {
             due: now + if for_good { HOLD_FOR_GOOD } else { HOLD },
             state: HeldState::Holding,
             go: None,
+            web: None,
         });
     }
 
@@ -1292,7 +1299,7 @@ impl App {
     /// view ends.
     pub(super) fn answers_due(&mut self, now: Instant, all: bool, at_once: bool) -> Vec<Send> {
         let mut out = Vec::new();
-        for h in &mut self.lists.held {
+        for h in self.lists.held.iter_mut().filter(|h| h.web.is_none()) {
             // One that went by itself while a session was open.
             if let Some(go) = h.go.take() {
                 let (tell, back) = match at_once {
@@ -1401,7 +1408,8 @@ impl App {
 
     /// The answers that the server did not confirm, for the end of the view.
     pub(super) fn answers_unsent(&self) -> Vec<String> {
-        let gone = |h: &&Held| !matches!(h.state, HeldState::Sent(_));
+        // A page in the browser says it of its own.
+        let gone = |h: &&Held| !matches!(h.state, HeldState::Sent(_)) && h.web.is_none();
         let mut out = Vec::new();
         match self.lists.held.iter().filter(gone).count() {
             0 => {}

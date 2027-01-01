@@ -1472,6 +1472,9 @@ impl App {
             return;
         }
         // Back to what it was: nothing goes until it is answered again.
+        if !self.web_taken_back(&key) {
+            return self.page().note("it is on its way by now", now);
+        }
         let list = self.page().list.clone();
         let held = &mut self.lists.held;
         let i = held.iter().position(|h| h.key == key && h.list == list);

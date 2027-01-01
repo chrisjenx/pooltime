@@ -4,6 +4,7 @@ import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.outbox.approval
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.sessions.asksItself
+import dev.pooltime.core.sessions.cut
 import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.util.clockTime
 import dev.pooltime.core.util.localOffsetMs
@@ -13,7 +14,7 @@ import dev.pooltime.core.vm.Stand
 /** An answer as a line quotes it: its first line, not too much of it. */
 fun quoted(answer: String, max: Int = 48): String {
     val line = answer.trim().lineSequence().firstOrNull().orEmpty().trim()
-    val cut = if (line.length > max) line.take(max - 1).trimEnd() + "…" else if (line.length < answer.trim().length) "$line…" else line
+    val cut = if (line.length > max) cut(line, max) else if (line.length < answer.trim().length) "$line…" else line
     return "“$cut”"
 }
 

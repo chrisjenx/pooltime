@@ -24,6 +24,12 @@ const TOKEN_PREFIXES: &[&str] = &[
     "rk_live_",
     "AKIA",
     "AIza",
+    // pooltime's own: machine and view tokens, a machine's pool key, client keys, join codes.
+    "ptf_",
+    "ptk_",
+    "ptc_",
+    "ptj1.",
+    "ptj2.",
 ];
 
 /// Key names whose value is a secret (case-insensitive; also as the last part of a longer name:
@@ -42,6 +48,7 @@ const KEYS: &[&str] = &[
     "credential",
     "credentials",
     "private_key",
+    "proxy_key",
     "access_key",
     "secret_access_key",
 ];
@@ -238,6 +245,14 @@ mod tests {
         assert_eq!(r("use xoxb-FAKE-0000-abc now"), "use xoxb-••• now");
         assert_eq!(r("(ghp_FAKEFAKEFAKE)"), "(ghp_•••)");
         assert_eq!(r("key AKIAFAKEFAKEFAKE1234"), "key AKIA•••");
+        // pooltime's own keys and join codes (#678).
+        for p in ["ptf_", "ptk_", "ptc_", "ptj1.", "ptj2."] {
+            assert_eq!(
+                r(&format!("use {p}FAKEFAKE0000 now")),
+                format!("use {p}••• now")
+            );
+        }
+        assert_eq!(r("proxy_key = \"FAKE\""), "proxy_key = \"•••\"");
         // Inside a word it is no token.
         assert_eq!(
             r("task-runner and disk-usage"),

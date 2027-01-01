@@ -2,7 +2,9 @@ package dev.pooltime.ui.platform
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
 import android.os.ParcelFileDescriptor
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -66,7 +68,29 @@ fun downscaleJpeg(bytes: ByteArray): ByteArray {
     val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     val scale = MAX_IMAGE_EDGE.toFloat() / maxOf(bmp.width, bmp.height)
     val sized = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
-    return ByteArrayOutputStream().also { sized.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
+    // The new JPEG keeps no note of how the phone was held, so its picture is turned itself.
+    val turn = if (bounds.outMimeType == "image/jpeg") uprightBy(bytes) else null
+    val upright = if (turn == null) sized else Bitmap.createBitmap(sized, 0, 0, sized.width, sized.height, turn, true)
+    return ByteArrayOutputStream().also { upright.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
+}
+
+/** What turns a camera's photo upright; null when it is. */
+private fun uprightBy(jpeg: ByteArray): Matrix? {
+    val how = runCatching { ExifInterface(jpeg.inputStream()).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }.getOrNull()
+    val (degrees, mirrored) = when (how) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> 0f to true
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180f to false
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180f to true
+        ExifInterface.ORIENTATION_TRANSPOSE -> 270f to true
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90f to false
+        ExifInterface.ORIENTATION_TRANSVERSE -> 90f to true
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270f to false
+        else -> return null
+    }
+    return Matrix().apply {
+        if (mirrored) postScale(-1f, 1f)
+        postRotate(degrees)
+    }
 }
 
 @Composable

@@ -89,13 +89,17 @@ impl ViewConfig {
 
     pub fn load(fleet_dir: &Path) -> anyhow::Result<ViewConfig> {
         let path = Self::path(fleet_dir);
-        let text = crate::fsutil::read_own_file(&path).with_context(|| {
-            format!(
-                "read {} (run `pooltime view join CODE` first)",
+        let text = match crate::fsutil::read_own_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+                "this machine has no view of a fleet yet: run `pooltime view join CODE` with a code from `pooltime server add-view NAME` on \
+                 the fleet server (no {})",
                 path.display()
-            )
-        })?;
-        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+            ),
+            r => r.with_context(|| format!("read {}", path.display()))?,
+        };
+        toml::from_str(&text)
+            .map_err(|e| crate::config::unquoted(&text, &e))
+            .with_context(|| format!("parse {}", path.display()))
     }
 
     fn save(&self, fleet_dir: &Path) -> anyhow::Result<()> {

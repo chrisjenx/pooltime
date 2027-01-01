@@ -155,6 +155,8 @@ enum Msg {
     },
     /// What came of something on the way to an assistant.
     Start(start::Came),
+    /// From a question's page in the browser.
+    Web(ask_page::Tell),
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -282,11 +284,14 @@ pub async fn run(
     incoming.news = news.clone();
     let teller = tokio::spawn(news::tell(news.clone(), client.clone()));
     let newest = incoming.newest();
+    // For the questions' pages, which go on while a session is open.
+    let (to_pages, listed) = tokio::sync::watch::channel(None);
     let follower = {
         let (client, tx) = (client.clone(), tx.clone());
         tokio::spawn(async move {
             client
                 .follow(|snap| {
+                    to_pages.send_replace(snap.clone().map(std::sync::Arc::new));
                     let _ = tx.send(match snap {
                         Some(snap) => Msg::Listed(incoming.arrived(snap)),
                         None => Msg::Unlisted,
@@ -319,19 +324,11 @@ pub async fn run(
     app.links = links::serve(client.clone()).ok();
     app.pages = app.links.clone().map(|links| {
         let tx = std::sync::Mutex::new(tx.clone());
-        ask_page::Pages::new(
-            client.clone(),
-            links,
-            fleet_dir.to_path_buf(),
-            move |text| {
-                let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = tx.send(Msg::Done {
-                    text,
-                    error: true,
-                    open: None,
-                });
-            },
-        )
+        let tell = move |what| {
+            let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = tx.send(Msg::Web(what));
+        };
+        ask_page::Pages::new(client.clone(), links, listed, fleet_dir.to_path_buf(), tell)
     });
     // Copies of media earlier versions downloaded to open in the Mac's apps.
     std::thread::spawn(|| {
@@ -685,6 +682,9 @@ fn ui_turns(
         let idle = rt.idle();
         if drain(app, places, rx, now) | std::mem::take(&mut spent) {
             warm_machines(app);
+        }
+        if let Some(pages) = &app.pages {
+            pages.here(|| app.answered_here());
         }
         app.unreadable = client.unreadable();
         let quiet = now.duration_since(last_input);
@@ -1353,10 +1353,12 @@ fn reply_end(name: &str, r: anyhow::Result<(String, CommandResult)>) -> replies:
     let maybe = |why: &str| Ended::Back(format!("{name} may have your reply already: {why}"));
     let no = |why: &str| Ended::Back(format!("not sent to {name}: {why}"));
     match r {
+        // Its machine has it: sent again, it would be there twice. Only the session doesn't yet.
+        Ok((_, CommandResult { error: Some(e), .. })) if e.contains(REPLY_QUEUED) => {
+            Ended::Arrived(format!("{name}: {e}"), true)
+        }
         Ok((_, r)) if r.ok => Ended::Arrived(format!("sent to {name}"), false),
         Ok((_, r)) => match r.error.as_deref().unwrap_or("refused") {
-            // Its machine has it: sent again, it would be there twice.
-            e if e.contains(REPLY_QUEUED) => Ended::Arrived(format!("{name}: {e}"), true),
             e if e.contains(AT_PROMPT) => {
                 Ended::Back(format!("not sent: a permission prompt came up in {name}"))
             }
@@ -1537,6 +1539,14 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Start(came) => app.start_came(came, now),
+            Msg::Web(ask_page::Tell::Trouble(text)) => app.set_status(text, true, now),
+            Msg::Web(ask_page::Tell::Goes(a)) => app.web_goes(a),
+            Msg::Web(ask_page::Tell::Waits { id, back }) => app.web_waits(&id, back),
+            Msg::Web(ask_page::Tell::Again { id }) => app.web_again(&id),
+            Msg::Web(ask_page::Tell::Back(a)) => app.web_back(&a),
+            Msg::Web(ask_page::Tell::Arrived { who, answer, rev }) => {
+                app.web_arrived(&who, answer, rev, now);
+            }
             Msg::Started {
                 client_ref,
                 text,

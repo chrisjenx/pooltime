@@ -384,6 +384,26 @@ class QuestionLayoutTest {
         assertTrue(whole("The pictures open from a line under the price."))
     }
 
+    /** A finger on the text while the keyboard came ended what moves the text with it, for that question (#642). */
+    @Test
+    fun theTextStillFollowsTheKeyboardAfterAFingerWasOnIt() {
+        show(steps)
+        rule.onNodeWithTag(OWN_WORDS).performClick()
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("On the 4th")
+        rule.onNodeWithTag(QUESTION).performTouchInput {
+            down(center)
+            moveBy(androidx.compose.ui.geometry.Offset(0f, -100f))
+            moveBy(androidx.compose.ui.geometry.Offset(0f, 100f))
+        }
+        keyboard(600)
+        rule.onNodeWithTag(QUESTION).performTouchInput { up() }
+        rule.waitForIdle()
+        fun end() = rule.onNodeWithTag(OWN_WORDS).fetchSemanticsNode().let { it.positionInRoot.y + it.size.height } - rule.onNodeWithTag(ANSWERS).fetchSemanticsNode().positionInRoot.y
+        val before = end()
+        keyboard(900)
+        assertTrue(end() <= before + 1f)
+    }
+
     private fun keyboard(height: Int) {
         rule.activityRule.scenario.onActivity { a ->
             val ime = androidx.core.view.WindowInsetsCompat.Builder().setInsets(androidx.core.view.WindowInsetsCompat.Type.ime(), androidx.core.graphics.Insets.of(0, 0, 0, height)).setVisible(androidx.core.view.WindowInsetsCompat.Type.ime(), height > 0).build()
