@@ -8,10 +8,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 
-/** `cacheDir/updates` and Android's package manager. */
-class AndroidAppPackages(private val context: Context) : AppPackages {
+/** `cacheDir/`[folder] and Android's package manager. */
+class AndroidAppPackages(private val context: Context, folder: String = DIR) : AppPackages {
     private val pm = context.packageManager
-    private val dir = File(context.cacheDir, DIR)
+    private val dir = File(context.cacheDir, folder)
 
     override val installed: AppPackage by lazy { describe(pm.getPackageInfo(context.packageName, signingFlags(Build.VERSION.SDK_INT)))!! }
 
@@ -74,6 +74,12 @@ class AndroidAppPackages(private val context: Context) : AppPackages {
             version = p.versionName ?: "?",
             code = if (Build.VERSION.SDK_INT >= 28) p.longVersionCode else p.versionCode.toLong(),
             signers = certs.orEmpty().map { sha256(it.toByteArray()) }.toSet(),
+            past = if (Build.VERSION.SDK_INT >= 28) {
+                p.signingInfo?.takeIf { !it.hasMultipleSigners() && it.hasPastSigningCertificates() }
+                    ?.signingCertificateHistory.orEmpty().map { sha256(it.toByteArray()) }.toSet()
+            } else {
+                emptySet()
+            },
         )
     }
 
@@ -94,6 +100,9 @@ class AndroidAppPackages(private val context: Context) : AppPackages {
     companion object {
         const val DIR = "updates"
 
+        /** The app's own update, apart from the APKs opened from chats, which are cleared at their own times. */
+        const val OWN = "updates-own"
+
         /**
          * What to ask for to learn who signed a package. The old way too on new versions: Android 9,
          * 10 and 13 only look at a file's signature when asked that way, and otherwise say it has none.
@@ -108,7 +117,7 @@ class AndroidAppPackages(private val context: Context) : AppPackages {
          */
         fun clearOld(context: Context) {
             val day = System.currentTimeMillis() - 24 * 3_600_000L
-            File(context.cacheDir, DIR).listFiles()?.forEach { if (it.lastModified() < day) it.delete() }
+            for (dir in listOf(DIR, OWN)) File(context.cacheDir, dir).listFiles()?.forEach { if (it.lastModified() < day) it.delete() }
         }
     }
 }

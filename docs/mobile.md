@@ -201,6 +201,25 @@ A session opens on the copy of its conversation kept from last time (its newest 
 30 sessions), stored unencrypted in the app's private cache like the session list, and removed
 with the copies of files handed to other apps when the phone leaves the fleet.
 
+## Updates
+
+When the fleet server's release carries a newer app than the one installed, a line above the session
+list says so, such as **pooltime 1.90.0 is ready**. **Update** downloads it (about 11 MB) and opens
+Android's own installer, which always asks; you stay joined. The first time, Android also wants
+**Allow from this source** switched on for pooltime: the line opens that setting. Google Play Protect may offer to scan an app it hasn't seen (**More
+details**, **Install without scanning** goes on without). **✕** puts the line
+away until the next version; Settings still has **Update to 1.90.0** beside the app's version.
+
+The app comes from the fleet server, never from elsewhere: the server takes it from its own release,
+checks the release's signatures and the app's checksum, and keeps it in its fleet folder (`app/`).
+The phone checks that it is pooltime, signed with the release's key and newer, and Android checks the
+key again. It is asked for when the app connects, and downloaded only on a tap.
+
+Only an app from a release gets these (`pooltime-<version>-android.apk` on the GitHub release; 64-bit
+ARM, Android 8 or later). One built on a machine has that machine's key, and Android updates it only
+with the same key: build the next one there too, or move it to the release's key once
+([AGENTS.md](../AGENTS.md), "Releasing"). iOS can't install apps this way.
+
 ## Updating the Android app from a chat
 
 Ask a session to build the app and link the APK. Tapping the link shows its size; **Download and
@@ -212,7 +231,7 @@ opens that setting. You stay joined. The session's machine needs a pooltime that
 details**, **Install without scanning** goes on without); that is Google's screen.
 
 Before anything is offered for installing, the app checks the downloaded file: it must be pooltime,
-signed with the same key as the app that runs, and not older. Anything else is refused with the
+signed with the same key as the app that runs (or a newer one it handed over to), and not older. Anything else is refused with the
 reason, and Android checks the same again. So build on a machine with the same signing key as the
 installed app: a debug build is signed with that machine's `~/.android/debug.keystore`.
 

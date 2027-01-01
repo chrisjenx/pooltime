@@ -3,6 +3,8 @@ package dev.pooltime.core.update
 /**
  * What an app package (an APK, or the app installed) says it is. [signers] are the SHA-256
  * fingerprints of the certificates it is signed with now; empty when it has no valid signature.
+ * [past] are those of the older keys that handed over to it (Android's key rotation), which Android
+ * has checked: each signed the next one's certificate.
  */
 data class AppPackage(
     val id: String,
@@ -10,11 +12,12 @@ data class AppPackage(
     val version: String,
     val code: Long,
     val signers: Set<String>,
+    val past: Set<String> = emptySet(),
 )
 
 /** Whether a downloaded APK may be offered for installing over the app that runs. */
 sealed interface ApkVerdict {
-    /** This app, signed with the same key, and not older. */
+    /** This app, signed with the same key (or one the installed app's key handed over to), and not older. */
     data class Update(val apk: AppPackage) : ApkVerdict
 
     /** The very file that is installed. */
@@ -33,18 +36,22 @@ sealed interface ApkVerdict {
 }
 
 /**
- * Only this app, signed with exactly the keys of the one installed, and not older, is an update.
+ * Only this app, signed with exactly the keys of the one installed, and not older, is an update; or
+ * signed with a newer key that the installed one's handed over to.
  * Android checks the same again when it installs; asking here first means nothing else is ever
  * offered, and a refusal comes in plain words.
  */
 fun judge(apk: AppPackage?, installed: AppPackage, same: Boolean = false): ApkVerdict = when {
     apk == null -> ApkVerdict.Damaged
     apk.id != installed.id -> ApkVerdict.OtherApp(apk)
-    apk.signers.isEmpty() || apk.signers != installed.signers -> ApkVerdict.OtherKey(apk)
+    !follows(apk, installed) -> ApkVerdict.OtherKey(apk)
     apk.code < installed.code -> ApkVerdict.Older(apk)
     same -> ApkVerdict.Same(apk)
     else -> ApkVerdict.Update(apk)
 }
+
+private fun follows(apk: AppPackage, installed: AppPackage): Boolean =
+    apk.signers.isNotEmpty() && (apk.signers == installed.signers || installed.signers.singleOrNull() in apk.past)
 
 /**
  * The platform's side of updating the app from an APK: the app installed, and an app-private folder
