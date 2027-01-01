@@ -84,7 +84,7 @@ pub fn parse_codex_rate_limits(
         if windows.iter().any(|w| w.key == key) {
             key = if key == "5h" { "7d" } else { "5h" };
         }
-        let utilization = used.map_or(0.0, |u| (u / 100.0).max(0.0));
+        let utilization = used.map_or(0.0, |u| (u / 100.0).clamp(0.0, 1.0));
         let status = if rejected && utilization >= 1.0 {
             WindowStatus::Rejected
         } else {
@@ -197,6 +197,10 @@ mod tests {
         assert!((w.utilization - 0.425).abs() < 1e-9);
         assert_eq!(w.reset.unwrap().unix_timestamp(), reset);
         assert_eq!(s.unified_status.as_deref(), Some("allowed"));
+        // A fraction of 1 at most, as from the usage poll.
+        let over = headers(&[("x-codex-primary-used-percent", "103".into())]);
+        let s = parse_codex_rate_limits(&over, false, now).unwrap();
+        assert_eq!(s.windows[0].utilization, 1.0);
     }
 
     #[test]

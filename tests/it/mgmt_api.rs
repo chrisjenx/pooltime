@@ -2352,6 +2352,85 @@ mod mgmt {
         assert!(pool.reg.get(&id("work")).is_none());
     }
 
+    /// An account whose `account.toml` can't be used (a slip made by hand, or `Work` asked for
+    /// beside `work` on a disk that ignores case) is not free for a new one: making it wrote over
+    /// the file, and a sign-in that then failed deleted the credentials.
+    #[tokio::test]
+    async fn a_name_whose_folder_is_there_is_taken() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap().port();
+        let pool = Pool::new();
+        let srv = pool
+            .boot(Boot {
+                configure: Some(Box::new(move |cfg: &mut Config| {
+                    cfg.openai.callback_ports = vec![busy];
+                })),
+                ..Boot::default()
+            })
+            .await;
+        let accounts = pool.dir.path().join("accounts");
+        pool.add_account("broken", ProviderId::OpenAi, 100, "x");
+        let meta = accounts.join("broken/account.toml");
+        let text = std::fs::read_to_string(&meta)
+            .unwrap()
+            .replace("weight = 1.0", "weight = 20.0");
+        std::fs::write(&meta, &text).unwrap();
+        assert!(pool.reg.get(&id("broken")).is_none());
+
+        let mut names = vec!["broken"];
+        let work = accounts.join("work/account.toml");
+        let before = std::fs::read_to_string(&work).unwrap();
+        if accounts.join("Work").exists() {
+            names.push("Work");
+        }
+        for name in names {
+            let new = json!({"id": name, "provider": "openai"});
+            let r = call(&srv, "POST", "/api/v1/accounts", Some(new)).await;
+            assert_eq!(r.status, 409, "{name}: {}", r.text());
+            assert!(message(&r).contains("already there"), "{}", message(&r));
+            let login = format!("/api/v1/accounts/{name}/login");
+            let how = json!({"mode": "callback", "provider": "openai"});
+            let r = call(&srv, "POST", &login, Some(how)).await;
+            assert_eq!(r.status, 409, "{name}: {}", r.text());
+            assert!(message(&r).contains("already there"), "{}", message(&r));
+        }
+        assert_eq!(std::fs::read_to_string(&meta).unwrap(), text);
+        assert!(accounts.join("broken/credentials.json").exists());
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), before);
+        drop(held);
+    }
+
+    /// Two edits that both wait for the account's lock (a token refresh holds it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routing_edits_at_the_same_time_are_both_kept() {
+        let pool = Pool::new();
+        let srv = pool.boot(Boot::default()).await;
+        let lock = pool.reg.lock_existing(&id("work")).unwrap();
+        let edit = |body: Value| call(&srv, "POST", "/api/v1/accounts/work/routing", Some(body));
+        let free = async {
+            // Long enough for both to have read the account, were it read before the lock.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(lock);
+        };
+        let (a, b, ()) = tokio::join!(
+            edit(json!({"weight": 2})),
+            edit(json!({"priority": 5})),
+            free
+        );
+        assert_eq!((a.status, b.status), (200, 200));
+        let meta = pool.reg.get(&id("work")).unwrap();
+        assert_eq!((meta.weight, meta.priority), (2.0, 5));
+    }
+
+    /// Nothing measured is nothing left, not "-0.0 left".
+    #[tokio::test]
+    async fn no_account_with_a_known_week_has_zero_left() {
+        let pool = Pool::new();
+        let srv = pool.boot(Boot::default()).await;
+        let r = call(&srv, "GET", "/api/v1/status", None).await;
+        assert!(!r.text().contains("-0.0"), "{}", r.text());
+    }
+
     #[tokio::test]
     async fn openai_login_with_both_ports_busy_is_409() {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

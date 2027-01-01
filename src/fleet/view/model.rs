@@ -473,7 +473,8 @@ pub struct Head {
     /// Sessions in the group (shown next to the title while collapsed).
     pub count: usize,
     pub collapsed: bool,
-    /// What the Automated group holds, by state (`2 waiting · 5 working`); empty for the others.
+    /// What the Automated group holds, by state (`2 waiting · 5 working`), and how many of the
+    /// assistants wait while those are folded; empty for the others.
     pub inside: String,
     /// Whether removing the whole group is offered (state groups only, as in Claude Code).
     pub removable: bool,
@@ -517,7 +518,7 @@ pub fn counts_for(
     for s in snap
         .sessions
         .iter()
-        .filter(|s| s.offline_since.is_none() && profile.matches(&s.info))
+        .filter(|s| (s.offline_since.is_none() || waits(s)) && profile.matches(&s.info))
     {
         if group_of(&s.info) == Group::Automated {
             c.automated += 1;

@@ -104,7 +104,10 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
     health::check_bro_shadow(&registry, health::BRO_PORT, flags.i_stopped_bro).await?;
 
     let store = Arc::new(Store::open(&paths.db)?);
-    let state = Arc::new(state_book(store.clone(), &cfg.timeouts)?);
+    let state = state_book(store.clone(), &cfg.timeouts)?;
+    // One whose `account.toml` has a slip is still there.
+    state.forget_removed(|id| registry.get(id).is_some() || registry.taken(id));
+    let state = Arc::new(state);
     let sessions = Arc::new(Sessions::load(store.clone(), cfg.timeouts.session_idle));
     let reservations = Reservations::new(HashMap::from([
         (ProviderId::Anthropic, cfg.routing.anthropic_max_inflight),
@@ -254,14 +257,25 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
 /// How often a lingering worker tells the supervisor so ([`FromWorker::Lingering`]).
 const LINGER_SAY: Duration = Duration::from_secs(60);
 
-/// Handed off and drained: carry the SSH connections and port tunnels this generation's fleet
-/// server joined until they end, for at most [`LINGER_MAX`]. They are spliced sockets of this
-/// process, so its exit would cut them (a copy stops halfway), while the generation that serves
-/// now can't take them over. Ends at once when the service stops or the supervisor is gone.
+/// How long an exiting worker waits for the newer one's fleet server before it answers the polls
+/// waiting at its own.
+const END_WAITS_MAX: Duration = Duration::from_secs(5);
+
+/// Handed off and drained: answer the agents' polls that wait here, then carry the SSH connections
+/// and port tunnels this generation's fleet server joined until they end, for at most
+/// [`LINGER_MAX`]. They are spliced sockets of this process, so its exit would cut them (a copy
+/// stops halfway), while the generation that serves now can't take them over. Ends at once when
+/// the service stops or the supervisor is gone.
 async fn linger(app: &AppState, ctl: &Control) {
     let Some(fleet) = app.fleet.as_ref() else {
         return;
     };
+    let mut rx = ctl.orders();
+    tokio::select! {
+        biased;
+        _ = until(&mut rx, |o| o.stop || o.force || o.orphaned) => {}
+        () = fleet.end_waits(END_WAITS_MAX) => {}
+    }
     let open = fleet.pairings().carried();
     if open == 0 {
         return;
@@ -400,15 +414,15 @@ fn spawn_tasks(
             app.state.clone(),
             store.clone(),
         ),
-        spawn_every("retention prune", RETENTION_EVERY, move || {
-            let (store, cfg) = (store.clone(), retention_cfg.clone());
-            async move {
-                // Local time: usage-history buckets follow the local ISO weeks of the burn report.
-                let now = OffsetDateTime::now_utc();
-                let now = now.to_offset(crate::analytics::local_offset(now));
-                match prune(&store, &cfg, now).await {
-                    Ok(r) => tracing::debug!(report = ?r, "retention prune finished"),
-                    Err(e) => tracing::warn!(error = %e, "retention prune failed"),
+        spawn_every("retention prune", RETENTION_EVERY, {
+            let app = app.clone();
+            move || {
+                let (app, store, cfg) = (app.clone(), store.clone(), retention_cfg.clone());
+                async move {
+                    // Local time: usage-history buckets follow the local ISO weeks of the burn report.
+                    let now = OffsetDateTime::now_utc();
+                    let now = now.to_offset(crate::analytics::local_offset(now));
+                    retain(&store, &app.projects, &cfg, now).await;
                 }
             }
         }),
@@ -568,6 +582,25 @@ async fn serve_supervised(
         let stays = kind == StopKind::Handoff && outcome != Outcome::Forced;
         (outcome, stays.then_some(ctl))
     })
+}
+
+/// One retention run. Directories whose project label went with their last request are forgotten
+/// by `projects` too, or their next requests would count as `unknown` until a restart.
+async fn retain(
+    store: &Store,
+    projects: &crate::analytics::attribution::ProjectCache,
+    cfg: &crate::config::RetentionCfg,
+    now: OffsetDateTime,
+) {
+    match prune(store, cfg, now).await {
+        Ok(r) => {
+            if r.cwd_projects > 0 {
+                projects.clear();
+            }
+            tracing::debug!(report = ?r, "retention prune finished");
+        }
+        Err(e) => tracing::warn!(error = %e, "retention prune failed"),
+    }
 }
 
 /// The account state book, with the configured counter window and access-denied cooldown.
@@ -784,6 +817,44 @@ mod tests {
         assert!(current.exists(), "the file being written was deleted");
         assert!(!task.is_finished());
         task.abort();
+    }
+
+    /// A directory used again after its last request left the journal: its label was pruned, and
+    /// its usage counted as `unknown` until a restart.
+    #[tokio::test]
+    async fn a_directory_whose_label_was_pruned_gets_it_back_with_its_next_request() {
+        use crate::store::projects::projects;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("pooltime.db")).unwrap());
+        let cache = crate::analytics::attribution::ProjectCache::default();
+        let now = OffsetDateTime::now_utc();
+        let labelled = |hash: String| {
+            let store = store.clone();
+            async move {
+                for _ in 0..500 {
+                    if store.read(projects).unwrap().contains_key(&hash) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        let cwd = "/nonexistent-pooltime-test/src/acme";
+        let long_ago = (now - time::Duration::days(40)).unix_timestamp();
+        let hash = cache.observe(&store, cwd, long_ago).unwrap();
+        assert!(labelled(hash.clone()).await);
+        // Marked as mapped right after its write lands: flush that before the prune.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        retain(&store, &cache, &Default::default(), now).await;
+        assert!(store.read(projects).unwrap().is_empty());
+        cache.observe(&store, cwd, now.unix_timestamp());
+        assert!(labelled(hash.clone()).await, "labelled again");
+
+        // A request still running is not in the journal yet: its new directory keeps its label.
+        retain(&store, &cache, &Default::default(), now).await;
+        assert!(store.read(projects).unwrap().contains_key(&hash));
     }
 
     #[test]

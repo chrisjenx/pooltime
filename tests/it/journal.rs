@@ -13,6 +13,7 @@ use pooltime::store::journal::{self, AttemptRow, RequestRow};
 use pooltime::store::{prune, Store};
 use pooltime::upstream::Upstream;
 use serde_json::{json, Value};
+use support::fake_openai::*;
 use support::sockets::{contains, http_req, post_json, raw_client, HttpResp};
 use support::*;
 use time::OffsetDateTime;
@@ -276,6 +277,38 @@ async fn journal_row_per_request_with_attempt_chain() {
     assert!(st["storage"]["db_bytes"].as_u64().unwrap() > 0);
     assert!(st["storage"]["logs_bytes"].is_u64());
     assert_eq!(st["journal_requests"], 3);
+}
+
+/// Codex counts cached tokens in its input, Claude beside it. The journal keeps Claude's way for both:
+/// what adds the four counts up (a client key's tokens, a project's) must not count some twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_cached_tokens_are_journaled_once() {
+    let fake = FakeOpenAi::start().await;
+    fake.route(RESPONSES, |_, _| {
+        let mut turn = text_turn(100, 5);
+        *turn.last_mut().unwrap() = event(json!({"type": "response.completed", "response": {
+            "status": "completed",
+            "usage": {"input_tokens": 100, "output_tokens": 5,
+                      "input_tokens_details": {"cached_tokens": 80}}}}));
+        Reply::sse(frames(&turn, Duration::ZERO))
+    });
+    let pool = Pool::new().without_default_account();
+    add_codex_account(&pool, "cx", 1, "codex-access");
+    let (policy, _) = fast_policy();
+    let codex = codex_provider(&pool, &fake, policy, Duration::from_secs(1));
+    let booted = pool.boot(Boot::default().provider(boxed(codex))).await;
+
+    for stream in [false, true] {
+        let body = json!({"model": "gpt-5.5", "max_tokens": 64, "stream": stream,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let resp = post(booted.addr, &body, &[]).await;
+        assert_eq!(resp.status, 200, "{}", resp.text());
+        let id = resp.header(REQUEST_ID_HEADER).unwrap().to_string();
+        let r = journaled(booted.addr, &id).await["request"].clone();
+        let counts = ["input_tokens", "output_tokens", "cache_read", "cache_write"]
+            .map(|k| r[k].as_i64().unwrap());
+        assert_eq!(counts, [20, 5, 80, 0], "stream: {stream}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
