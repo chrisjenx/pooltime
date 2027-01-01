@@ -65,7 +65,7 @@ fun withLine(s: FleetSession, room: Int = Int.MAX_VALUE): String? = s.with?.let 
 /** The same for a screen reader, which has no word for the arrow. */
 fun withSpoken(s: FleetSession): String? = withLine(s)?.replaceFirst("→ ", "asked by ")
 
-private fun cut(text: String, room: Int): String {
+internal fun cut(text: String, room: Int): String {
     if (text.length <= room) return text
     val n = room - 1
     return text.take(if (n > 0 && text[n - 1].isHighSurrogate()) n - 1 else n).trimEnd() + "…"

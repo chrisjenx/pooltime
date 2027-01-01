@@ -15,6 +15,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.asks
+import dev.pooltime.core.sessions.cut
 import dev.pooltime.core.transcript.standsIn
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CoroutineScope
@@ -332,8 +333,7 @@ fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null, boa
         when {
             flag != null -> "Needs you: ${flag.what}"
             questions != null -> questions
-            line.length > 100 -> line.take(99).trimEnd() + "…"
-            else -> line
+            else -> cut(line, 100)
         },
         group = group,
         profile = s.profileLabel.takeIf { group != DEFAULT_GROUP },
@@ -430,10 +430,11 @@ class WaitingNotifications(
         // even when nothing changed while away.
         val signals = merge(
             foreground.map { Signal.Foreground(it) },
-            states.filter { !it.cached && it.snapshot != null }.map { Signal.Fresh(it.snapshot!!) },
+            states.filter { !it.cached && it.snapshot != null }.map { Signal.Fresh(it.snapshot!!, it.updatedAt) },
         )
         job = scope.launch {
             var sweep = false
+            var last: Long? = null
             signals.collect { sig ->
                 when (sig) {
                     is Signal.Foreground -> if (sig.on) sweep = true
@@ -446,11 +447,16 @@ class WaitingNotifications(
                         val spokenFor = spokenFor(snap)
                         ended.filter { it !in spokenFor }.forEach(notifier::clear)
                         val shown = foreground.value
-                        if (shown && sweep) {
+                        // While it connects again the old list comes once more: that doesn't know what began to wait meanwhile.
+                        val isNew = sig.at == null || sig.at != last
+                        last = sig.at
+                        val back = shown && sweep && isNew
+                        if (back) {
                             sweep = false
                             notifier.clearAllBut(watcher.waiting + spokenFor)
                         }
-                        if (!notificationsOn()) return@collect
+                        // What came while the app was away is on the list it opens with: no banner for each.
+                        if (!notificationsOn() || back) return@collect
                         val fresh = started.filter { it.sessionId != viewing }
                         when {
                             shown -> {
@@ -472,7 +478,7 @@ class WaitingNotifications(
 
     private sealed interface Signal {
         data class Foreground(val on: Boolean) : Signal
-        class Fresh(val snapshot: Snapshot) : Signal
+        class Fresh(val snapshot: Snapshot, val at: Long?) : Signal
     }
 
     /** After leaving the fleet. */

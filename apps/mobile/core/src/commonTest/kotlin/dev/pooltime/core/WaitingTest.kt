@@ -632,6 +632,39 @@ class WaitingNotificationsTest {
         assertEquals(2, rec.kept.size)
     }
 
+    /** Back after a while: the list from before sweeps nothing while it connects, and what the new one brings has no banner. */
+    @Test
+    fun only_the_new_list_sweeps_and_it_cues_nothing() = kotlinx.coroutines.test.runTest {
+        val (states, fg, rw) = setup(foreground = true)
+        val (rec, w) = rw
+        val cues = mutableListOf<String>()
+        backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) { w.inApp.collect { cues += it.sessionId } }
+        fun next(state: dev.pooltime.core.repo.SessionsState) {
+            states.value = state
+            testScheduler.runCurrent()
+        }
+        val before = live(s("a", SessionState.Working), s("b", SessionState.Working)).copy(updatedAt = 1)
+        next(before)
+        rec.kept.clear()
+        for (front in listOf(false, true)) {
+            fg.value = front
+            testScheduler.runCurrent()
+        }
+        next(before.copy(link = dev.pooltime.core.repo.Link.Connecting))
+        assertEquals(emptyList(), rec.kept)
+        next(live(s("a", SessionState.Blocked), s("b", SessionState.Working)).copy(updatedAt = 2))
+        assertEquals(listOf(setOf("a")), rec.kept)
+        assertEquals(emptyList(), cues)
+        next(live(s("a", SessionState.Blocked), s("b", SessionState.Blocked)).copy(updatedAt = 3))
+        assertEquals(listOf("b"), cues)
+    }
+
+    @Test
+    fun a_long_question_is_cut_between_letters() {
+        val needs = "x".repeat(98) + "\uD83D\uDE00 and more"
+        assertEquals("x".repeat(98) + "…", dev.pooltime.core.notify.alertOf(s("a", SessionState.Blocked).copy(needs = needs)).body)
+    }
+
     @Test
     fun a_flag_keeps_its_notification_and_its_cue_says_what() = kotlinx.coroutines.test.runTest {
         val (states, _, rw) = setup(foreground = true)
