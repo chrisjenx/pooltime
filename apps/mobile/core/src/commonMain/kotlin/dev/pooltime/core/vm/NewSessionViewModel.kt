@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -105,7 +106,20 @@ class NewSessionViewModel(
 
     private fun saveDraft() {
         val l = local.value
-        drafts.update(DraftKeys.NEW_SESSION, Draft(l.prompt, l.images.map { DraftImage(it.id, it.ext, it.data) }))
+        drafts.update(DraftKeys.NEW_SESSION, Draft(l.prompt, l.tagged().map { DraftImage(it.id, it.ext, it.data) }))
+    }
+
+    /** The images whose tag is still in the prompt: the others were deleted with it. */
+    private fun NewSessionUi.tagged() = images.filter { "[Image #${it.id}]" in prompt }
+
+    init {
+        // Something was shared into the form while it is open.
+        viewModelScope.launch {
+            drafts.replaced.filter { it == DraftKeys.NEW_SESSION }.collect {
+                val d = drafts.load(it)
+                local.update { l -> l.copy(prompt = d.text, images = d.images.map { i -> PastedImage(i.id, i.type, i.data) }, error = null) }
+            }
+        }
     }
 
     override fun onCleared() {
@@ -214,7 +228,7 @@ class NewSessionViewModel(
         local.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
             try {
-                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile, r.folder, r.model, r.effort)
+                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.tagged(), r.profile, r.folder, r.model, r.effort)
                 local.value = NewSessionUi()
                 drafts.clear(DraftKeys.NEW_SESSION)
                 _started.tryEmit(Started(out.machine, out.result.sessionId, out.placement))

@@ -237,10 +237,8 @@ private fun Main() {
     fun start(target: NewTarget, shared: Shared?) {
         when (target) {
             NewTarget.Session -> {
-                shared?.let { drafts.update(DraftKeys.NEW_SESSION, drafts.load(DraftKeys.NEW_SESSION).withShared(it, session = true)) }
+                shared?.let { drafts.replace(DraftKeys.NEW_SESSION, drafts.load(DraftKeys.NEW_SESSION).withShared(it, session = true)) }
                 drafts.flush()
-                // A fresh entry, so an open new-session screen reloads its draft.
-                nav = (nav.visible.lastOrNull() as? Route.NewSession)?.let { nav.back() ?: nav } ?: nav
                 go(Route.NewSession)
             }
             NewTarget.Chat -> {

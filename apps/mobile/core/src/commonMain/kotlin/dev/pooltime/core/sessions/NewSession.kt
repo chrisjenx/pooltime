@@ -145,14 +145,16 @@ data class NewSessionRequest(
             var repo: String? = null
             var subdir: String? = null
             var folder = false
-            val words = mutableListOf<String>()
-            for (tok in text.split(Regex("\\s+")).filter { it.isNotEmpty() }) {
+            val taken = mutableListOf<IntRange>()
+            for (word in Regex("\\S+").findAll(text)) {
+                val tok = word.value
                 if (tok.startsWith('@')) {
                     val w = tok.substring(1)
                     if (machine == null) {
                         val m = t.machine(w)
                         if (m != null) {
                             machine = m
+                            taken += word.range
                             continue
                         }
                     }
@@ -161,19 +163,37 @@ data class NewSessionRequest(
                         if (r != null) {
                             repo = r.first
                             subdir = r.second
+                            taken += word.range
                             continue
                         }
                     }
                     // A machine or repo named `home` wins, as one named `remote` does over the location.
                     if (!folder && (w == "~" || (w.equals("home", ignoreCase = true) && !t.names(w)))) {
                         folder = true
-                        continue
+                        taken += word.range
                     }
                 }
-                words += tok
             }
-            return NewSessionRequest(machine, repo, subdir, words.joinToString(" "), folder)
+            return NewSessionRequest(machine, repo, subdir, without(text, taken), folder)
         }
+
+        /** [text] without the words at [taken], each with the gap before it (after it at a line's start) or the line it had to itself; the rest as written. */
+        private fun without(text: String, taken: List<IntRange>): String {
+            val out = StringBuilder(text)
+            for (r in taken.asReversed()) {
+                var from = r.first
+                var to = r.last + 1
+                while (from > 0 && out[from - 1].isGap()) from--
+                if (from == 0 || out[from - 1] == '\n') {
+                    while (to < out.length && out[to].isGap()) to++
+                    if (to < out.length && out[to] == '\n') to++
+                }
+                out.deleteRange(from, to)
+            }
+            return out.toString().trim()
+        }
+
+        private fun Char.isGap() = isWhitespace() && this != '\n'
     }
 }
 
