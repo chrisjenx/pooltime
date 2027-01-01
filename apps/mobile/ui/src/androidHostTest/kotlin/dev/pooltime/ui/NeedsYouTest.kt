@@ -157,7 +157,6 @@ class NeedsYouTest {
     @After
     fun tearDown() {
         rule.endApp(koin)
-        AppForeground.set(false)
     }
 
     /** The 5 seconds in which a dismissal can be taken back never run out: a slow machine took longer to get to Undo. */

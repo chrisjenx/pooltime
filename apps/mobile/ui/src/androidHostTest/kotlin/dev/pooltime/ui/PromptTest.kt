@@ -169,7 +169,6 @@ class PromptTest {
     @After
     fun tearDown() {
         rule.endApp(koin)
-        AppForeground.set(false)
     }
 
     private fun show(session: String = "cards", theme: ThemeMode = ThemeMode.Light) {

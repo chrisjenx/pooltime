@@ -29,7 +29,6 @@ import androidx.window.layout.WindowLayoutInfo
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.board.BoardInfo
-import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
@@ -133,7 +132,6 @@ class QuestionLayoutTest {
     fun tearDown() {
         stillBy = TimeSource.Monotonic
         rule.endApp(koin)
-        AppForeground.set(false)
     }
 
     private fun show(question: String, theme: ThemeMode = ThemeMode.Dark) {

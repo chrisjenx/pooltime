@@ -21,7 +21,6 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.test.espresso.Espresso
 import com.github.takahirom.roborazzi.captureScreenRoboImage
-import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Cleanup
 import dev.pooltime.core.proto.DiskUse
 import dev.pooltime.core.proto.Load
@@ -99,7 +98,6 @@ class MachinesSheetTest {
     @After
     fun tearDown() {
         rule.endApp(koin)
-        AppForeground.set(false)
     }
 
     private fun show(machines: List<MachineInfo>, theme: ThemeMode, fleet: Snapshot = FakeFleet.snapshot()) {
