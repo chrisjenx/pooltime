@@ -503,6 +503,20 @@ fn best_answer(
     }
 }
 
+/// Whether an account of provider `pid` only waits for its limit: its own, or that of the model
+/// `family` asked for.
+async fn limited_account(app: &Arc<AppState>, pid: ProviderId, family: Option<&str>) -> bool {
+    let accts = load_accounts(app, OffsetDateTime::now_utc()).await;
+    accts
+        .iter()
+        .filter(|a| a.meta.provider == pid)
+        .any(|a| match a.status {
+            AccountStatus::RateLimited { .. } => true,
+            AccountStatus::Ready => family.is_some_and(|f| a.spent.iter().any(|s| s == f)),
+            _ => false,
+        })
+}
+
 /// Serve `req` on one provider, failing over across its accounts.
 pub(super) async fn serve_provider(
     app: &Arc<AppState>,
@@ -715,7 +729,15 @@ pub(super) async fn serve_provider(
         last_reason = %last.as_ref().map_or_else(|| "no_account".into(), |(r, _)| r.detail()),
         "no account left to serve the request"
     );
-    match best_answer(last, passing) {
+    let mut answer = best_answer(last, passing);
+    // Still an ended sign-in, which takes its account out, while another one only waits for its
+    // limit: answer now what a request gets that finds no usable account, as the next one mostly does.
+    if let Some((FailReason::Refresh(k), _)) = &answer {
+        if k.ends_sign_in() && limited_account(app, pid, family).await {
+            answer = None;
+        }
+    }
+    match answer {
         Some((reason, response)) => Served {
             response,
             verdict: Verdict::Failed(reason),

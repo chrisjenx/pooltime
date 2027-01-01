@@ -68,6 +68,12 @@ pub fn erroring_class(reason: &FailReason) -> Option<String> {
     }
 }
 
+/// Whether failures of `class` ([`erroring_class`]) are the token host's and not the account's: it
+/// could not be reached or answered with a 5xx.
+pub fn is_outage(class: &str) -> bool {
+    class.starts_with("refresh:network:") || class.starts_with("refresh:server:5")
+}
+
 /// An account's live `erroring` verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Erroring {
