@@ -146,6 +146,12 @@ enum Msg {
     },
     /// What came of something else done on a list's page; none: it went well.
     ListTold(Option<String>),
+    /// What came of the owner's word to the page of a set-up.
+    SetupTold {
+        list: String,
+        ask: page::SetupAsk,
+        got: anyhow::Result<u64>,
+    },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -921,6 +927,13 @@ fn ui_turns(
                     let _ = tx.send(Msg::ListTold(why));
                 }));
             }
+            Action::Page(page::Do::Setup { list, ask }) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                answers.push(rt.spawn(async move {
+                    let got = c.setup_say(&list, &ask).await;
+                    let _ = tx.send(Msg::SetupTold { list, ask, got });
+                }));
+            }
             Action::Page(page::Do::Pictures(show)) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
@@ -1491,6 +1504,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             } => app.dialog_read(&session, &dialog, got.map(|p| *p), now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
+            Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Started {
                 client_ref,
                 text,

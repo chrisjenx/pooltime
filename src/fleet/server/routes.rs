@@ -1393,6 +1393,11 @@ struct ReplyRequest {
     /// just that, or nowhere, and `text` isn't used. Only from the owner's own views.
     #[serde(default)]
     shown: Option<Vec<crate::fleet::dialog::Shown>>,
+    /// The session's message that `answers` are for, and its line that asks: they go there as the
+    /// owner's next message while that one is its last, or nowhere, and `text` isn't used. Only from
+    /// the owner's own views.
+    #[serde(default)]
+    after: Option<crate::fleet::after::After>,
 }
 
 /// `id` as a reply's own id, or a 400.
@@ -1696,6 +1701,9 @@ async fn session_action(
         }
         "reply" => {
             let req: ReplyRequest = json_body(&body, r#"{"text": "your reply"}"#)?;
+            if req.after.is_some() {
+                return reply_after(&state, (&who, &headers), &session_id, req).await;
+            }
             not_blank(&req.text, "a reply")?;
             if !req.answers.is_empty() && req.dialog.as_deref().unwrap_or_default().is_empty() {
                 return Err(ApiError::new(
@@ -1882,6 +1890,76 @@ async fn session_action(
         }
     }
     out
+}
+
+/// The owner's answer to what the session asked in its text. It has no way from here to any other reply.
+async fn reply_after(
+    state: &Shared,
+    (who, headers): (&Principal, &HeaderMap),
+    session_id: &str,
+    req: ReplyRequest,
+) -> Result<Json<CommandOutcome>, ApiError> {
+    // A program pooltime runs is not its owner's press.
+    if words::speaker(who, headers) != super::lists::Speaker::Owner {
+        let why = "only the owner's own views can answer what a session asked in its text";
+        return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+    }
+    let bad = |why: &str| ApiError::new(StatusCode::BAD_REQUEST, why);
+    let alone = req.dialog.is_none() && req.shown.is_none() && req.images.is_empty();
+    let (Some(after), true) = (req.after, alone) else {
+        return Err(bad(
+            "`after` goes with no `dialog`, no `shown` and no images",
+        ));
+    };
+    let (Some(send_id), Ok([answer])) = (
+        send_id(req.send_id)?,
+        <[crate::fleet::dialog::DialogAnswer; 1]>::try_from(req.answers),
+    ) else {
+        return Err(bad("`after` needs a `send_id` and one answer"));
+    };
+    let says = crate::fleet::after::answered(&answer).is_some();
+    if after.id.is_empty() || !says || answer.question != after.line {
+        return Err(bad(
+            "`after` needs the message's id, and an answer to its `line`: one pick, or words",
+        ));
+    }
+    let tried = req.tried_ms_ago;
+    let command = Command::ReplyAfter {
+        session_id: session_id.to_owned(),
+        after,
+        answer,
+        send_id,
+        tried_ms_ago: req.tried_ms_ago,
+    };
+    let machine = {
+        let reg = state.registry();
+        let now = Instant::now();
+        reg.holder(session_id, now).ok_or_else(|| {
+            let e = no_holder(&reg, session_id, now);
+            match (tried, reg.offline_holder(session_id, now).is_some()) {
+                (Some(_), true) => unsure(e.message()),
+                (Some(ago), false) => answers::gone(ago, e.message()),
+                (None, true) => e.coded(answers::TRY_AGAIN),
+                (None, false) => e,
+            }
+        })?
+    };
+    let told = state.registry().news_at(session_id);
+    let wait = state.settings.command_wait;
+    let sent = answers::answer_after(state, &machine, command, tried, wait).await;
+    let outcome = match &sent {
+        Ok(_) => "taken",
+        Err(e) => e.code().unwrap_or("unsure"),
+    };
+    tracing::info!(session = %session_id, by = %who.name, outcome, "the owner's answer to a message");
+    sent.map(|result| {
+        state.wrote_to(session_id, told);
+        Json(CommandOutcome {
+            machine,
+            result,
+            placement: None,
+        })
+    })
 }
 
 /// A view's reply: `answers` to the dialog it names, each to its question, or else the text.

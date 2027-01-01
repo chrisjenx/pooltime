@@ -251,7 +251,7 @@ fn renamed(raw: &Value, masked: &[Question], answers: &[DialogAnswer]) -> Vec<Di
 
 /// Whether `text` has a character that doesn't show, so that it could be another text than it looks, or
 /// that turns or breaks the text around it. How an emoji is drawn may be said right after it.
-fn hides_something(text: &str) -> bool {
+pub(super) fn hides_something(text: &str) -> bool {
     let mut shows = false;
     for c in text.chars() {
         let style = matches!(c, '\u{fe0e}' | '\u{fe0f}');

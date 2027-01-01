@@ -2029,8 +2029,52 @@ session wrote. A view that takes your answer there sends it to the session that 
   beside it. Nothing was delivered, now or by a try before. The others are those of any reply
   ([above](#a-reply-reaches-its-session-once)); `504` means that the session may have it, so send it again with the same id. That also
   holds for a try under another id while an earlier one may be in: for a minute where the dialog is seen to wait still, and for 10
-  minutes where nobody can see what became of it. After that it is `not_as_shown`, or `moved_on`.
+  minutes where nobody can see what became of it, or the machine lists no `shown_answers` any more. After that it is `not_as_shown`, or `moved_on`.
 - The server lists `reply_as_shown` and the machine `shown_answers`. Without both, leave `shown` out: an older one ignores it.
+
+#### An answer to a question in a session's text
+
+Where a session asked with no dialog, a view can send your answer as your own next message there, but only while that question is
+still the last thing the session said. `peek` tells that message: `last`, `{id, text}`. The view shows it to you whole, and the finished
+message under it, before it sends:
+
+```json
+{"text": "Yes", "send_id": "…", "after": {"id": "1f0c…", "line": "Shall I merge #12?"},
+ "answers": [{"question": "Shall I merge #12?", "picked": ["Yes"]}]}
+```
+
+The session's machine puts the message together (`text` isn't used):
+
+```
+You asked: “Shall I merge #12?”
+
+Yes
+```
+
+- Claude Code writes a message in parts, a row in the transcript for each. `last` has all of its texts, with a blank line between
+  two, and `id` is the `uuid` of the row with the last one. It is left out where it isn't known, and for a message over 20,000 characters.
+- `answers` has one entry with one `picked` or `words`, no `note`, and `line` as its `question`. `after` with `dialog`, `shown` or
+  `images` is a `400`. Only a view or an admin that you joined can send it, as with `shown`.
+- The machine looks right before each request to Claude Code's background service. The session runs and does nothing (a command it left
+  in the background doesn't count), no dialog or prompt is open, nothing is queued, and nothing came in after the message: not from you,
+  another session or a schedule. The message is never queued, and a stopped session isn't started for it.
+- `line` is a whole line of the message without the spaces around it, there once, and at most 300 characters. It has no quotation marks
+  (an apostrophe inside a word is fine), hidden part (`•••`), character that doesn't show, word that starts with `@`, tag or `[Image`.
+- The answer is no slash command and has none of the last three. A `picked` one is a whole line or list item of the message, or `Yes` or `No`.
+- One answer goes to each message, whoever sends it. A repeat is looked for in the transcript first, so a refusal means that nothing
+  arrived, now or by a try before.
+
+| Answer | What it means |
+|---|---|
+| `409`, `not_as_shown` | the line, the answer or the choice isn't allowed, the machine is too old, or the session has stopped |
+| `409`, `moved_on` | something came in after the message |
+| `409`, `answered_first` | the message had another answer |
+| `409`, `try_again` | the session is at something, or its machine is away |
+| `504` | it may have arrived: send it again with the same `send_id`. Where nobody can find out (the session was cleared, or its machine doesn't take such an answer any more) it is `moved_on` after 10 minutes |
+
+What is left is the time of that one request: a prompt that opens within it could get the words, as with any reply. And a rewind
+in the session can't be seen until its next message: an answer sent before that goes to the conversation as it is after the rewind. The server and the
+machine both list `reply_after`.
 
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
 that profile, and a session in the fleet (a background one). In any other case the hook ends at
@@ -2150,7 +2194,8 @@ of them [in your browser](#answering-in-the-browser), as does a click on a quest
   shown: `Q29: Yes`, then the question it belongs to. That needs an `id` of at most 16 letters and digits.
 - Where `covers` names the dialog that a question of `from.session` stands for, a view can send your answer
   [straight to that session](#an-answer-to-just-what-you-were-shown), also while this one is busy or down. For that the texts of the
-  question and its options have to be the dialog's own, word for word.
+  question and its options have to be the dialog's own, word for word. Where that session asked in its text, a view can send it
+  [as your next message there](#an-answer-to-a-question-in-a-sessions-text).
 - The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
   link: no file in a repository is a board. Code the session runs from a repository can still write
   one, as it can do anything else the session can.
@@ -3379,7 +3424,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
-| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said` and `said_in`, those it has. Anything else is refused (409). A SHA-256 of it is kept with your answer |
+| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A SHA-256 of the change as it is then is kept with your answer |
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
 | `POST /fleet/v1/lists/{id}/rules` `{area, text}` | a rule in your own words |
 | `POST /fleet/v1/lists/{id}/rules/{L1}/end` | a rule holds no longer |
@@ -3413,6 +3458,24 @@ from. Everything else starts at *ask me*; you can set any level on the page, but
 
 `GET /fleet/v1/lists/{id}` says how far it is in `setup`: `state` is `reading`, `ready` (with the `page`), `failed` (with `why`; start again with
 `again`) or `approved`. Your yes to just that page sets its levels and stages, files what it found, turns it on and starts it again with all its tools.
+
+**You read and approve that page in `pooltime view`**: `Enter` on the assistant opens it, until you said yes. It says how work gets done, how
+much the assistant decides, what it found and which sessions it watches. In a small window the last two are one row each, which `Enter` unfolds.
+
+| Key | Does |
+|---|---|
+| `↑`/`↓` | move; the wheel and `PgUp`/`PgDn` scroll |
+| `Enter` on an area | shows its levels, with what each means; a number or `↑`/`↓`, then `Enter`, sets one. It counts with your yes |
+| `Tab` | goes to the answers, and back |
+| `1`, then `Enter` | approves the page with the levels you changed. Then the assistant starts, and its own page opens |
+| `2`, your words, then `Enter` | says what is wrong; the assistant corrects the page and shows it again. The levels you changed stay |
+| `Esc` | closes the levels, or leaves what you are writing; else goes back to your sessions. The page stays, and so does what you changed and wrote |
+
+A yes counts only for the page you were shown: not within 1.5 seconds after it came up or changed, not before how work gets done and all levels were
+in view, and not when it was changed meanwhile. What it found and the sessions may stay folded: you see how many there are. A page with something on it that
+this pooltime doesn't know can't be approved from it: update it first.
+
+Under how work gets done stands what of it pooltime checks on GitHub; for all other steps a session's word is enough, but for yours. `(you)` behind a step: only you pass it.
 
 - **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
   on with its conversation.
@@ -3574,6 +3637,29 @@ then on just that text runs, and only for a stage that names it:
 A program that has a machine's token can answer for a run that this machine was given, as with all that machines report. It is **no sandbox**: a script can do what your user can on that machine, so read it before your yes. It gets the profile's GitHub sign-in (`GH_TOKEN`), but not the rest of the agent's
 environment. A file of the checkout that it starts is not a part of what you approved, and sessions can change that. `POST …/checks/end` takes a script back;
 a stage that names it then waits until you approve one of that name or other stages.
+
+**A proposed script is checked by itself**: by rules at once, by a model seconds to minutes later. That lets nothing happen: you are asked as before, and what was found stands on
+the change (`reading`), beside the script.
+
+- **Plain rules** on the fleet server look for words that delete, send, download and run, read keys, change something elsewhere, and so on. They are a tripwire: they know
+  only what is plain.
+- **A model** (Claude Opus) reads the script, by a `claude -p` without tools on a machine that has the list's profile: neither yours nor the assistant's own as long as another is up.
+  It sees the script with numbered lines and nothing else, so nothing that is said of it, and no other text of the list. Neither can take back what the other found.
+- **Its answer counts in one form only:** a word and, for a doubt, kinds from a fixed set with the numbers of the lines. The sentences you read are pooltime's. The script can't change what is asked.
+
+| `reading` | Is |
+|---|---|
+| `result` | `clear`: nothing dangerous was found, which doesn't say that it is safe. `doubt`: something was. `none`: it wasn't checked, or that brought nothing |
+| `says`, `lines` | the worst that was found and where, or why there is no result |
+| `found` | all of it: `kind`, `says` and `lines` |
+| `digest`, `at` | the SHA-256 of the script that was read, and when |
+
+Without `reading`, the rules found nothing and no model has looked yet. It is for exactly that text: another one is another change, without a result, and the same text proposed again keeps the one it had. It is a part of
+what you say yes to, so a yes to a screen that had another result is refused. When the model can't be reached it is asked twice more, after ten minutes and six
+hours, on another machine if there is one; an answer that doesn't count isn't asked for again, nor are more than 20 scripts of a list read in a day. The assistant isn't told the result.
+
+It **can be wrong**, and is no evidence against somebody who means harm: a text can be changed until nothing is found. It reads what the script says, not what happens
+when it runs. A program that runs as you on the machine that asks could make up the model's part. A pool whose `models.toml` maps Opus to another model has that one read.
 
 Why a stage still waits stands on the request, also when nothing can look: no machine that is up has the project, or its pooltime is too old. Checks run only while the list is `on`.
 

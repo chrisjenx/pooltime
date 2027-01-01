@@ -308,6 +308,15 @@ pub fn replied_lately(keys: &[&str]) -> bool {
     replied_at_most(keys, crate::util::now_ms())
 }
 
+/// Whether a reply went to one of these sessions so lately that it may not show yet, and not before the
+/// session wrote something at `at` (Unix ms).
+pub(super) fn replied_since(keys: &[&str], at: Option<u64>) -> bool {
+    let now = crate::util::now_ms();
+    let m = REPLIED.lock().unwrap_or_else(|p| p.into_inner());
+    let late = |t: &u64| now.saturating_sub(*t) < REPLY_SETTLE_MS && at.is_none_or(|at| *t >= at);
+    keys.iter().any(|k| m.get(*k).is_some_and(late))
+}
+
 fn replied_at_most(keys: &[&str], now: u64) -> bool {
     let m = REPLIED.lock().unwrap_or_else(|p| p.into_inner());
     keys.iter().any(|k| {

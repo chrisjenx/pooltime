@@ -32,7 +32,7 @@ const LONG: Duration = Duration::from_secs(60);
 pub(crate) struct Home {
     pub(crate) root: PathBuf,
     transcript: PathBuf,
-    pub(crate) cfg: AgentConfig,
+    cfg: AgentConfig,
     _tmp: tempfile::TempDir,
 }
 
@@ -86,9 +86,17 @@ impl Home {
     }
 
     pub(crate) fn row(&self, v: Value) {
-        let mut open = std::fs::File::options();
-        let mut f = (open.create(true).append(true).open(&self.transcript)).unwrap();
-        writeln!(f, "{v}").unwrap();
+        append(&self.transcript, &v);
+    }
+
+    /// Its agent, joined to a fleet.
+    pub(crate) fn serves(&self) -> Stops {
+        let mut cli = ClaudeCli::new(vec!["sh".into(), self.claude()]);
+        cli.config_dir = self.cfg.claude_config_dir.clone();
+        let run = agent::run(self.cfg.clone(), cli, std::future::pending::<()>());
+        Stops(tokio::spawn(async move {
+            let _ = run.await;
+        }))
     }
 
     /// Joins the fleet of `f` as `mini-1`.
@@ -108,7 +116,7 @@ impl Home {
     }
 
     /// A Claude Code that lists the session.
-    pub(crate) fn claude(&self) -> String {
+    fn claude(&self) -> String {
         let row = json!([{"id": "job1", "sessionId": SID, "name": "cards", "cwd": self.root,
             "kind": "background", "state": "blocked", "pid": std::process::id()}]);
         let script = format!("case \"$1\" in\n  --version) echo '2.1.99 (Claude Code)' ;;\n  agents) echo '{row}' ;;\nesac\n");
@@ -156,6 +164,12 @@ impl Home {
             "tool_input": {"questions": questions}})
         .to_string()
     }
+}
+
+fn append(transcript: &Path, row: &Value) {
+    let mut open = std::fs::File::options();
+    let mut f = (open.create(true).append(true).open(transcript)).unwrap();
+    writeln!(f, "{row}").unwrap();
 }
 
 /// Run the plugin's own command line as Claude Code does: in a shell with a process group of its own.
@@ -295,26 +309,8 @@ async fn answered_past_the_board(down: bool) {
     home.row(json!({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "t1", "name": "AskUserQuestion",
          "input": {"questions": questions}}]}}));
-    let mut cli = ClaudeCli::new(vec!["sh".into(), home.claude()]);
-    cli.config_dir = home.cfg.claude_config_dir.clone();
-    let _agent = Stops(tokio::spawn({
-        let run = agent::run(home.cfg.clone(), cli, std::future::pending::<()>());
-        async move {
-            let _ = run.await;
-        }
-    }));
-
-    // The session with the board, on another machine that takes everything a machine can.
-    let mini = f.join(Role::Machine, "mini-2").await;
-    let mut board = machine("mini-2", &["app"], 1);
-    board.sessions[0].state = SessionState::Working;
-    let all = [
-        capability::REPLY,
-        capability::DIALOG_ANSWERS,
-        capability::SHOWN_ANSWERS,
-    ];
-    board.capabilities.extend(all.map(str::to_owned));
-    f.report(&mini, &board).await;
+    let _agent = home.serves();
+    let mini = with_the_board(&f).await;
 
     let view = f.join(Role::View, "phone").await;
     let hook = home.hook(&questions);
@@ -375,16 +371,186 @@ async fn answered_past_the_board(down: bool) {
     assert!(rows.open.is_empty() && rows.done.len() == 1);
     let r = f.req("POST", &path, Some(&view), Some(pressed)).await;
     assert_eq!(r.status(), 200);
+    hears_nothing(&f, &mini).await;
+}
+
+/// The session with the board, on another machine that takes everything a machine can: its token.
+async fn with_the_board(f: &Fleet) -> String {
+    let mini = f.join(Role::Machine, "mini-2").await;
+    let mut board = machine("mini-2", &["app"], 1);
+    board.sessions[0].state = SessionState::Working;
+    let all = [
+        capability::REPLY,
+        capability::DIALOG_ANSWERS,
+        capability::SHOWN_ANSWERS,
+        capability::REPLY_AFTER,
+    ];
+    board.capabilities.extend(all.map(str::to_owned));
+    f.report(&mini, &board).await;
+    mini
+}
+
+async fn hears_nothing(f: &Fleet, mini: &str) {
     let path = "/fleet/v1/commands?wait=0";
-    let sent: Value = (f.req("GET", path, Some(&mini), None).await)
+    let sent: Value = (f.req("GET", path, Some(mini), None).await)
         .json()
         .await
         .unwrap();
     assert_eq!(sent, json!([]), "to the board's session");
 }
 
+/// Claude Code's background service for the profile of a [`Home`], which gives its session what it is
+/// told and answers `ok`.
+struct Service {
+    dir: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Service {
+    fn of(home: &Home) -> Service {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let uid = pooltime::fsutil::uid();
+        let sock = pooltime::fleet::claude::reply::control_socket(&home.root.join("claude"), uid);
+        let dir = sock.parent().unwrap().to_owned();
+        assert!(pooltime::fsutil::ensure_private_dir(dir.parent().unwrap()));
+        assert!(pooltime::fsutil::ensure_private_dir(&dir));
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let transcript = home.transcript.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(read).read_line(&mut line).await;
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                if asked["op"] == "reply" {
+                    let text = &asked["text"];
+                    for row in [
+                        json!({"type": "queue-operation", "operation": "enqueue", "content": text}),
+                        json!({"type": "queue-operation", "operation": "dequeue"}),
+                        json!({"type": "user", "uuid": "u-3", "parentUuid": "u-2",
+                               "origin": {"kind": "human"}, "message": {"content": text}}),
+                    ] {
+                        append(&transcript, &row);
+                    }
+                }
+                let says = json!({"ok": true, "present": true, "alive": true});
+                let _ = write.write_all(format!("{says}\n").as_bytes()).await;
+            }
+        });
+        Service { dir, task }
+    }
+}
+
+/// The session asked in its text, and the one whose board has its question is down or at work: what the
+/// owner presses is the asking session's next message, as its user's own, and the other hears nothing of
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_a_sessions_text_is_its_users_next_message_while_the_boards_session_is_down_or_busy(
+) {
+    for down in [true, false] {
+        told_past_the_board(down).await;
+    }
+}
+
+async fn told_past_the_board(down: bool) {
+    let mut settings = Settings::default();
+    if down {
+        settings.stale_after = Duration::from_secs(5);
+    }
+    let f = start(settings).await;
+    let mut home = Home::new();
+    home.join(&f).await;
+    home.row(
+        json!({"type": "user", "uuid": "u-1", "origin": {"kind": "human"},
+        "message": {"content": "Look at #12"}}),
+    );
+    let fmt = &time::format_description::well_known::Rfc3339;
+    let now = time::OffsetDateTime::now_utc().format(fmt).unwrap();
+    home.row(
+        json!({"type": "assistant", "uuid": "u-2", "parentUuid": "u-1", "timestamp": now, "message": {
+        "id": "m-1", "content": [{"type": "text", "text": "It is fine.\n\nShall I merge #12?"}]}}),
+    );
+    let me = std::process::id();
+    let sessions = home.root.join("claude/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let idle = json!({"pid": me, "sessionId": SID, "jobId": "job1", "status": "idle"});
+    std::fs::write(sessions.join(format!("{me}.json")), idle.to_string()).unwrap();
+    let _service = Service::of(&home);
+    let _agent = home.serves();
+    let mini = with_the_board(&f).await;
+    let view = f.join(Role::View, "phone").await;
+    eventually("the session, and the board's gone or there", || async {
+        let snap: Value = (f.req("GET", "/fleet/v1/sessions", Some(&view), None).await)
+            .json()
+            .await
+            .unwrap_or(Value::Null);
+        let all = snap["sessions"].as_array().cloned().unwrap_or_default();
+        all.iter().any(|s| s["session_id"] == SID)
+            && all.iter().any(|s| s["session_id"] == "mini-2-s0") != down
+    })
+    .await;
+
+    // What the view shows its owner first.
+    let post = |what: &str, who: &str, body: Value| {
+        let (path, who) = (format!("/fleet/v1/sessions/{SID}/{what}"), who.to_owned());
+        let f = &f;
+        async move {
+            let r = f.req("POST", &path, Some(&who), Some(body)).await;
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let (_, v) = post("peek", &view, json!({})).await;
+    let last = &v["result"]["peek"]["last"];
+    let want = json!({"id": "u-2", "text": "It is fine.\n\nShall I merge #12?"});
+    assert_eq!(*last, want, "{v}");
+
+    let body = |id: &str, label: &str| {
+        json!({"text": label, "send_id": id, "after": {"id": "u-2", "line": "Shall I merge #12?"},
+            "answers": [{"question": "Shall I merge #12?", "picked": [label]}]})
+    };
+    if !down {
+        let (status, _) = post("reply", &mini, body("a-0", "Yes")).await;
+        assert_eq!(status, 403);
+    }
+    let (status, v) = post("reply", &view, body("a-0", "Yes, all of them")).await;
+    assert_eq!((status, &v["code"]), (409, &json!("not_as_shown")), "{v}");
+    // As a view does: another test here may have told a session of this name something just now.
+    let end = Instant::now() + LONG;
+    let (status, v) = loop {
+        let (status, v) = post("reply", &view, body("a-1", "Yes")).await;
+        if v["code"] != "try_again" || Instant::now() > end {
+            break (status, v);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!((status, &v["result"]["ok"]), (200, &json!(true)), "{v}");
+    // The same press again, and another one.
+    let mut again = body("a-1", "Yes");
+    again["tried_ms_ago"] = json!(900);
+    let (status, v) = post("reply", &view, again).await;
+    assert_eq!((status, &v["result"]["ok"]), (200, &json!(true)), "{v}");
+    let (status, v) = post("reply", &view, body("a-2", "No")).await;
+    assert_eq!((status, &v["code"]), (409, &json!("answered_first")), "{v}");
+
+    let rows = std::fs::read_to_string(&home.transcript).unwrap();
+    let rows = rows.lines().map(|l| serde_json::from_str(l).unwrap());
+    let told: Vec<Value> = rows.filter(|r: &Value| r["type"] == "user").collect();
+    assert_eq!(told.len(), 2);
+    let text = "You asked: “Shall I merge #12?”\n\nYes";
+    assert_eq!(told[1]["message"]["content"], text);
+    hears_nothing(&f, &mini).await;
+}
+
 /// Ends the task it has.
-pub(crate) struct Stops(pub(crate) tokio::task::JoinHandle<()>);
+pub(crate) struct Stops(tokio::task::JoinHandle<()>);
 
 impl Drop for Stops {
     fn drop(&mut self) {

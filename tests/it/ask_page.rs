@@ -5,14 +5,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pooltime::fleet::agent;
-use pooltime::fleet::claude::ClaudeCli;
 use pooltime::fleet::server::auth::{CodeTrust, Role, JOIN_TTL};
 use pooltime::fleet::server::uploads::UploadSettings;
 use pooltime::fleet::server::Settings;
 use serde_json::{json, Value};
 
-use super::dialog_hook::{printed, Home, Stops, SID};
+use super::dialog_hook::{printed, Home, SID};
 use super::fleet_server::{start_in, Fleet};
 use super::view_ends::View;
 use crate::support::{eventually, until};
@@ -110,12 +108,7 @@ async fn a_question_answered_in_the_browser_reaches_its_session_with_the_pasted_
     home.row(json!({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "t1", "name": "AskUserQuestion",
          "input": {"questions": questions}}]}}));
-    let mut cli = ClaudeCli::new(vec!["sh".into(), home.claude()]);
-    cli.config_dir = home.cfg.claude_config_dir.clone();
-    let run = agent::run(home.cfg.clone(), cli, std::future::pending::<()>());
-    let _agent = Stops(tokio::spawn(async move {
-        let _ = run.await;
-    }));
+    let _agent = home.serves();
     let phone = f.join(Role::View, "phone").await;
     let hook = home.hook(&questions);
     eventually("the hook waits beside the dialog", || async {

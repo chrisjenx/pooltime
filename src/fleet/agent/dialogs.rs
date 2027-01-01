@@ -305,6 +305,13 @@ impl Dialogs {
         }
     }
 
+    /// Whether a hook waits beside a dialog or a plan of `session`, or was given its answer just now.
+    pub(super) fn any(&self, session: &str) -> bool {
+        self.held().values().any(|h| h.session == session)
+            || self.handed().values().any(|h| h.session == session)
+            || self.plans.any(session)
+    }
+
     /// Whether the dialog `id` was given the answer of the reply `by`.
     pub fn was_given(&self, id: &str, by: &str) -> bool {
         if let Some(h) = self.held().get(id) {

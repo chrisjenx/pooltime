@@ -32,7 +32,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
             AnswerStep.Failed -> "Not sent: ${a.why}"
             AnswerStep.Unsure -> if (a.why == null) "The connection dropped while ${quoted(a.label)} was sent. It may have arrived." else "${quoted(a.label)} may have arrived. The last try did not: ${a.why}"
             AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)} and still asks this"
-            else -> if (item.question?.prepared == false) "Asked by ${askerOf(item.question)} itself, not prepared by $name" else null
+            else -> if (item.question?.prepared == false) "Asked by ${askerOf(item)} itself, not prepared by $name" else null
         }
         Stand.OnItsWay -> when (a?.step) {
             AnswerStep.Holding -> "${quoted(a.label)} goes to $to in ${secondsLeft(a.at, now)} s"
@@ -41,11 +41,13 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
             AnswerStep.NotSeen -> "$to took ${quoted(a.label)}, but its chat doesn't show it"
             AnswerStep.Waiting -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and goes to $to again ${a.why}" else if (a.to.through) "${turnedAway(item, name)} ${a.why}" else "${quoted(a.label)} is kept on this phone and goes to $to ${a.why}"
             AnswerStep.Sending -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and is on its way to $to again" else if (a.to.through) turnedAway(item, name) else "${quoted(a.label)} is on its way to $to"
+            AnswerStep.Unsure -> "The connection dropped while ${quoted(a.label)} was sent to $to. It may have arrived."
+            AnswerStep.AnsweredFirst -> if (a.maybe) "$to had an answer to this already, perhaps ${quoted(a.label)}" else "$to had an answer to this already, so ${quoted(a.label)} was not sent"
             else -> "${quoted(a?.label.orEmpty())} is on its way to $to"
         }
         Stand.Kept -> {
             val answer = item.question?.answer?.takeIf { it.isNotBlank() }?.let(::quoted) ?: "Your answer"
-            "$answer is kept: ${askerOf(item.question)} doesn't have it yet"
+            "$answer is kept: ${askerOf(item)} doesn't have it yet"
         }
         Stand.Unsent -> "No longer asked. What you typed was not sent."
         Stand.Prompt -> null
@@ -54,12 +56,15 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
 }
 
 /** Whom the answer to [item] goes to: the session that asks, or the one whose list it is on ([name]). */
-fun goesTo(item: BoardItem, name: String): String = if (item.answer?.straight == true) askerOf(item.question) else name
+fun goesTo(item: BoardItem, name: String): String = if (item.answer?.straight == true) askerOf(item) else name
 
-private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item.question)} didn't take ${quoted(item.answer?.label.orEmpty())} directly, so it goes through $name"
+private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item)} didn't take ${quoted(item.answer?.label.orEmpty())} directly, so it goes through $name"
 
 /** Said of a question that its owner sees less of than the session wrote; null when all of it shows. */
 fun hiddenLine(q: BoardQuestion): String? = if (q.hides) "••• hides what looks like a key or password" else null
+
+/** Said of an answer that can't go to the session that asks [item] as it is, while others can: [name] passes it on. */
+fun throughLine(item: BoardItem, name: String): String = "Goes through $name: ${askerOf(item)} may ask you again"
 
 /** When [s] reads what it was sent, as far as its row tells; null for one that is quiet, or that nothing is known of now. */
 fun readsWhen(s: FleetSession?): String? = when {
@@ -77,7 +82,7 @@ fun standWord(item: BoardItem): String? = when (item.stand) {
         AnswerStep.Unsure -> "Not confirmed"
         else -> "Sent"
     }
-    Stand.OnItsWay -> if (item.answer?.rest == true) "Not sent yet" else if (item.answer?.maybe == true) "Not confirmed" else if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
+    Stand.OnItsWay -> if (item.answer?.rest == true) "Not sent yet" else if (item.answer?.step == AnswerStep.AnsweredFirst) "Answered" else if (item.answer?.maybe == true) "Not confirmed" else if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
     Stand.Kept -> "Kept"
     Stand.Unsent -> "Not sent"
     Stand.Prompt -> null
@@ -95,12 +100,13 @@ fun noticeLine(n: BoardNotice): String {
         Dropped.Closed -> "$what, the app was closed first: $asked"
         Dropped.NotKept -> "$what, this phone's storage is full: $asked"
         Dropped.Before -> "$what, your answer before it may have arrived: $asked"
+        Dropped.WentOn -> "$what, the session has gone on since: $asked"
         Dropped.Options -> "$kept. The answers to this have changed: $asked"
     }
 }
 
-/** Who asks [q], for a sentence. */
-fun askerOf(q: BoardQuestion?): String = q?.from?.name?.ifBlank { null } ?: "the session"
+/** Who asks [item], for a sentence: as the fleet calls that session, and only for one that it doesn't list as the board does. */
+fun askerOf(item: BoardItem?): String = item?.asker ?: item?.question?.from?.name?.ifBlank { null } ?: "the session"
 
 /** The session has had it for long and its list still asks: its chat may say why. */
 fun slow(a: BoardAnswer?, now: Long): Boolean = a?.step == AnswerStep.Sent && !a.straight && now - a.at >= BoardAnswers.SLOW_MS

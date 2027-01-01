@@ -2,6 +2,7 @@
 //! asked for, and one line each for the rest.
 
 mod decides;
+mod setup;
 
 use std::time::Instant;
 
@@ -54,7 +55,7 @@ pub struct Row {
     pub heads: bool,
 }
 
-fn bold() -> Style {
+pub(super) fn bold() -> Style {
     Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
 }
 
@@ -1805,6 +1806,10 @@ pub fn trouble(app: &App, page: &Page, width: usize) -> Line<'static> {
         Running::Paused => return line("The assistant is paused.".into(), "What you type waits."),
         Running::Off => return line("The assistant is off.".into(), "What you type waits."),
         Running::SettingUp | Running::On => {}
+    }
+    if let Some(why) = read.setup.as_ref().and_then(super::setup::How::waits) {
+        let what = format!("The assistant hasn't started yet: {}.", plain(why));
+        return line(what, "You can answer. What you type waits.");
     }
     let Some(s) = data::assistant(app, read) else {
         return line(

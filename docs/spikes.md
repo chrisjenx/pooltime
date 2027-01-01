@@ -517,6 +517,11 @@ and may change in a release.
     approved your plan. …"), and the session is back in the mode it was in before it planned (seen for `default`,
     `acceptEdits`, `auto` and `bypassPermissions`). `{"behavior": "deny", "message": …}` ends the call with that
     message as its error, and the session goes on in plan mode.
+20. (2026-12-31, with the end-to-end tests' scripted model.) A message for an idle session is a `queue-operation` row
+    `enqueue` within 5 ms of the request, then `dequeue`, then the `user` row. `status` was `busy` when it was looked at
+    next. One sent during a turn is an `enqueue` too, and leaves the queue by a `dequeue`, or by a `remove` where the turn takes it
+    along. The job's `inFlight.queued` stayed 0 all the time. Once a turn is over `status` is `idle`, or `shell` while a
+    command it left in the background runs.
 
 ## When Claude Code ends a waiting session's process: 2.1.358 (2026-12-29)
 
