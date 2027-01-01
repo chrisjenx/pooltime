@@ -504,9 +504,16 @@ shop                 8 to answer · 3 stuck · 1 worked on · 8 waiting · 12 qu
 ❯ a wish, an idea or a question for the assistant
 ────────────────────────────────────────────────────────────────────────────────
   enter: pictures · 1–4, enter: answer · tab: chat                 esc folds it"#;
+    // When they were here is in the time zone of whoever runs this.
+    let name = " Since you were here ";
+    let timeless = |text: &str| -> Vec<String> {
+        let all = lines(text).into_iter();
+        let cut = all.map(|l| if l.starts_with(name) { name.into() } else { l });
+        cut.collect()
+    };
     let mut p = Page_::open(&day(), (80, 24));
-    let got = lines(&p.screen());
-    assert_eq!(got, lines(want), "\n{}", got.join("\n"));
+    let got = p.screen();
+    assert_eq!(timeless(&got), timeless(want), "\n{got}");
 
     let want = r#"
 shop           8 to answer · 3 stuck · 1 worked on
