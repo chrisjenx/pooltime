@@ -560,7 +560,7 @@ fn need_of(
         return Ok((s, Ok(need)));
     }
     let flag = state.registry().needs_you(&s.session_id).cloned();
-    let quoted = |what: &str| Value::from(redact(&start_of(what))).to_string();
+    let quoted = |what: &str| Value::from(start_of(&redact(what))).to_string();
     let waits = covers::wait(&s).map(|w| match w {
         Wait::Text(line) => format!("with the question {} (text)", quoted(&line)),
         Wait::Dialog(_) => "at a question dialog, which shows by itself".into(),
@@ -1837,7 +1837,12 @@ mod tests {
             needs: Some("answer the question\n about the pictures".into()),
             ..SessionInfo::default()
         };
-        let all = vec![blocked("w2", "o/shop"), blocked("far", "o/other")];
+        let rests = SessionInfo {
+            state: SessionState::Done,
+            needs: None,
+            ..blocked("rests", "o/shop")
+        };
+        let all = vec![blocked("w2", "o/shop"), blocked("far", "o/other"), rests];
         report_as(&rig.state, "m2", all);
         let ask = |n: usize, more: Value| {
             let mut a = json!({"text": format!("Green like shed {n}?"), "kind": "look",
@@ -1879,7 +1884,7 @@ mod tests {
                 "text or flag",
             ),
             (
-                json!({"session": "w1", "stands_for": "text"}),
+                json!({"session": "rests", "stands_for": "text"}),
                 "with a text now. It waits for nothing",
             ),
             (
