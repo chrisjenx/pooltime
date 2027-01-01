@@ -3516,13 +3516,13 @@ Under how work gets done stands what of it pooltime checks on GitHub; for all ot
 
 **Pause or turn it off** with `Ctrl+X` on its row, or with the last line of its page: one box with *Pause* (or *Resume*), *Turn off*
 and *Set-up* (its page, to change how work gets done and what it decides), each with what it does. Opening it changes nothing, and `Esc` closes it. `↑`/`↓` move and `Enter` does it, not within
-1.5 seconds after the box came up or changed; a click only moves, and numbers and `Ctrl+X` do nothing there. With a fleet server older than this,
+1.5 seconds after the box came up, or after it was paused or resumed elsewhere; a click only moves, and numbers and `Ctrl+X` do nothing there. With a fleet server older than this,
 `Ctrl+X` stops and removes its session as it does for any other.
 
 - **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Its sessions finish
-  what they are at. One that asks you something, or says it needs you, stands under *Needs input* while it does and is
-  [pushed](#push-notifications) as one of yours, though it stays tagged [automated](#automated-sessions-fleet_tag). Resumed, it goes
-  on with its conversation.
+  what they are at. One that asks you something, or whose shell waits for you, stands under *Needs input* while it does and is
+  [pushed](#push-notifications) as one of yours, also if it asked before the pause, though it stays tagged [automated](#automated-sessions-fleet_tag)
+  and may do no more than such a session. Resumed, the assistant goes on with its conversation, and has 30 minutes to look at what finished meanwhile before the server removes it.
 - **Turned off before your yes**, its session goes, and the list too if it was made for it and no files were [taken over](#taking-over-a-try-outs-list) into it since.
 - **Turned off later**, it is held as when paused, for good. The list and the sessions it started stay, and those are yours. Its own session stays
   among yours as *turned off*. Setting one up
@@ -3534,7 +3534,7 @@ session that is already at work on a machine that can't be reached goes on there
 can't [move](#moving-a-session) or be rewound.
 
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
-stopped, your plan is used up until a time, it is paused and how many questions wait, or reading stopped and why (`Enter` tries again).
+stopped or failed, a question waits for you, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
 
 ### The page of a list
 
