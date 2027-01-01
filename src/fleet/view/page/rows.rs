@@ -472,8 +472,10 @@ impl<'a> Builder<'a> {
                 vec![Span::raw("not confirmed yet, tried again")]
             }
             HeldState::Waiting => vec![Span::raw(format!("waits for {}", self.away(key)))],
-            HeldState::New | HeldState::Sending => vec![Span::styled("on its way", grey())],
-            HeldState::Sent(_) => self.unread("the assistant", ""),
+            // Until the list has it, it can't be changed.
+            HeldState::New | HeldState::Sending | HeldState::Sent(_) => {
+                vec![Span::styled("on its way", grey())]
+            }
         }
     }
 

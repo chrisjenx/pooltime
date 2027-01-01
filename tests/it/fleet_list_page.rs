@@ -200,6 +200,9 @@ async fn what_other_sessions_wait_for_is_answered_on_the_page() {
         )
         .await;
         a_while().await;
+        // The cursor is still on the answer: first to the prompt, then to its choice.
+        view.keys(b"\x1b[B");
+        view.shows("↓ to choose").await;
         view.keys(b"\x1b[B");
         view.shows("enter to allow once").await;
         view.keys(b"\r");

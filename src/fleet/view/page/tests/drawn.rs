@@ -325,6 +325,96 @@ pub(super) fn list(size: (u16, u16)) -> Page_ {
     p
 }
 
+/// The first question answered: `1`, then `enter`, and once whoever asked has read it.
+fn after_an_answer(size: (u16, u16)) -> Vec<(&'static str, Page_)> {
+    let press = |enter: bool| {
+        let mut p = list(size);
+        p.key(KeyCode::Char('1'));
+        if enter {
+            p.key(KeyCode::Enter);
+            let sent = p.app.answers_due(p.now, false, false).remove(0);
+            p.app.answer_sent(&sent, Ok(6), p.now);
+            p.come(&answered(6, false));
+        }
+        p
+    };
+    let mut read = press(true);
+    read.come(&answered(7, true));
+    // For good: the first `enter` only asks.
+    let mut sure = press(true);
+    at(&mut sure, Spot::Question(Key::Asked(2)));
+    sure.key(KeyCode::Char('1'));
+    sure.key(KeyCode::Enter);
+    vec![
+        ("pressed", press(false)),
+        ("answered", press(true)),
+        ("after", read),
+        ("sure", sure),
+    ]
+}
+
+fn answered(rev: u64, taken: bool) -> Value {
+    let (mut l, _) = listed();
+    l["rev"] = json!(rev);
+    l["questions"]["Q1"]["answer"] = json!({"picked": 1, "at": NOW, "source": "pressed"});
+    if taken {
+        l["questions"]["Q1"]["taken_at"] = json!(NOW);
+    }
+    l
+}
+
+/// What is finished closed with `1`, what is missing of it, and a wish.
+fn closed_and_wished(size: (u16, u16)) -> Vec<(&'static str, Page_)> {
+    let on_it = || {
+        let mut p = list(size);
+        p.key(KeyCode::Esc);
+        at(&mut p, Spot::Request(20));
+        p
+    };
+    let mut closed = on_it();
+    closed.key(KeyCode::Char('1'));
+    let mut missing = on_it();
+    missing.key(KeyCode::Char('2'));
+    let mut wish = list(size);
+    wish.write("gift wrapping should cost 2 euro");
+    let mut sent = list(size);
+    let (mut l, _) = listed();
+    l["rev"] = json!(6);
+    l["messages"]["M9"] = json!({"text": "gift wrapping should cost 2 euro", "at": NOW,
+        "source": "pressed"});
+    sent.app.snap.sessions[0].info.state = SessionState::Done;
+    sent.app.snap.sessions[0].info.status = None;
+    sent.come(&l);
+    vec![
+        ("closing", on_it()),
+        ("closed", closed),
+        ("missing", missing),
+        ("wish", wish),
+        ("wish_sent", sent),
+    ]
+}
+
+/// The list of the pictures with a step of theirs in the middle of a request, in another project: there
+/// more comes after it.
+fn at_their_step(size: (u16, u16)) -> Page_ {
+    let (mut l, f) = listed();
+    l["about"]["stages"] = json!([
+        {"name": "planned", "group": "waiting"}, {"name": "building", "group": "moving"},
+        {"name": "on the test shop", "group": "moving"},
+        {"name": "you look", "group": "yours"}, {"name": "released", "group": "moving"}]);
+    let r = &mut l["requests"]["R20"];
+    r["passed"] = request("", &["planned", "building", "on the test shop"], "", 0)["passed"].take();
+    r["stands"] = json!({"state": "pass", "live": {"since": NOW - 2 * HOUR},
+        "press": {"title": "Postcode check", "closes": false,
+            "items": [{"request": "R20", "title": "Postcode check"}]}});
+    let mut p = shown(&l, f, size);
+    p.app.page_begin(p.now);
+    p.screen();
+    p.key(KeyCode::Esc);
+    at(&mut p, Spot::Request(20));
+    p
+}
+
 /// Each picture with its name.
 fn all() -> Vec<(String, Page_)> {
     let mut out = Vec::new();
@@ -336,6 +426,16 @@ fn all() -> Vec<(String, Page_)> {
         at(&mut p, Spot::Request(1));
         p.key(KeyCode::Enter);
         take("request", p);
+        for (name, p) in after_an_answer(size) {
+            take(name, p);
+        }
+        for (name, p) in closed_and_wished(size) {
+            take(name, p);
+        }
+        let mut p = at_their_step(size);
+        take("pass", at_their_step(size));
+        p.key(KeyCode::Char('1'));
+        take("passed", p);
         let mut p = list(size);
         p.key(KeyCode::Esc);
         at(&mut p, Spot::Assistant);

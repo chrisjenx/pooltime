@@ -489,6 +489,8 @@ impl Page {
             _ if self.sure.is_some() => say("esc: not yet", "esc: not yet"),
             _ if self.dropping.is_some() => say("esc keeps it", "esc keeps it"),
             _ if self.undoing.is_some() => say("esc keeps it", "esc keeps it"),
+            _ if typed && self.esc.is_some() => say("esc again to clear", "esc: clear"),
+            _ if typed => say("esc twice clears what you typed", "esc twice: clear"),
             Some(Open::Question(Key::Change(_))) => {
                 say("← or esc: fold it, then leave", "esc folds it")
             }
@@ -501,8 +503,6 @@ impl Page {
             Some(Open::Decision(_) | Open::Levels(_) | Open::Rule(_)) => {
                 say("← or esc closes it", "esc closes")
             }
-            None if typed && self.esc.is_some() => say("esc again to clear", "esc: clear"),
-            None if typed => say("esc twice to clear", "esc twice: clear"),
             None => match &self.behind {
                 Some(b) if b.step.is_some() => say("← or esc closes it", "esc closes"),
                 Some(_) => {
@@ -1123,6 +1123,13 @@ impl App {
             p.at = Spot::Drop(n);
             return Action::None;
         }
+        if p.writes() {
+            match twice {
+                true => p.words.field.clear(),
+                false => p.esc = Some(now),
+            }
+            return Action::None;
+        }
         match p.open.take() {
             Some(Open::Question(k)) => p.at = Spot::Question(k),
             Some(Open::Request(n)) => p.at = Spot::Request(n),
@@ -1135,10 +1142,6 @@ impl App {
                 p.at = Spot::Rule(n);
                 p.in_area();
             }
-            None if p.writes() => match twice {
-                true => p.words.field.clear(),
-                false => p.esc = Some(now),
-            },
             None => match p.behind.as_mut().map(|b| b.step.take()) {
                 Some(Some(step)) => p.at = Spot::Way(step),
                 Some(None) => {
