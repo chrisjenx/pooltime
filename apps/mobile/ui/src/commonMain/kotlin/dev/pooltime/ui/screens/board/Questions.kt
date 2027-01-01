@@ -281,6 +281,8 @@ internal fun QuestionBody(
     typing: Boolean,
     modifier: Modifier = Modifier,
     lead: (@Composable () -> Unit)? = null,
+    /** To the session that asks; for one that an assistant looks after. */
+    onOpenSession: ((String) -> Unit)? = null,
     answers: (@Composable (BoardQuestion) -> Unit)? = null,
 ) {
     // Another question starts at its top; a new list or a fold keeps the place.
@@ -332,6 +334,7 @@ internal fun QuestionBody(
                     PictureStrip(q, picture, onPicture, Modifier.padding(top = Spacing.xs), side = Spacing.edge)
                 }
             }
+            item.need?.let { NeedBody(it, links, onOpenSession) }
             for (p in remember(q.detail) { detailParts(q.detail) }) when (p) {
                 is DetailPart.Markdown -> MarkdownText(p.text, links, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface))
                 is DetailPart.Tickets -> TicketList(p.rows, links)

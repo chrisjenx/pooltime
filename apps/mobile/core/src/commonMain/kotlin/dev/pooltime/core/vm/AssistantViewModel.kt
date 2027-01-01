@@ -68,7 +68,7 @@ data class AssistantUi(
     val shown: Assistant? = null,
     /** What all assistants ask, the oldest first, as the screen shows questions anywhere; [BoardUi.current] is the open one. */
     val board: BoardUi = BoardUi(),
-    /** Those of them that are [shown]'s and wait. */
+    /** Those of them that are [shown]'s own and wait; what its sessions wait with is in [others]. */
     val own: List<BoardItem> = emptyList(),
     /** The sessions it looks after that wait for something only their owner can settle, the longest first: each is answered in its session. */
     val others: List<FleetSession> = emptyList(),
@@ -143,13 +143,6 @@ class AssistantViewModel(
     private var onWay = emptyList<Told>()
     private var sent: Told? = null
 
-    private val live: Boolean get() = fleet.value.link == Link.Live
-
-    init {
-        refresh()
-        viewModelScope.launch { merge(answers.state, lists.state, fleet, turns.state, needs.state).collect { refresh() } }
-    }
-
     /** What was read of a session's wait, and its row as it was then. */
     private class Reading(var row: List<Any?>, var read: NeedRead? = null, var job: Job? = null)
 
@@ -158,6 +151,13 @@ class AssistantViewModel(
     /** The sessions whose permission prompts are followed. */
     private val followed = HashMap<String, Job>()
     private var watching = false
+
+    private val live: Boolean get() = fleet.value.link == Link.Live
+
+    init {
+        refresh()
+        viewModelScope.launch { merge(answers.state, lists.state, fleet, turns.state, needs.state).collect { refresh() } }
+    }
 
     /** The screen is there: the lists are asked for often until [left]. */
     fun shown() {
@@ -378,7 +378,7 @@ class AssistantViewModel(
                 sessions = fleet.value.snapshot?.let { it.sessions + it.offlineSessions }.orEmpty().mapTo(HashSet()) { it.sessionId },
                 asker = current?.question?.from?.session?.let(::session),
             ),
-            own = items.filter { it.waits && it.id.substringBeforeLast('/') == shown?.list?.id },
+            own = items.filter { it.waits && it.need == null && it.prompt == null && it.id.substringBeforeLast('/') == shown?.list?.id },
             // One that was answered here waits no longer for its owner.
             others = shown?.others.orEmpty().filter { s -> needOf(s)?.let { given(s, it) }?.let { it.step != GivenStep.Failed } != true },
             opens = items.filter { it.waits && it.id.substringBeforeLast('/') == shown?.list?.id }.mapNotNull { i -> (i.need?.session ?: i.prompt?.session?.sessionId)?.let { it to i.id } }.toMap(),

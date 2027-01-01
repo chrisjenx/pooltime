@@ -61,7 +61,7 @@ val coreModule: Module = module {
     viewModelOf(::ChatListViewModel)
     viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get(), get()) }
     viewModelOf(::OnboardingViewModel)
-    viewModel { SessionsViewModel(get(), get(), get(), get(), get<dev.pooltime.core.lists.Assistants>().state, get(), get<dev.pooltime.core.lists.Lists>().state, get<dev.pooltime.core.lists.Assistants>().settingUp, get<dev.pooltime.core.lists.SetUps>().state, get()) }
+    viewModel { SessionsViewModel(get(), get(), get(), get(), get<dev.pooltime.core.lists.Assistants>().state, get(), get<dev.pooltime.core.lists.Lists>().state, get<dev.pooltime.core.lists.Assistants>().settingUp, get<dev.pooltime.core.lists.SetUps>().state, get(), get()) }
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)

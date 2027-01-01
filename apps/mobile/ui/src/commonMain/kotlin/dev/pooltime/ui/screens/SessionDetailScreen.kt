@@ -351,8 +351,14 @@ fun SessionDetailScreen(
     }
     // One in a question that another session asks is on that one's machine.
     val asker = assistant?.ui?.board?.asker ?: board.asker
-    val questionLinks = remember(links, s?.board?.path, asker?.sessionId, asker?.machine, asker?.cwd, asker?.projectDir) {
-        if (asker == null) links else linksTo { ref -> s?.let { questionFile(ref, it, asker) } }
+    // What a session that an assistant looks after wrote is all its own: none of its paths is the assistant's.
+    val theirs = assistant?.ui?.board?.current?.need != null
+    val questionLinks = remember(links, theirs, s?.board?.path, asker?.sessionId, asker?.machine, asker?.cwd, asker?.projectDir) {
+        when {
+            asker == null -> links
+            theirs -> linksTo { ref -> resolveFilePath(ref, asker.cwd.ifEmpty { asker.projectDir })?.let { FileAt(asker.machine, it, asker.sessionId) } }
+            else -> linksTo { ref -> s?.let { questionFile(ref, it, asker) } }
+        }
     }
     fun fieldValue(): TextFieldValue {
         val len = ui.reply.length

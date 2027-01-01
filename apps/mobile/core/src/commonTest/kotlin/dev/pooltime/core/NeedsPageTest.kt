@@ -96,7 +96,7 @@ class NeedsPageTest {
 
         fun screen() = AssistantViewModel(
             "shop-1", false, state, lists, answers, pictures, ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(null)), Turns(lists, scope.backgroundScope) { api },
-            needs, null, { api }, now,
+            needs, dev.pooltime.core.prompt.Prompts(state, { api }, drafts, scope.backgroundScope), { api }, now,
         ).also {
             it.shown()
             scope.runCurrent()
@@ -121,6 +121,8 @@ class NeedsPageTest {
         val vm = f.screen()
         assertEquals(mapOf("cards" to id), vm.ui.value.opens)
         assertEquals(listOf(id), vm.ui.value.board.items.map { it.id })
+        // It has its one row among the waiting sessions, not a second one among the assistant's questions.
+        assertTrue(vm.ui.value.own.isEmpty())
         assertTrue(f.replies.isEmpty())
         vm.select(id)
         runCurrent()
