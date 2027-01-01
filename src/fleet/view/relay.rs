@@ -2080,9 +2080,9 @@ fn pump(
                     Piece::Mark(Mark::Lost { machine }) => {
                         debug_log(&format!("attach link lost at {}ms", reveal.ms(now)));
                         *notice = Some(Notice::new(now, machine));
-                        // Nor does what waited for an image go to what the session asks by then.
+                        // Nor do keys that waited for an image go to what the session asks by
+                        // then. The image itself still comes.
                         held.clear();
-                        pasting = None;
                         continue;
                     }
                     Piece::Mark(Mark::Back) => {
@@ -4604,18 +4604,20 @@ mod tests {
         assert_eq!(all.matches("old screen").count(), 1, "{all:?}");
     }
 
-    /// What was typed behind an image that was on its way is not sent to what the session asks once the
-    /// link is back.
+    /// An image on its way when the link goes is pasted once it is back; what was typed behind it is not
+    /// sent to what the session asks by then.
     #[test]
-    fn a_lost_link_drops_what_waited_for_an_image() {
+    fn a_lost_link_keeps_the_image_and_drops_the_keys_behind_it() {
         let dir = tempfile::tempdir().unwrap();
         let (go, got) = (dir.path().join("go"), dir.path().join("got"));
         let back = dir.path().join("back");
+        let image = String::from_utf8(pasted_path("/tmp/x/a.png").to_vec()).unwrap();
         let r = rule(80);
         let script = format!(
             "stty raw -echo; echo READY; {go}; {lost}; {wait_back}; \
              {is_back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
-             head -c 3 > {got}; sleep 0.2",
+             head -c {n} > {got}; sleep 0.2",
+            n = image.len() + 3,
             lost = mark_printf("lost;mini-1"),
             is_back = mark_printf("back"),
             go = wait_for(&go),
@@ -4653,7 +4655,7 @@ mod tests {
         std::fs::write(&back, "").unwrap();
         wait_until(|| text_of(&out).contains("NEW"));
         write_all_fd(input.w.as_raw_fd(), b"abc").unwrap();
-        assert_eq!(wait_for_file(&got), "abc");
+        assert_eq!(wait_for_file(&got), format!("{image}abc"));
         assert!(matches!(joined(h).unwrap(), End::Exited(_)));
     }
 
