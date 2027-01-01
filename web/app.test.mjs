@@ -372,6 +372,18 @@ const tests = {
     }
   },
 
+  // What holds the columns open is in style.css (`.fit`, `table.list`); here, that the words ask for it.
+  async 'words in a table ask for a readable width'() {
+    const pool = { [STATUS]: status({ accounts: [account('alpha', { status: 'needs_login', reason: 'refresh_token_dead' })], profiles: [{ id: 'work', settings_dir: '/long/dir' }] }),
+      'GET /api/v1/requests': { requests: [request('a', { model: 'claude-opus-5-5' })] }, 'GET /api/v1/timeline': { events: [{ time: new Date().toISOString(), account: 'alpha', to_state: 'billing', reason: 'billing' }] } };
+    for (const [hash, words, list] of [['', 'refresh token rejected by the provider', true], ['#requests', 'claude-opus-5-5', false], ['#events', 'provider reports a billing / entitlement problem', false], ['#settings', '/long/dir', true]]) {
+      const page = await open(pool, { hash });
+      const cell = page.view().all('.fit').find((e) => e.textContent === words);
+      assert.equal(cell?.getAttribute('data-text'), words, hash);
+      assert.equal(!!cell.closest('table.list'), list, hash);
+    }
+  },
+
   async 'one is one, and billions are billions'() {
     const page = await open({ [STATUS]: status({ accounts: [account('alpha')], pool: { accounts: 1, available: 1 } }) });
     assert.match(page.text(), /of 1 subscription used this week/);

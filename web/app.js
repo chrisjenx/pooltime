@@ -127,6 +127,10 @@
   }
   // A table that scrolls sideways by itself where the window is too narrow for it.
   function wideTable(...kids) { return h("div", { class: "table-wrap" }, h("table", null, ...kids)); }
+  // A short list, whose words (`td.words`) go under the rest of their row on a phone.
+  function listTable(rows) { return h("div", { class: "table-wrap" }, h("table", { class: "list" }, h("tbody", null, rows))); }
+  // Text in such a table: it keeps a readable width, where the table would squeeze it to a word a line.
+  function fit(text) { return h("div", { class: "fit", "data-text": text, text }); }
   function $(id) { return document.getElementById(id); }
 
   // ---- time & number formatting -------------------------------------------------------------
@@ -430,7 +434,7 @@
     const rows = sortLines(lines, sort).map((l) => h("tr", null,
       projects
         ? h("td", { class: "nowrap" }, h("strong", { text: l.project }))
-        : h("td", { class: "mono", text: l.key }),
+        : h("td", { class: "mono" }, fit(l.key)),
       projects ? null : h("td", { class: "nowrap", text: l.project }),
       h("td", { class: "num", text: num(l.requests) }),
       h("td", { class: "num", text: compact(l.input_tokens) }),
@@ -440,7 +444,7 @@
       h("td", { class: "num", text: compact(l.tokens) }),
       h("td", { class: "sharecell" }, h("div", { class: "share" }, scoreBar(l.share, best), h("span", { class: "num", text: pct(l.share || 0) }))),
       h("td", { class: "num", text: typeof l.est_subs === "number" ? l.est_subs.toFixed(3) : "—" }),
-      h("td", { class: "small", text: accountsText(l) }),
+      h("td", { class: "small" }, fit(accountsText(l))),
       projects ? h("td", { class: "num", text: num(l.sessions) }) : null,
       h("td", { class: "nowrap dim", text: rel(l.last_seen) })));
     return h("div", { class: "table-wrap" }, h("table", { class: "usage" },
@@ -515,7 +519,7 @@
         h("td", { class: "nowrap" }, h("strong", { text: a.id }), " ", h("span", { class: "dim small", text: a.provider })),
         h("td", null, a.eligible
           ? h("span", { class: "pill ready", text: "Eligible" })
-          : h("span", { class: "small", title: ex ? ex.reason : null, text: ex ? ex.detail : "—" })),
+          : h("span", { class: "small", title: ex ? ex.reason : null }, fit(ex ? ex.detail : "—"))),
         h("td", { class: "num", text: usage(f.five_hour_used) }),
         h("td", { class: "num", text: usage(f.seven_day_used) }),
         h("td", { class: "num", text: resets(f) }),
@@ -1055,14 +1059,14 @@
         h("td", { class: "nowrap" }, h("strong", { text: a.id })),
         h("td", null, pill(a.status)),
         h("td", { class: "dim nowrap", text: a.status_since ? "for " + dur(now() - Date.parse(a.status_since)) : "—" }),
-        h("td", { text: [statusDetail(a), usageWarning(a) ? usageCheckText(a) : ""].filter(Boolean).join(" · ") }),
+        h("td", { class: "words" }, fit([statusDetail(a), usageWarning(a) ? usageCheckText(a) : ""].filter(Boolean).join(" · "))),
         h("td", { class: "nowrap" }, (isDead(a) || loginExpiringSoon(a)) && manage
           ? h("button", { type: "button", class: "small", onclick: () => relogin.start([a.id]) }, "Re-login")
           : null)));
       const list = h("div", { class: "panel" },
         h("h2", { text: "Needs attention" }),
         attention.length
-          ? wideTable(h("tbody", null, attention))
+          ? listTable(attention)
           : h("p", { class: "empty", text: accts.length ? "Nothing: every account is ready." : "—" }));
       return [hero, list, table, manage ? burnPanel() : lockedPanel("Weekly burn")];
     },
@@ -1135,7 +1139,7 @@
           h("td", { class: "mono", text: row.from }),
           h("td", null, h("input", { value: ui.drafts[key] ?? row.to, disabled: ro, "aria-label": "target for " + row.from,
             oninput: (ev) => { ui.drafts[key] = ev.target.value; } })),
-          h("td", { class: "dim", text: effort || "—" }),
+          h("td", { class: "dim" }, fit(effort || "—")),
           h("td", { class: "nowrap" },
             manage ? h("button", { type: "button", class: "small", onclick: () => saveMapping(row, ui.drafts[key] ?? row.to, key) }, "Save") : null,
             " ", msgEl(key)));
@@ -1223,14 +1227,14 @@
           onclick: () => toggleRequest(r.id),
           onkeydown: (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleRequest(r.id); } } },
           h("td", { class: "nowrap dim", text: clock(r.time) }),
-          h("td", { class: "mono", text: r.model || r.path || "—" }),
+          h("td", { class: "mono" }, fit(r.model || r.path || "—")),
           h("td", null, outcomePill(r.outcome)),
           h("td", { class: "num", text: r.status == null ? "—" : String(r.status) }),
           h("td", { class: "nowrap", text: r.account || "—" }),
           h("td", { class: "num", text: String(r.attempts || 0) }),
           h("td", { class: "num", text: ms(r.ttfb_ms) }),
           h("td", { class: "num", text: ms(r.total_ms) }),
-          h("td", { class: "dim", text: r.reason || "" })));
+          h("td", { class: "dim" }, fit(r.reason || ""))));
         if (open) rows.push(h("tr", { class: "chain-row" }, h("td", { colspan: 9 }, chainView(j.details[r.id]))));
       });
       const list = h("div", { class: "panel" },
@@ -1265,7 +1269,7 @@
         h("td", { class: "nowrap dim", text: clock(e.time) + " (" + rel(e.time) + ")" }),
         h("td", { class: "nowrap" }, h("strong", { text: e.account })),
         h("td", { class: "nowrap" }, e.from_state ? pill(e.from_state) : h("span", { class: "dim", text: "—" }), " → ", e.to_state ? pill(e.to_state) : "—"),
-        h("td", { text: reasonText(e.reason) || "" })));
+        h("td", null, fit(reasonText(e.reason) || ""))));
       return h("div", { class: "panel" },
         h("h2", { text: "Events" }),
         h("p", { class: "section-note", text: "Every account state change, newest first." }),
@@ -1311,12 +1315,12 @@
       const prof = h("div", { class: "panel" },
         h("h2", { text: "Connected Claude Code profiles" }),
         profiles.length
-          ? wideTable(h("tbody", null, profiles.map((p) => h("tr", null,
-              h("td", null, h("strong", { text: p.id })),
-              h("td", { class: "mono dim", text: p.settings_dir }),
+          ? listTable(profiles.map((p) => h("tr", null,
+              h("td", { class: "nowrap" }, h("strong", { text: p.id })),
+              h("td", { class: "words mono dim" }, fit(p.settings_dir)),
               h("td", { class: "nowrap" }, manage
                 ? h("button", { type: "button", class: "small ghost", onclick: () => profileAction("disconnect", [p.id]) }, "Disconnect")
-                : null)))))
+                : null))))
           : h("p", { class: "empty", text: d.profiles === undefined ? "Not shown in the read-only view."
               : d.profiles === null ? "Profiles unavailable (config.toml could not be read)." : "No profiles connected." }),
         manage ? h("div", { class: "inline card-actions" },
@@ -1582,11 +1586,16 @@
     const windows = !wins.length
       ? h("p", { class: "dim usage-none", text: dead ? "— (no usage shown while logged out)"
           : unusable(a) ? "— (no usage shown while it cannot be used)" : "—" })
-      : h("div", { class: "windows" }, wins.map((w) => [
-          h("span", { class: "label", text: windowLabel(w.key, w.model) }),
-          bar(w.utilization),
-          h("span", { class: "val", text: pct(w.utilization) + " used · " + resetText(w, true) }),
-        ]));
+      : h("div", { class: "windows" }, wins.map((w) => {
+          const said = pct(w.utilization) + " used · " + resetText(w, true);
+          // Words too long for the room beside the bar go under it.
+          const own = said.length > 40 ? " own" : "";
+          return [
+            h("span", { class: "label", text: windowLabel(w.key, w.model) }),
+            h("div", { class: "fill" + own }, bar(w.utilization)),
+            h("span", { class: "val" + own, text: said }),
+          ];
+        }));
     const fresh = [
       a.usage_updated_at ? "snapshot " + rel(a.usage_updated_at) : null,
       a.unified_status ? "status " + a.unified_status : null,

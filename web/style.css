@@ -101,6 +101,7 @@ button {
   border: 1px solid var(--accent);
   background: var(--accent);
   color: var(--on-accent);
+  white-space: nowrap;
   cursor: pointer;
 }
 button:hover { filter: brightness(1.08); }
@@ -154,12 +155,14 @@ body[data-mode="read-only"] .manage-only { display: none; }
   color: var(--bad);
   font-weight: 500;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 8px 16px;
 }
 .banner[hidden] { display: none; }
 .banner.warn { background: var(--warn-bg); color: var(--warn); }
-.banner .grow { flex: 1; }
+/* The words get a row of their own where the buttons would leave them little room. */
+.banner .grow { flex: 1 1 min(100%, 360px); }
 
 /* ---- layout ---- */
 
@@ -198,6 +201,7 @@ th {
   letter-spacing: 0.4px;
   padding: 6px 10px 6px 0;
   border-bottom: 1px solid var(--line);
+  white-space: nowrap;
 }
 td { padding: 8px 10px 8px 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
 tr:last-child td { border-bottom: none; }
@@ -214,6 +218,16 @@ td.barcell { width: 34%; }
 .toolbar input[type="search"] { width: 200px; }
 .toolbar .grow-right { margin-left: auto; font-size: 12.5px; }
 .table-wrap { overflow-x: auto; }
+/* A column of words is at least as wide as they are, up to 260px: an unseen copy holds it open. */
+.fit::before {
+  content: attr(data-text);
+  display: block;
+  width: max-content;
+  max-width: 260px;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
 table.accounts td { vertical-align: top; }
 td.metercell { width: 22%; min-width: 150px; }
 .meter { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; font-size: 12.5px; white-space: nowrap; }
@@ -304,7 +318,8 @@ table.accounts tr.sev-needs_login td:first-child, table.accounts tr.sev-billing 
 .windows { display: grid; grid-template-columns: 92px minmax(60px, 1fr) minmax(0, auto); gap: 6px 10px; align-items: center; font-size: 13px; }
 .windows .label { color: var(--muted); white-space: nowrap; }
 .windows .val { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12.5px; }
-.card-actions { display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 4px; }
+.windows .own { grid-column: 2 / -1; }
+.card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; padding-top: 4px; }
 
 .warn-text { color: var(--warn); }
 .bad-text { color: var(--bad); }
@@ -366,7 +381,7 @@ dialog .status-line { font-weight: 500; }
 dialog form { margin: 12px 0; }
 dialog form label { width: 100%; color: var(--muted); font-size: 13px; }
 dialog form input { flex: 1; min-width: 200px; }
-.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .dialog-actions [hidden], dialog [hidden] { display: none; }
 
 /* The tabs get a row of their own where they don't fit beside the rest. */
@@ -383,6 +398,22 @@ dialog form input { flex: 1; min-width: 200px; }
   .cards { grid-template-columns: minmax(0, 1fr); }
   .form-grid { grid-template-columns: 1fr 120px; }
   .form-grid .help { grid-column: 1 / -1; margin-bottom: 8px; }
+  .kv { grid-template-columns: 76px minmax(0, 1fr); }
+  .windows { grid-template-columns: auto minmax(60px, 1fr) minmax(0, auto); }
+  table.list, table.list tbody { display: block; }
+  table.list tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+  table.list tr:last-child { border-bottom: none; }
+  table.list td { padding: 0; border: none; }
+  table.list td:last-child { margin-left: auto; }
+  table.list td.words { order: 1; flex-basis: 100%; }
+  table.list .fit::before { display: none; }
+}
+
+/* A small phone, or a phone with large text. */
+@media (max-width: 340px) {
+  .kv, .windows { grid-template-columns: auto minmax(0, 1fr); }
+  .windows .fill, .windows .val { grid-column: 2 / -1; }
+  .form-grid { grid-template-columns: 1fr; }
 }
 
 /* Weekly burn chart (SVG; presentation via classes only, CSP style-src 'self'). */
