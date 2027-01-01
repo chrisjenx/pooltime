@@ -50,7 +50,7 @@ Size for reference: pool ≈11.5K LOC TS (accounts 2.7K, Anthropic upstream 1.8K
 | 403 | entitlement wording (organization/subscription/billing/credit balance — deliberately narrow) → billing block; else access-denied 1h cooldown. Evict pins, fail over |
 | other non-OK | record error, terminal passthrough |
 | transport throw | 502 `api_error` with transport flag → fail over |
-| refresh failure | 401 `authentication_error` → fail over. **Changed in pooltime** (#810, #896): a refresh that failed on the network or with a 5xx answers a retryable 502, and a refused one never hides an earlier 429/5xx or that another account only waits for its limit (503), because Claude Code takes a 401 as its own sign-in having ended and stops the turn |
+| refresh failure | 401 `authentication_error` → fail over. **Changed in pooltime** (#810, #896): a refresh that failed on the network or with a 5xx answers a retryable 502, a refused one never hides an earlier 429/5xx, and an ended sign-in never hides that another account only waits for its limit (503), because Claude Code takes a 401 as its own sign-in having ended and stops the turn |
 
 **Streaming**
 - Buffer prefix until committed or 64 KiB. `ping` doesn't commit. Initial `error` event with rate-limit → bench +

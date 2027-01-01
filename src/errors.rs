@@ -90,7 +90,7 @@ impl RefreshErrorKind {
         matches!(self, RefreshErrorKind::Network(k) if k.is_dns())
     }
 
-    /// The refresh was refused for good: the account serves nothing until its owner acts.
+    /// The refresh was refused, and the account is taken out of use for it (`needs_login`, `billing`).
     pub fn ends_sign_in(self) -> bool {
         matches!(
             self,

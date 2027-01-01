@@ -731,7 +731,7 @@ pub(super) async fn serve_provider(
     );
     let mut answer = best_answer(last, passing);
     // Still an ended sign-in, which takes its account out, while another one only waits for its
-    // limit: answer now what the next request gets, which finds no usable account.
+    // limit: answer now what a request gets that finds no usable account, as the next one mostly does.
     if let Some((FailReason::Refresh(k), _)) = &answer {
         if k.ends_sign_in() && limited_account(app, pid, family).await {
             answer = None;
