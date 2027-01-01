@@ -21,7 +21,7 @@ them. So finish that, and test the real app and a real server together.
 3. **Finish the contract.** A test fails when the server sends something the app silently ignores, when the
    app sends something the server doesn't take, or when a field that older apps read goes away.
 4. **The app and a real server together, each night.** Random sequences of moves, restarts and lost connections.
-   They stay out of pull requests, as you decided.
+   They stay out of pull requests for now, so that checks don't get longer.
 
 ## What it costs
 

@@ -206,8 +206,8 @@ The audit's test from #935, with 12 seeds (1 to 10, 12, 13) of about 60 steps ea
 | Work for the processor | little: it mostly waits |
 | Compiling the server's test program from nothing | 90 s on a fast machine. CI has it already from its Linux build |
 
-**Where they run.** The owner decided on 1 January that the sequences stay out of the checks of pull requests for now
-(the audit, "Advice"). So the proposal has them at night only. Should that change: by estimate they would be done
+**Where they run.** The sequences stay out of the checks of pull requests for now, so that those don't get longer: the
+proposal has them at night only. Should that change: by estimate they would be done
 after about 7.5 minutes, before the 8.8 of the other checks (3.8 for the Linux build, 0.7 to set up, 1.3 to compile
 the app's core, 1 to 1.6 to run). That needs the app's build and the server's test program in one workflow; today they are in two.
 
