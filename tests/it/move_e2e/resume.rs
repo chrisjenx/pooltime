@@ -290,6 +290,11 @@ async fn e2e_after_a_power_cut_each_session_does_the_right_thing() {
     rig.laptop.stop();
     rig.laptop.power_cut(false);
     rebooted(&rig.laptop, 10);
+    // All was said before it went down. Else, on a machine that is up for less than 10 minutes (a
+    // fresh one in CI), it would look as if said after the reboot, whose time is the real one.
+    for sid in [&turn, &silent, &work, &ask, &prompt, &done, &stop] {
+        talked_before(&rig.laptop, sid, 11);
+    }
     talked_before(&rig.laptop, &cron, 20);
     let before = rig.asked_so_far();
     rig.laptop.start();
