@@ -71,7 +71,8 @@ impl Range {
 }
 
 fn round4<S: Serializer>(x: &f64, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_f64((x * 10_000.0).round() / 10_000.0)
+    // `+ 0.0`: an empty sum is -0.0, shown as such.
+    s.serialize_f64((x * 10_000.0).round() / 10_000.0 + 0.0)
 }
 
 fn round4_opt<S: Serializer>(x: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {

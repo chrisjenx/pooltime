@@ -488,6 +488,20 @@ fn read_rows(
     Ok((states, quarantined))
 }
 
+/// The accounts whose latest recorded transition is into `needs_login`.
+fn last_needed_login(store: &Store) -> anyhow::Result<Vec<AccountId>> {
+    let ids: Vec<String> = store.read(|c| {
+        let mut st = c.prepare(
+            "SELECT account FROM timeline
+             WHERE rowid IN (SELECT max(rowid) FROM timeline GROUP BY account)
+               AND to_state = ?1 AND account IS NOT NULL",
+        )?;
+        let rows = st.query_map([AccountStatus::NeedsLogin.label()], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    })?;
+    Ok(ids.iter().filter_map(|a| a.parse().ok()).collect())
+}
+
 impl StateBook {
     /// Load every persisted row. A row that fails to parse never fails startup, but it also
     /// never yields `Ready` (it may have held the dead-token marker, INV §10.9): its raw text is
@@ -502,10 +516,22 @@ impl StateBook {
     /// [`load`](Self::load) with an explicit clock (loading never emits transitions).
     pub fn load_at(store: Arc<Store>, now: OffsetDateTime) -> anyhow::Result<StateBook> {
         let (states, quarantined) = read_rows(&store)?;
-        let map = states
+        let mut map: HashMap<AccountId, Entry> = states
             .into_iter()
             .map(|(id, state)| (id, Entry::new(state, now)))
             .collect();
+        // Missing credentials are no part of the state: an account that needed a login before the
+        // restart still does until its credentials are seen, or each start would record (and
+        // notify of) it anew.
+        for id in last_needed_login(&store)? {
+            let e = map
+                .entry(id)
+                .or_insert_with(|| Entry::new(AccountState::default(), now));
+            if e.last_status != AccountStatus::NeedsLogin {
+                e.creds_ok = false;
+                e.last_status = AccountStatus::NeedsLogin;
+            }
+        }
         let (tx, _) = broadcast::channel(TRANSITION_CHANNEL_CAPACITY);
         let book = StateBook {
             store,
@@ -749,6 +775,13 @@ impl StateBook {
             c.execute("DELETE FROM account_state WHERE account = ?1", [account])?;
             Ok(())
         });
+    }
+
+    /// After loading: an account that is gone leaves its last transition in the timeline. One made
+    /// anew under its name starts with none, so that its first alert goes out.
+    pub fn forget_removed(&self, exists: impl Fn(&AccountId) -> bool) {
+        self.lock()
+            .retain(|id, e| e.last_status != AccountStatus::NeedsLogin || e.creds_ok || exists(id));
     }
 
     /// Sideline until `until` (explicit 429 cooldown). `window` names the binding window if known.

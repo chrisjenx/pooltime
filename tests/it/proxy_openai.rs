@@ -528,6 +528,25 @@ async fn unauthorized_refresh_then_access_denied_evicts() {
     assert!(!logs.contains("SECRET-DETAIL") && !logs.contains("-SECRET"));
 }
 
+/// Who holds a client key learns nothing of the pool's accounts, not their names either.
+#[tokio::test]
+async fn an_error_for_a_client_key_names_no_account() {
+    let fake = FakeOpenAi::start().await;
+    let detail = json!({"detail": "Unsupported parameter: x"});
+    fake.script(RESPONSES, vec![Reply::json(400, &detail)]);
+    let (pool, meta) = codex_pool();
+    let p = provider(&pool, &fake);
+    let mut req = codex_req(true, "req_client_400");
+    let key = format!("ptc_{}", "a".repeat(64));
+    req.headers.insert("x-api-key", key.parse().unwrap());
+    let out = run(&p, &pool, &meta, &req, None).await;
+    assert_eq!(kind(&out), "terminal 400 status:400");
+    assert_eq!(
+        body_json(out).await["error"]["message"],
+        "Codex backend rejected the request (HTTP 400): Unsupported parameter: x"
+    );
+}
+
 #[tokio::test]
 async fn other_non_ok_is_terminal_with_legible_message_not_persisted() {
     const SECRET: &str = "SECRET-DETAIL-max_output_tokens";
