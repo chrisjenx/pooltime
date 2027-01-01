@@ -143,7 +143,7 @@ fn esc_closes_what_it_says() {
     p.write("more");
     let says = p.says();
     assert!(
-        says.ends_with("esc closes it") && !says.contains('←'),
+        says.ends_with("esc twice clears what you typed") && !says.contains('←'),
         "{says}"
     );
 }

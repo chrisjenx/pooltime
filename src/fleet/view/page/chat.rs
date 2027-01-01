@@ -1,12 +1,13 @@
 //! The row over an assistant's chat that was opened from the list's page: the project, what waits there
 //! for the owner meanwhile, and the way back (`super::super::top_row`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
+use serde_json::Value;
 
 use super::super::app::App;
 use super::super::client::Client;
@@ -32,6 +33,9 @@ pub struct Chat {
     /// What was answered before, and may not be there yet. One that is refused meanwhile counts again
     /// on the page.
     given: HashSet<Key>,
+    /// The requests that they said to be fine, or what is missing at, the same way.
+    /// Each with the press that it stood with then.
+    settled: HashMap<u64, Option<Value>>,
     waits: usize,
     /// The number of the fleet's list that it goes by.
     seen: Option<u64>,
@@ -61,6 +65,11 @@ impl App {
         let listed = data::listed(&app, read).into_iter();
         let listed = listed.chain(page.changes.iter().map(|n| Key::Change(*n)));
         given.extend(listed.filter(|k| !self.waits(k)));
+        let settled = read.whole.requests.keys().copied();
+        let mut stood = data::states(self, read, read.now);
+        let mut press = |n| stood.remove(&n).and_then(|s| s.press);
+        let settled = settled.filter(|n| page.is_settled(*n));
+        let settled = settled.map(|n| (n, press(n))).collect();
         let mut own = Page::new(page.list.clone());
         own.read = Some(read.clone());
         app.lists.page = Some(own);
@@ -68,6 +77,7 @@ impl App {
             app,
             list: page.list.clone(),
             given,
+            settled,
             waits: 0,
             seen: None,
             read: Arc::default(),
@@ -168,6 +178,10 @@ impl Chat {
         let coming = l.decisions.values().filter(|d| d.waits(now)).count();
         let steps = data::states(&self.app, read, now).into_iter();
         let steps = steps.filter(|(_, s)| !s.part && s.state == Some(State::Pass));
+        let steps: HashMap<u64, _> = steps.map(|(n, s)| (n, s.press)).collect();
+        // Once it got further, another step of theirs in it counts again.
+        self.settled.retain(|n, was| steps.get(n) == Some(was));
+        let steps = steps.keys().filter(|n| !self.settled.contains_key(n));
         let keys = all.iter().chain(&changes);
         self.waits = keys.filter(waits).count() + coming + steps.count();
     }

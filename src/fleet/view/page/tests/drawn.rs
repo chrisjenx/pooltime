@@ -138,7 +138,7 @@ pub(super) fn drawn() -> (Value, Snapshot) {
 }
 
 /// The page of `l`, as a server has it that says which sessions are the assistant's.
-fn shown(l: &Value, f: Snapshot, size: (u16, u16)) -> Page_ {
+pub(super) fn shown(l: &Value, f: Snapshot, size: (u16, u16)) -> Page_ {
     let mut p = open(l, f, size);
     let ids: Vec<String> = (p.app.snap.sessions.iter().skip(1))
         .map(|s| s.info.session_id.clone())
@@ -197,12 +197,15 @@ pub(super) fn listed() -> (Value, Snapshot) {
         r["asked_at"] = json!(NOW - 40 * DAY + n * HOUR);
     }
     let passed = ["planned", "building", "in review", "merged", "live"];
-    let yesterday = NOW - 17 * HOUR;
-    for (title, at) in [
+    let yesterday = NOW - 17 * HOUR + 10 * MINUTE;
+    for (i, (title, at)) in [
         ("Postcode check", yesterday),
         ("Faster search", yesterday),
         ("Wish list", NOW - 4 * DAY),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut r = request(title, &passed, "", 9 * DAY);
         let proof = if at == yesterday {
             "release 2.4"
@@ -210,14 +213,15 @@ pub(super) fn listed() -> (Value, Snapshot) {
             "release 2.3"
         };
         r["stands"] = json!({"state": "close", "live": {"since": at, "proof": proof},
-            "press": {"title": title, "closes": true}});
+            "press": {"title": title, "closes": true, "since": at, "proof": proof,
+                "items": [{"request": format!("R{}", i + 20), "title": title}]}});
         all.push(r);
     }
     let mut r = request("Search by colour", &["planned"], "", 9 * DAY);
     r["stands"] = json!({"state": "stuck", "stuck":
         {"why": "ended", "at": NOW - 6 * HOUR, "told_at": NOW - 40 * MINUTE}});
     all.push(r);
-    let morning = NOW + 20 * HOUR;
+    let morning = NOW + 21 * HOUR;
     for (title, what, look) in [
         (
             "Cart remembers you",
@@ -227,7 +231,7 @@ pub(super) fn listed() -> (Value, Snapshot) {
         (
             "Fewer steps to pay",
             "the checks of #238",
-            NOW + 51 * MINUTE,
+            NOW + 50 * MINUTE + 1,
         ),
         ("Dark footer", "a review of #246", NOW + 2 * HOUR),
         (
@@ -297,11 +301,13 @@ pub(super) fn listed() -> (Value, Snapshot) {
     l["questions"]["Q3"]["at"] = json!(NOW - 20 * MINUTE);
     let mut c = super::levels::rule_change();
     c["at"] = json!(NOW - 5 * MINUTE);
+    c["what"]["text"] = json!("what looks as in a picture you approved is a fix");
     l["changes"] = json!({"C1": c});
     l["about"]["left_at"] = json!(NOW - 24 * HOUR);
+    l["made_at"] = json!(NOW - 60 * DAY);
     l["messages"] = json!({
-        "M1": {"text": "all of it", "at": NOW - 50 * DAY, "source": "imported",
-            "sorted_at": NOW - 49 * DAY},
+        "M1": {"text": "all of it", "at": NOW - 50 * DAY, "source": "pressed",
+            "sorted_at": NOW - 49 * DAY, "seen_at": NOW - 49 * DAY},
         "M2": {"text": "can people pick a saturday?", "at": NOW - 5 * HOUR, "source": "pressed",
             "sorted_at": NOW - 4 * HOUR, "left_out": [{"quote": "can people pick a saturday?",
                 "why": "Not today: the delivery service has it for 2 € more per parcel, but it is \
@@ -313,11 +319,118 @@ pub(super) fn listed() -> (Value, Snapshot) {
 }
 
 /// The page with the list of the pictures.
-fn list(size: (u16, u16)) -> Page_ {
+pub(super) fn list(size: (u16, u16)) -> Page_ {
     let (l, f) = listed();
     let mut p = shown(&l, f, size);
     p.app.page_begin(p.now);
     p.screen();
+    p
+}
+
+/// The first question answered: `1`, then `enter`, and once whoever asked has read it.
+fn after_an_answer(size: (u16, u16)) -> Vec<(&'static str, Page_)> {
+    let press = |enter: bool| {
+        let mut p = list(size);
+        p.key(KeyCode::Char('1'));
+        if enter {
+            p.key(KeyCode::Enter);
+            let sent = p.app.answers_due(p.now, false, false).remove(0);
+            p.app.answer_sent(&sent, Ok(6), p.now);
+            p.come(&answered(6, false));
+        }
+        p
+    };
+    let mut read = press(true);
+    read.come(&answered(7, true));
+    // For good: the first `enter` only asks.
+    let mut sure = press(true);
+    at(&mut sure, Spot::Question(Key::Asked(2)));
+    sure.key(KeyCode::Char('1'));
+    sure.key(KeyCode::Enter);
+    vec![
+        ("pressed", press(false)),
+        ("answered", press(true)),
+        ("after", read),
+        ("sure", sure),
+    ]
+}
+
+fn answered(rev: u64, taken: bool) -> Value {
+    let (mut l, _) = listed();
+    l["rev"] = json!(rev);
+    l["questions"]["Q1"]["answer"] = json!({"picked": 1, "at": NOW, "source": "pressed"});
+    if taken {
+        l["questions"]["Q1"]["taken_at"] = json!(NOW);
+    }
+    l
+}
+
+/// `1`, and the fleet server has it.
+fn press_arrives(p: &mut Page_) {
+    let Action::Page(Do::Press(ask)) = p.key(KeyCode::Char('1')) else {
+        panic!("nothing was pressed");
+    };
+    p.app.pressed(&ask, Ok(5), p.now);
+    p.screen();
+}
+
+/// What is finished closed with `1`, what is missing of it, and a wish.
+fn closed_and_wished(size: (u16, u16)) -> Vec<(&'static str, Page_)> {
+    let on_it = || {
+        let mut p = list(size);
+        p.key(KeyCode::Esc);
+        at(&mut p, Spot::Request(20));
+        p
+    };
+    let mut closed = on_it();
+    press_arrives(&mut closed);
+    let mut missing = on_it();
+    missing.key(KeyCode::Char('2'));
+    let mut wish = list(size);
+    wish.write("gift wrapping should cost 2 euro");
+    let mut sent = list(size);
+    let (mut l, _) = listed();
+    l["rev"] = json!(6);
+    l["messages"]["M9"] = json!({"text": "gift wrapping should cost 2 euro", "at": NOW,
+        "source": "pressed"});
+    sent.app.snap.sessions[0].info.state = SessionState::Done;
+    sent.app.snap.sessions[0].info.status = None;
+    sent.come(&l);
+    vec![
+        ("closing", on_it()),
+        ("closed", closed),
+        ("missing", missing),
+        ("wish", wish),
+        ("wish_sent", sent),
+    ]
+}
+
+/// The list of the pictures with a step of theirs in the middle of a request, in another project: there
+/// more comes after it.
+fn at_their_step(size: (u16, u16)) -> Page_ {
+    let (mut l, f) = listed();
+    l["about"]["stages"] = json!([
+        {"name": "planned", "group": "waiting"}, {"name": "building", "group": "moving"},
+        {"name": "on the test shop", "group": "moving", "kinds": ["code"]},
+        {"name": "you look", "group": "yours", "kinds": ["code"]},
+        {"name": "released", "group": "moving", "kinds": ["code"]},
+        {"name": "live", "group": "moving", "kinds": ["screen"]},
+        {"name": "you look at it", "group": "yours", "kinds": ["screen"]}]);
+    for other in ["R21", "R22"] {
+        l["requests"][other]["kind"] = json!("screen");
+    }
+    let r = &mut l["requests"]["R20"];
+    r["kind"] = json!("code");
+    r["passed"] = request("", &["planned", "building", "on the test shop"], "", 0)["passed"].take();
+    let look = "test.shop.example/cart";
+    r["stands"] = json!({"state": "pass", "live": {"since": NOW - 2 * HOUR, "proof": look},
+        "press": {"title": "Postcode check", "closes": false,
+            "items": [{"request": "R20", "title": "Postcode check"}]}});
+    let mut p = shown(&l, f, size);
+    p.app.page_begin(p.now);
+    p.screen();
+    p.key(KeyCode::Esc);
+    at(&mut p, Spot::Request(20));
     p
 }
 
@@ -332,6 +445,16 @@ fn all() -> Vec<(String, Page_)> {
         at(&mut p, Spot::Request(1));
         p.key(KeyCode::Enter);
         take("request", p);
+        for (name, p) in after_an_answer(size) {
+            take(name, p);
+        }
+        for (name, p) in closed_and_wished(size) {
+            take(name, p);
+        }
+        let mut p = at_their_step(size);
+        take("pass", at_their_step(size));
+        press_arrives(&mut p);
+        take("passed", p);
         let mut p = list(size);
         p.key(KeyCode::Esc);
         at(&mut p, Spot::Assistant);
@@ -569,7 +692,7 @@ fn the_top_row_counts_what_stands_below() {
 }
 
 /// The page with one request, of which the server says `stands`.
-fn one(stands: Value, size: (u16, u16)) -> Page_ {
+pub(super) fn one(stands: Value, size: (u16, u16)) -> Page_ {
     let (mut l, f) = drawn();
     let who = l["requests"]["R1"]["who"].clone();
     let passed = ["planned", "building", "in review", "merged", "live"];
@@ -654,7 +777,7 @@ fn a_step_of_theirs_with_more_after_it_is_a_question() {
     l["requests"] = json!({"R1": r});
     l["questions"] = json!({});
     let mut p = shown(&l, f, (140, 40));
-    p.has(" ? Postcode check: fine to go on?   then: released · on the test shop since ");
+    p.has(" ? Postcode check: fine to go on?   on the test shop since ");
     p.has("the assistant    2h");
     p.has("2 to answer");
     at(&mut p, Spot::Request(1));

@@ -3,10 +3,10 @@
 The design: [the redesign](../specs/2026-12-31-assistant-page-redesign-design.md), approved on its six pictures. The server's side is
 #807, described in `docs/fleet.md`, "The state of a request" on its branch.
 
-Three pull requests, each on top of the one before and each usable by itself. They merge together, in one go, once the last one is green, so
-that no release has a half-redrawn page. #802 merges first, then #807.
+Three pull requests, each on top of the one before and each usable by itself. They were merged together, in one go, once the last one was green, so
+that no release has a half-redrawn page. #802 was merged first, then #807.
 
-Each is merged by `gh pr merge --squash` with a subject and a body of its own: the state comment on #807 says why GitHub's default text must not be used.
+Each was merged as one commit, with a title and a text written for it.
 
 ## 1. The assistant's own page (built)
 
@@ -30,35 +30,77 @@ server says of each request, or works it out with the server's own code. A finis
 - While the owner is at the keys among the requests, those of the work keep their places, for 20 seconds after the last key (`STEADY`). What begins to need them, or is over, moves at once.
 - The assistant's row in the session list also says what waits to be closed (`asks.close`, `steps`, `announced`); what only wants to be closed doesn't make it amber.
 
-## 3. Answers at once, and closing
+## 3. Answers at once, and closing (built)
 
-- An answer goes at once and can be changed until it was read: "on its way", "sent to the assistant · not read yet", "the assistant has read it". The row names who really reads it.
-  Too late is a 400 with the code `read` (go by the code): "it has read your answer already: say below what is different". A session's own dialog counts as read once it took the answer.
-  `HeldState::Holding`, `HOLD` and `HOLD_FOR_GOOD` go; `Lists.held`, `Sending`, `Waiting`, `Sent`, `answer_sent`, `dialog_sent` and `given` stay, the answers in the browser build on them.
-- A second `Enter` only when the question is `for_good` and the picked option is `yes`, or `yes` isn't set, or the words are their own.
+Branch `worktree-assistant-page-answers`, on top of #835, with `fix/web-answers-at-once` (answers from the browser) in it. Base: `worktree-assistant-page-list-parts`.
+
+- **An answer goes at once** (`mod.rs`): a new answer is `HeldState::New` and due now. `Lists.held`, `Sending`, `Waiting`, `Sent`, `answer_sent`, `dialog_sent` and `given` stay: the answers in the browser build on them.
+  The cursor stays on the answered row, so that `Enter` changes it. `Go::Stop` can still happen: an answer that couldn't be handed over waits 5 seconds, and a session opened and closed meanwhile gives it back to the view.
+- **What the row says** (`rows.rs`: `on_its_way`, `unread`, `read_yet`): "on its way" until the list has it, as it can't be changed before; then "sent to the assistant · not read yet[ for 12m]", "the assistant has read it". It names who
+  really reads it; a session's own dialog counts as read once that took the answer. Too late is a 400 with the code `read` (go by the code, `refused_as_read`): the page says so, with the words put into the field.
+- **The second `Enter`** (`is_for_good`, `App::is_sure`, `Page.sure`): only for a question that is `for_good`, when the picked option is its `yes`, or it has no `yes`, or the words are their own. Any other key, a click elsewhere or a paste takes the first back.
+  After the first it says so under the choice as well (`once_more`). A click doesn't confirm an `Enter`, nor the other way round, and the time runs from when the page with the question was on the screen (`page_shown`).
+- **`Enter` held down is one** (`HELD_DOWN`, 0.7 seconds since the last one, `Page.entered`): it neither confirms, nor opens the answer again, nor takes a close back. A keyboard that begins to repeat later than that is seen by its next repeat: so an answer that can't be undone
+  waits half a second (`REPEATS`), and another `Enter` meanwhile takes it back and asks anew (`not_sent_after_all`). What is left: such a keyboard, let go after exactly one repeat, can't be told from two presses (#859).
+- **Closing** (`press.rs`): `1` on a row under "Finished" or on "fine to go on?" posts `requests/R5/close` with `shown`, the state's `press` as the JSON it came as, never through a struct. The row stays and says "closing…" until the server has it, then "closed just now" or "you said fine just now · then: released", isn't
+  counted, and `Enter` takes it back (`requests/R…/reopen`, to `press.items[0].request`, which for a pass can be a part). It leaves after 8 seconds, or 60 while the cursor is on it (`App::fine_leaves`). Taken back it stays in its place.
+  Not answered, it is asked again every 5 seconds (`presses_due`); `Enter` before it has arrived takes it back once it has. `Fine` stands with the words of a list (`Words.fine`), so what is under way goes on after they left the page; not while a session is open, then once they are back. An `Enter` within 1.5 seconds after the press takes nothing back: questions are answered with a number and `Enter`.
+- **A number may begin words**: typed on within a second, `1. fix the cart` is text, and the close is taken back (`began_to_say`); after `2` a space, `.`, `:`, `)` or a digit does the same.
+- **A press that became another** is not done within 1.5 seconds after the list that changed it (`Page.other`), nor just after the row under the cursor left.
+- **`2`, something is missing**: a line under the row (`Page.missing`, `Spot::Tell`), sent as a message with `about` and `missing: true`. From then on the row isn't counted (`Page::is_settled`), and it goes to where it belongs once the list has the words.
+- An opened finished request has both as deeds (`Spot::Fine`, `Spot::Missing`), with "with its 3 parts" or "only its part …".
+- A server without `list_states`: no key is offered, and `1` says that closing needs a newer one. Without a `press` from a newer server (the assistant hasn't read their last words): "not yet".
+- On the own page a step that only they pass says "only you: “fine, close it” on the list", or "fine, go on" where more comes after it.
+- `Esc` with words in the field clears those first (twice), then folds what is open, as in the picture.
+
+Tests: `tests/at_once.rs`, `tests/press.rs`, and `tests/it/fleet_list_press.rs` with the built view against a server.
+
+### Left
+
+Reviewed at af6a0e5b, and the merge of part two with #807 as of 5a45d280 at 6d606ba1. What that second review found is fixed after it: while they write what is missing the request keeps its row (`Words.lacks` has the group, `Page::stays_in`), also when the
+assistant's question about that step comes; and no number or `Enter` that was for a row which left or changed acts on another (`Page.other`, `was_for_another`). The reviewer read those fixes at ef4489f1: it may be merged. After that only the number in the heading *Finished: fine to close?* changed (2aacb70a), as the
+reviewer asked; that was read too. What is left is small: #862 and #859.
+
+The owner said yes to the three pictures below ("Yes, like this"). All of it is merged, after 1.93.0: #807, #809, #835, then #850. A test that runs only on macOS still looked for a heading that #809 moved; it was mended there (#885 says why no draft showed it).
+
+### What the owner saw before the merge, and said yes to
+
+Three pictures from the built page, which the owner saw: the owner's step in the middle of a request (`state` `pass`, `step_of_theirs` in `rows/needs.rs`; no approved picture has that row), at rest and after `1`; the words that differ; an opened request.
+
+    ? Postcode check: fine to go on?   on the test shop since 09:00 · test.shop.example/cart · then: released          the assistant    2h
+    ✓ Postcode check   you said fine just now · then: released
+
+### Traps
+
+- `press` can be missing on a request of state `close` or `pass`: a part, or the assistant hasn't read the last answer.
+- Two presses on one request that the assistant wasn't told of are taken back together. Taking back is possible for a minute at least, and is refused (400) where the request was closed otherwise since.
+- While the cursor is among the requests, those of the work keep their places (`Page.pinned`); what was just closed keeps its own by `Fine.since`.
+- A change of how the assistant works never takes a second `Enter`: it can be taken back.
 - Permission prompts go at once, and only once all of them was in view.
-- `1` closes a finished request; for a few seconds "closed just now" is green and `Enter` takes it back (`reopen`, until the assistant was told). `2` is "something is missing", with words.
-- `reopen` goes to the request in `press.items[0].request`, which for `pass` can be a part. `items` has all that a press passes, with their titles: say "with its 3 parts".
-- `press` goes back to the server as the JSON it came as (`shown`), never through a struct.
-- The owner's step in the middle of a request (`state` `pass`) is a row under Needs you:
-  `? Postcode check: fine to go on?   then: released · on the test shop since 18:10          the assistant    2h`, white the question, grey the rest.
-  `1` "fine, go on", `2` "something is missing"; after `1` "passed just now". No approved picture has it: **the owner has to see one**, at rest and after `1`, before the merge.
-- A wish that was sent stands in one line over the field: "sent just now: …".
-- On the own page, a step that only they pass says "only you: “fine, close it” on the list".
+- `.take()` on a JSON value leaves null, which isn't a missing key: tests remove the key.
+- Times in the page are in the computer's own time zone. A test that has a clock time in its text fails in the checks, which run in UTC: run `TZ=UTC cargo test --lib fleet::view` too.
+- The server's side and the phone say "passed", "closed" in the same words: `docs/fleet.md`, "The state of a request".
+
+## How to run and picture the page
+
+- Its tests: `cargo test --lib fleet::view` (20 seconds once built), `cargo test --test it fleet_list_page`.
+- Its screens: `TZ=Etc/GMT-3 DRAWN=$PWD/.scratch/built cargo test --lib page::tests::drawn -- --ignored` writes the made-up shop of the pictures as text and HTML, at 140×40, 120×30 and 80×24, each under the name of its picture. Add a state in `all()` of `tests/drawn.rs`.
+- The approved screens as text are in `assets/2026-12-31-assistant-page-redesign/screens/`: `diff` each with the built one of the same name. `tools/` there has the scripts that made the pictures.
+- The real `pooltime view` against a fleet server in the same process: `tools/real_view_shots.rs`, as its head says. Never against the live fleet.
 
 ## Checks before the review
 
-The built page beside the approved pictures, state by state, at 140×40, 120×30 and 80×24: `DRAWN=<folder> cargo test --lib page::tests::drawn -- --ignored` writes the made-up
-shop of the pictures as text and HTML; `assets/2026-12-31-assistant-page-redesign/tools` has the scripts that made the pictures. A fresh agent does the same with only the two sets of pictures.
+The built page beside the approved pictures, state by state, at the three sizes: done by the builder for all three parts, by cells with their colours (`design.py` makes the approved ones, `write_them` the built ones; with `TZ=Etc/GMT-3` the clock times are
+the same). A fresh agent did the same with only the two sets of pictures, and what it found is fixed or in the lists below.
 
 ## What is left for the first two parts
 
 Both are built, and nothing in them is known to be wrong. Fresh agents read both up to the commits named here, and what they found is fixed.
 
-**#809, the assistant's own page**: read up to 9e122b61, which may be merged as it is. Its checks passed on GitHub; they have to pass again if main is taken in once more.
+**#809, the assistant's own page**: read up to 9e122b61, which may be merged as it is.
 
-**#835, the list in four parts**: read up to 456e6d10, which has #807 as of 5a45d280. Two things of that review are fixed after it: a long proposal is read on where they were when the window gets other pieces of it, and a key for a session's row that just went
-opens no other session (`Page.landed`). The rest is #862, for later.
+**#835, the list in four parts**: read up to 445fb9ab, which may be merged as it is; it has #807 as of 5a45d280. Two things of the review at 456e6d10 are fixed in 445fb9ab: a long proposal is read on where they were when the window gets other pieces of it, and a key for a session's row that just went
+doesn't open the session in the next row (`Page.landed`). A request with two sessions can still open its other one. The rest is #862, for later.
 
 - Comparing pictures of the real view with the approved ones is done with part 3, for all three.
 
@@ -70,7 +112,6 @@ Of the first part:
 - Under 135 columns an open area has one line more, with who set it and how many decisions, as its row has no room for them.
 - *Others*, one line under the sessions: sessions of the project that are not the assistant's.
 - The band of what it may decide says how often its pick was the owner's, as the page did before.
-- "only you", without "“fine, close it” on the list": comes with part 3.
 - A few words are longer at 80 columns than in the picture.
 
 What the owner can't do any more on that page, for them to hear:
@@ -91,3 +132,23 @@ Of the second part:
 - *Finished* under "Since you were here", one line for what was closed or is done without a step of theirs; the assistant wanted this, no picture has it.
 - Titles get more room in windows wider than 140 columns.
 - An opened request scrolls only as far as it has to, so more of the page stands above it than in the picture.
+
+Of the third part:
+
+- An answer's row says "sent to the assistant · not read yet" where the picture has "sent to the session cart": an answer to a question on the list is read by the assistant, whoever asked. Only a session's own dialog goes to that session.
+- The sign of an answered row stands under the other signs; in the picture it is one column further right.
+- Once it was read, the cursor is still on that row; the picture has none.
+- "fine, close it" says "with its 3 parts" where it has parts; no picture has one with parts.
+- When all that is finished was just closed, the line says "Finished", without the question and the number.
+- After `2`, until the server has the words, the row says what they wrote and "on its way".
+- While a wish is typed, the bottom line also says "ctrl+j for a new line".
+- At 80 columns: "2 something missing", and where to look and what comes after "fine to go on?" on a line of their own.
+- After the first `Enter` on what can't be undone, an amber line under the choice says that it isn't sent yet; the picture has only the bottom line.
+- Until the server has a close, its row says "closing…".
+- "→ opens the session …" is not in the bottom line while the cursor is on an answered row.
+
+Seen beside the pictures of all three parts, cell by cell with their colours, and kept:
+
+- Notes (see the first part) and what is typed have other shades of white and grey.
+- The dates are those of the day the shop is drawn on.
+- Opening a request folds an open question, which stays folded when the request is closed: opening it again would move the rows under the cursor.

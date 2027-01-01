@@ -156,8 +156,7 @@ fn a_short_script_is_read_in_its_frame_and_gets_a_yes() {
     assert!(p.app.lists.held.is_empty());
     let (mut p, _) = news((104, 48));
     yes(&mut p);
-    p.has("on your yes");
-    p.now += HOLD_FOR_GOOD;
+    p.has("Your yes is on its way");
     let s = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!(s.said().unwrap(), Said::Yes);
     assert_eq!(s.shown["what"]["script"], NEWS);
@@ -363,7 +362,6 @@ fn a_no_to_what_changed_is_to_what_took_its_place() {
     next(&mut p, &mut l);
     p.key(KeyCode::Char('3'));
     p.key(KeyCode::Enter);
-    p.now += HOLD_FOR_GOOD;
     let s = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!((s.said().unwrap(), s.key), (Said::Never, Key::Change(2)));
 }
@@ -374,7 +372,6 @@ fn a_yes_that_came_too_late_says_so_and_shows_what_is_new() {
     yes(&mut p);
     replaced(&mut l, &blog());
     next(&mut p, &mut l);
-    p.now += HOLD_FOR_GOOD;
     let s = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!(
         (&s.key, &s.shown["what"]["script"]),
@@ -398,7 +395,6 @@ fn what_the_check_finds_after_the_yes_takes_another_look() {
     c["at"] = json!(NOW - 6 * MINUTE);
     let mut p = asked(&mut l, c, (104, 48));
     yes(&mut p);
-    p.now += HOLD_FOR_GOOD;
     let s = p.app.answers_due(p.now, false, false).remove(0);
     let now = p.now;
     p.app.answer_sent(&s, Err(refused()), now);

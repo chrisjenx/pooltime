@@ -7,7 +7,7 @@ mod needs;
 mod scripts;
 mod setup;
 mod since;
-mod work;
+pub(super) mod work;
 
 pub(super) use itself::{first_of_more, NoTurn};
 
@@ -30,6 +30,7 @@ use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Read};
 use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::list::closing::Closing;
+use crate::fleet::list::levels::Area;
 use crate::fleet::list::state::{State, Stood};
 use crate::fleet::list::{Question, Running, Source};
 
@@ -42,8 +43,7 @@ pub const NARROW: usize = 60;
 /// From this many columns rows say all they can, in long words.
 pub const WIDE: usize = 100;
 /// At the end of an answer's row, before its age or the way to change it.
-const WAITS: &str = "waits for the assistant";
-const CHANGE: &str = " · enter to change it";
+const UNREAD: &str = "sent to the assistant · not read yet for 59m";
 
 /// Where a line belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +91,11 @@ pub struct Row {
     pub seen: Option<u64>,
     /// It only says what the rows under it are.
     pub heads: bool,
+}
+
+/// The name of a group within a part, which stands back behind the part's.
+fn group_name() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
 }
 
 pub(super) fn bold() -> Style {
@@ -396,7 +401,6 @@ impl<'a> Builder<'a> {
             return self.push(line, Some(spot));
         }
         let held = self.app.held(&r.key);
-        let here = self.on(&spot);
         let n = match &r.key {
             Key::Asked(n) => *n,
             _ if held.is_none() => return self.over(r, &spot),
@@ -428,76 +432,58 @@ impl<'a> Builder<'a> {
                 false => format!("answered in its session: {answer}"),
             };
             let right = match q.filter(|q| q.unread()) {
-                Some(q) => self.read_yet(q, here),
+                Some(q) => self.read_yet(q),
                 None => right(self),
             };
             return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         }
         let right = match (held, q) {
-            (Some(h), _) => self.on_its_way(h, &r.who, here, &r.key),
-            (None, Some(q)) => self.read_yet(q, here),
+            (Some(h), _) => self.on_its_way(h, &r.key),
+            (None, Some(q)) => self.read_yet(q),
             (None, None) => Vec::new(),
         };
         // As much as is said there at most, so that the row stays as it is once that is gone.
-        let to = if r.who.is_empty() {
-            "the assistant"
-        } else {
-            &r.who
-        };
-        let goes = format!("goes to {to} · ↑ enter to change it");
-        let most = goes.width().max(WAITS.width() + CHANGE.width());
+        let most = UNREAD.width();
         let answer = (answer, Style::new());
         self.ended(&spot, ("✓", green()), &r.title, answer, right, most);
     }
 
     /// Whether the assistant has read the answer to `q`, for the end of its row.
-    fn read_yet(&self, q: &Question, here: bool) -> Vec<Span<'static>> {
+    fn read_yet(&self, q: &Question) -> Vec<Span<'static>> {
         if q.taken() {
             return vec![Span::styled("the assistant has read it", grey())];
         }
         let since = q.answer.as_ref().map_or(self.at, |a| a.at);
         let ago = match self.at.saturating_sub(since) {
             0..60_000 => String::new(),
-            _ => format!(", {}", age(self.at, Some(since))),
+            _ => format!(" for {}", age(self.at, Some(since))),
         };
-        // Without the age, so that it needs no more room than while the answer was held.
-        let (long, short) = match here {
-            true => (
-                format!("{WAITS}{CHANGE}"),
-                CHANGE.trim_start_matches(" · ").to_owned(),
-            ),
-            false => (format!("{WAITS}{ago}"), format!("not read{ago}")),
-        };
+        self.unread("the assistant", &ago)
+    }
+
+    fn unread(&self, who: &str, ago: &str) -> Vec<Span<'static>> {
+        let long = format!("sent to {who} · not read yet{ago}");
         // The question is what the row is about.
         let fits = long.width() <= self.width / 2;
-        vec![Span::styled(if fits { long } else { short }, grey())]
+        let text = if fits {
+            long
+        } else {
+            format!("not read yet{ago}")
+        };
+        vec![Span::styled(text, grey())]
     }
 
     /// Where an answer to `key` is, for the end of its row.
-    fn on_its_way(&self, h: &Held, who: &str, here: bool, key: &Key) -> Vec<Span<'static>> {
-        let change = if here {
-            "enter to change it"
-        } else {
-            "↑ enter to change it"
-        };
-        let to = if who.is_empty() { "the assistant" } else { who };
+    fn on_its_way(&self, h: &Held, key: &Key) -> Vec<Span<'static>> {
         match h.state {
-            HeldState::Holding => {
-                let goes = match h.for_good {
-                    true => format!("goes in {}s", h.left(self.now)),
-                    false => format!("goes to {to}"),
-                };
-                vec![Span::styled(format!("{goes} · {change}"), grey())]
-            }
             HeldState::Waiting if h.tried.is_some() => {
                 vec![Span::raw("not confirmed yet, tried again")]
             }
-            HeldState::Waiting => vec![
-                Span::raw(format!("waits for {}", self.away(key))),
-                Span::styled(format!(" · {change}"), grey()),
-            ],
-            HeldState::Sending => vec![Span::styled("on its way", grey())],
-            HeldState::Sent(_) => Vec::new(),
+            HeldState::Waiting => vec![Span::raw(format!("waits for {}", self.away(key)))],
+            // Until the list has it, it can't be changed.
+            HeldState::New | HeldState::Sending | HeldState::Sent(_) => {
+                vec![Span::styled("on its way", grey())]
+            }
         }
     }
 
@@ -524,6 +510,14 @@ impl<'a> Builder<'a> {
             return self.ended(spot, ("✓", green()), &r.title, answer, way, 0);
         }
         if let Some((own, how)) = self.page.told.get(&r.key).cloned() {
+            let has = match &r.key {
+                Key::Dialog(..) => "has read it",
+                _ => "has it",
+            };
+            let right = match own && !r.who.is_empty() {
+                true => vec![Span::styled(format!("{} {has}", r.who), grey())],
+                false => right,
+            };
             let (sign, style) = match own {
                 true => (("✓", green()), Style::new()),
                 false => (("–", grey()), grey()),
@@ -558,7 +552,8 @@ impl<'a> Builder<'a> {
         let beside = width(&right).max(most) + 2;
         let one = 3 + title.width() + 2 + how.width() + beside <= self.width;
         let room = self.width.saturating_sub(3 + width(&right) + 2);
-        left.push(Span::styled(cut(title, room), self.style(spot, grey())));
+        // What is over stays grey, also under the cursor.
+        left.push(Span::styled(cut(title, room), grey()));
         if one {
             left.push(Span::styled(format!("  {how}"), style));
         }
@@ -765,8 +760,13 @@ impl<'a> Builder<'a> {
             _ => shown,
         };
         let more = detail.len() - shown + folded;
+        let white = Style::new().fg(Color::White);
         for l in detail.into_iter().take(shown) {
-            let line = [vec![Span::raw("   ")], l].concat();
+            let l = l.into_iter().map(|mut s| {
+                s.style = white.patch(s.style);
+                s
+            });
+            let line: Vec<_> = [Span::raw("   ")].into_iter().chain(l).collect();
             self.push(line, Some(head.clone()));
         }
         if more > 0 {
@@ -789,9 +789,12 @@ impl<'a> Builder<'a> {
 
     /// What the yes to `q` lets the assistant do, beside what it asks.
     fn leave(&mut self, q: &Question, head: &Spot) {
-        let areas: Vec<_> = q.areas.keys().map(|a| a.name()).collect();
+        // That it can't be undone stands beside its title.
+        let said = |a: &&Area| q.for_good && **a == Area::Irreversible;
+        let areas = q.areas.keys().filter(|a| !said(a));
+        let areas: Vec<_> = areas.map(|a| a.name()).collect();
         if let Some(n) = q.yes.filter(|_| !areas.is_empty()) {
-            let text = format!("{n} counts as your yes for: {}", areas.join(", "));
+            let text = format!("With {n} you also say yes to: {}", areas.join(", "));
             self.text(&text, 3, grey(), Some(head.clone()));
         }
     }
@@ -919,6 +922,7 @@ impl<'a> Builder<'a> {
                     self.push(line, Some(spot.clone()));
                 }
             }
+            self.once_more(key, Some(n), &spot);
         }
         let n = q.options.len() + 1;
         let spot = Spot::Choice(key.clone(), n);
@@ -928,7 +932,21 @@ impl<'a> Builder<'a> {
             Span::styled(format!("{n} ✎ "), style),
         ];
         let typed = self.page.words.own.get(key);
-        self.typed(lead, typed, "In my own words", style, spot);
+        self.typed(lead, typed, "In my own words", style, spot.clone());
+        self.once_more(key, None, &spot);
+    }
+
+    /// Under the answer that can't be undone, once `enter` was pressed on it: that nothing went out yet.
+    fn once_more(&mut self, key: &Key, picked: Option<usize>, spot: &Spot) {
+        let asks = (self.page.sure.as_ref())
+            .filter(|(it, _)| *key == Key::Asked(it.question) && it.picked == picked);
+        if let Some((it, _)) = asks {
+            let text = match it.clicked {
+                true => "Not sent yet, as it can't be undone: click once more to send it.",
+                false => "Not sent yet, as it can't be undone: enter once more sends it.",
+            };
+            self.text(text, 5, Style::new().fg(AMBER), Some(spot.clone()));
+        }
     }
 
     /// A line to write on: what is typed there, or `hint`.
