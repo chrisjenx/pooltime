@@ -343,3 +343,27 @@ async fn a_start_is_the_owners_only_from_a_view() {
     let sent = s.log.lock().unwrap().len();
     assert_eq!(sent, 2);
 }
+
+/// What a command or another session has sent lands in the conversation as typed by its owner.
+#[tokio::test]
+async fn words_of_a_program_are_not_when_the_owner_wrote() {
+    for (by, theirs) in [
+        (None, true),
+        (Some("plugin"), true),
+        (Some("command"), false),
+    ] {
+        let shop = Shop::open().await;
+        shop.report().await;
+        let body = json!({"text": "It is plugged in"});
+        let phone = shop.phone.clone();
+        let (status, _) = shop.post("/sessions/s1/reply", &phone, body, by).await;
+        assert_eq!(status, StatusCode::OK);
+        let s = SessionInfo {
+            session_id: "s1".into(),
+            user_wrote_at: Some(now_ms()),
+            ..SessionInfo::default()
+        };
+        let wrote = shop.state.registry().owner_wrote_at(&s);
+        assert_eq!(wrote.is_some(), theirs, "{by:?}");
+    }
+}

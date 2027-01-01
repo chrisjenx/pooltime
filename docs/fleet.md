@@ -983,6 +983,20 @@ wait for you.
 - `blocked: true`: it can do nothing else until then.
 - `settled: true`: it is done, or no longer needed. Takes the agent's flag down.
 
+**When it forgets to settle.** You did it and told the session, but the flag is still up: a minute after you wrote,
+and not before its turn has ended, pooltime tells the session so, with the flag's own words. Once for each flag, also after a
+restart of the server. The notice is marked as pooltime's, never as yours, and the session decides: what you
+wrote never takes a flag down by itself.
+
+- **What counts:** any message of yours in the session, and an answer in a question dialog. Not a slash command, nor what a
+  command (`pooltime view reply`), another session or pooltime itself sent there. Nor may what you write shortly before that
+  or within 2 minutes after it. After a restart of the server, one such text from before it can count as yours, once.
+- **Left out:** a session that asks you something else, sleeps, moves, was stopped or is automated; a script's flag; one
+  that another session has on its [board](#a-sessions-board) or its list; an assistant you paused; and a machine that takes no messages for the
+  session (an older pooltime, Linux, or a profile whose `crossSessionInbound` isn't `accept`).
+- **Clocks:** the machine says when you wrote, the server when the flag came up. Where the two clocks differ, the notice can come
+  for what you wrote just before the flag, or not for what you wrote just after it.
+
 A new `what` replaces the one before. A session tagged [automated](#automated-sessions-fleet_tag) can't
 raise a flag, and its shells aren't checked. Nor can one the fleet doesn't list: `claude` in a terminal, or a
 `claude -p` run.
