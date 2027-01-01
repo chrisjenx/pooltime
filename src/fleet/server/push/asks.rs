@@ -25,6 +25,9 @@ use crate::fleet::server::lists::{asking::Asking, is_ours};
 /// A burst of questions is waited out for at most this many times what one is.
 const AT_MOST: u32 = 3;
 
+/// After a start the machines report one by one: this long a session that is listed nowhere may still come.
+const EARLY: Duration = Duration::from_secs(10 * 60);
+
 /// What was told of is kept this long: longer than a question is likely to stand.
 const KEEP: Duration = Duration::from_secs(90 * 86_400);
 
@@ -61,11 +64,19 @@ impl Key {
         }
     }
 
+    /// Whether it is what stands on a session's own board.
+    fn is_board(&self) -> bool {
+        self.id.is_none() && self.words == digest(BOARD)
+    }
+
     /// Whether it is a question of a list, and not what a session waits for.
     fn is_listed(&self) -> bool {
         self.of.contains(':')
     }
 }
+
+/// The words of the key for the questions on a session's own board.
+const BOARD: &str = "board";
 
 /// What a session waits for now, each thing apart.
 #[derive(Default)]
@@ -73,7 +84,13 @@ struct Waits {
     /// Its dialog or permission prompts, or what it only wrote.
     questions: Vec<Key>,
     flag: Option<Key>,
+    /// Its owner was told of that one.
+    flag_told: bool,
     board: Option<Key>,
+    /// It has no live board: whether one still asks nobody knows.
+    boardless: bool,
+    /// What it asks that is on another session's board now.
+    covered: Vec<Key>,
 }
 
 impl Waits {
@@ -84,8 +101,8 @@ impl Waits {
             id: id.cloned(),
             words: digest(words),
         };
-        let mut questions = Vec::new();
-        if watch::needs_input(s) {
+        let (mut questions, mut covered) = (Vec::new(), Vec::new());
+        if covers::asks(i) || watch::needs_input(s) {
             let words = i.needs.as_deref().unwrap_or_default();
             let dialog = covers::dialog(i);
             let ids = i.prompt_hooks.iter().chain(&dialog);
@@ -93,12 +110,18 @@ impl Waits {
             if questions.is_empty() {
                 questions.push(key(None, words));
             }
+            if !watch::needs_input(s) {
+                covered = std::mem::take(&mut questions);
+            }
         }
         let flag = i.needs_you.as_ref().filter(|f| !f.ended);
         Waits {
             questions,
             flag: flag.map(|f| key(None, &format!("flag {}", f.what))),
-            board: watch::on_board(s).then(|| key(None, "board")),
+            flag_told: flag.is_some_and(|f| f.told),
+            board: watch::on_board(s).then(|| key(None, BOARD)),
+            boardless: i.board.as_ref().is_none_or(|b| !b.live),
+            covered,
         }
     }
 
@@ -193,6 +216,10 @@ pub struct Look<'a> {
     away: HashSet<&'a str>,
     /// The open questions of the lists that are on or paused.
     asked: HashSet<String>,
+    /// The sessions whose board was there a moment ago.
+    boards_away: HashSet<String>,
+    /// The server just started ([`EARLY`]).
+    early: bool,
 }
 
 impl<'a> Look<'a> {
@@ -210,6 +237,8 @@ impl<'a> Look<'a> {
                 .collect(),
             away: snap.offline_sessions.iter().map(id).collect(),
             asked: asked.collect(),
+            boards_away: HashSet::new(),
+            early: false,
         }
     }
 
@@ -217,8 +246,9 @@ impl<'a> Look<'a> {
     fn is_over(&self, k: &Key) -> bool {
         match self.sessions.get(k.of.as_str()) {
             _ if k.is_listed() => !self.asked.contains(&k.of),
+            Some(_) if k.is_board() && self.boards_away.contains(&k.of) => false,
             Some(w) => !w.all().any(|now| now.is(k)),
-            None => !self.away.contains(k.of.as_str()),
+            None => !self.early && !self.away.contains(k.of.as_str()),
         }
     }
 }
@@ -250,6 +280,10 @@ struct Alert {
 pub struct Alerts {
     desks: HashMap<String, Desk>,
     told: Vec<Key>,
+    /// Since when a board that its owner was told of is away, by its session.
+    boards_away: HashMap<String, Instant>,
+    /// When what was told of was read, by a server that started then.
+    opened: Option<Instant>,
     store: Option<Store>,
 }
 
@@ -274,8 +308,14 @@ impl Alerts {
     pub fn open(db: Option<&Path>) -> Alerts {
         let mut out = Alerts::default();
         let Some(db) = db else { return out };
-        match Store::open(db).and_then(|s| Ok((s.load()?, s))) {
-            Ok((told, store)) => (out.told, out.store) = (told, Some(store)),
+        match Store::open(db).and_then(|s| Ok((s.load()?, s.alerts()?, s))) {
+            Ok((told, alerts, store)) => {
+                for (list, alert) in alerts {
+                    out.desks.entry(list).or_default().alert = Some(alert);
+                }
+                (out.told, out.store) = (told, Some(store));
+                out.opened = Some(Instant::now());
+            }
             Err(e) => tracing::warn!(
                 error = %format!("{e:#}"),
                 "an assistant's questions may alert again after a restart: fleet.db"
@@ -303,10 +343,31 @@ impl Alerts {
     }
 
     /// What is there now, with what is open at each assistant that is on, by its list.
-    pub fn look(&mut self, look: &Look<'_>, open: &[(&str, &[Item])], now: Instant) {
+    pub fn look(&mut self, look: &mut Look<'_>, open: &[(&str, &[Item])], now: Instant) {
+        look.early = self
+            .opened
+            .is_some_and(|at| now.saturating_duration_since(at) < EARLY);
+        let boards = self.told.iter().filter(|k| k.is_board());
+        let away = boards.filter(|k| {
+            look.sessions
+                .get(k.of.as_str())
+                .is_some_and(|w| w.boardless)
+        });
+        self.boards_away = away
+            .map(|k| (k.of.clone(), *self.boards_away.get(&k.of).unwrap_or(&now)))
+            .collect();
+        let short = |at: &Instant| now.saturating_duration_since(*at) < watch::BOARD_AWAY;
+        let short = self.boards_away.iter().filter(|(_, at)| short(at));
+        look.boards_away = short.map(|(id, _)| id.clone()).collect();
+        let look = &*look;
+        let flags = look.sessions.values().filter(|w| w.flag_told);
+        self.add(flags.filter_map(|w| w.flag.clone()));
         // A session that waits with the same words once more waits anew. A question of a list that is open
         // again was told of, and of a session that isn't there nobody knows.
-        let over = |k: &Key| look.sessions.contains_key(k.of.as_str()) && look.is_over(k);
+        let over = |k: &Key| {
+            let there = look.sessions.get(k.of.as_str());
+            there.is_some_and(|w| !w.covered.iter().any(|c| c.is(k))) && look.is_over(k)
+        };
         let gone: Vec<Key> = self.told.iter().filter(|k| over(k)).cloned().collect();
         if !gone.is_empty() {
             self.told.retain(|k| !over(k));
@@ -315,6 +376,7 @@ impl Alerts {
         for (list, _) in open {
             self.desks.entry((*list).to_owned()).or_default();
         }
+        let mut changed: Vec<String> = Vec::new();
         for (list, desk) in &mut self.desks {
             let items = open.iter().find(|(l, _)| l == list).map(|(_, i)| *i);
             let keys = items.unwrap_or_default().iter().flat_map(|i| &i.keys);
@@ -327,13 +389,26 @@ impl Alerts {
                 .collect();
             desk.open = items.map_or(0, <[Item]>::len);
             if let Some(a) = &mut desk.alert {
+                let had = a.keys.len();
                 a.keys.retain(|k| !look.is_over(k));
+                if a.keys.len() != had {
+                    changed.push(list.clone());
+                }
             }
             desk.alert = desk.alert.take().filter(|a| !a.keys.is_empty());
             if desk.alert.is_none() || items.is_none() {
                 desk.owed.clear();
             }
         }
+        for list in changed {
+            self.keep(&list);
+        }
+    }
+
+    /// Keep the alert of `list` as it is now for the next server.
+    fn keep(&self, list: &str) {
+        let alert = self.desks.get(list).and_then(|d| d.alert.as_ref());
+        self.stored(|s| s.keep(list, alert));
     }
 
     /// A push told of what session `id` asks.
@@ -384,9 +459,16 @@ impl Alerts {
         owed: HashSet<String>,
         now: Instant,
     ) {
-        let keys: Vec<Key> = items.iter().flat_map(|i| i.keys.clone()).collect();
+        let mut keys: Vec<Key> = items.iter().flat_map(|i| i.keys.clone()).collect();
         self.add(keys.iter().cloned());
         let desk = self.desks.entry(list.to_owned()).or_default();
+        // It takes the place of the last one, and so stands for what that told of too.
+        let before = desk.alert.take().map_or_else(Vec::new, |a| a.keys);
+        for k in before {
+            if !keys.iter().any(|n| n.is(&k)) {
+                keys.push(k);
+            }
+        }
         desk.new.clear();
         desk.owed = owed;
         desk.last = Some(now);
@@ -394,6 +476,7 @@ impl Alerts {
             shown_as: shown_as.to_owned(),
             keys,
         });
+        self.keep(list);
     }
 
     /// The last alert of `list` reached `device`, or will not.
@@ -468,6 +551,11 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS push_asks (
                  what TEXT PRIMARY KEY NOT NULL,
                  at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS push_alerts (
+                 list TEXT PRIMARY KEY NOT NULL,
+                 session TEXT NOT NULL,
+                 what TEXT NOT NULL
              );",
         )?;
         let old = crate::util::now_ms().saturating_sub(KEEP.as_millis() as u64);
@@ -483,6 +571,29 @@ impl Store {
         let rows = rows.collect::<Result<Vec<_>, _>>()?;
         let read = |k: String| serde_json::from_str(&k).ok();
         Ok(rows.into_iter().filter_map(read).collect())
+    }
+
+    /// The alerts that are on the phones, by their lists.
+    fn alerts(&self) -> anyhow::Result<Vec<(String, Alert)>> {
+        let mut q = (self.conn).prepare("SELECT list, session, what FROM push_alerts")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?;
+        let rows = rows.collect::<Result<Vec<(String, String, String)>, _>>()?;
+        let read = |(list, shown_as, what): (String, String, String)| {
+            let keys = serde_json::from_str(&what).ok()?;
+            Some((list, Alert { shown_as, keys }))
+        };
+        Ok(rows.into_iter().filter_map(read).collect())
+    }
+
+    fn keep(&self, list: &str, alert: Option<&Alert>) -> anyhow::Result<()> {
+        match alert {
+            Some(a) => self.conn.execute(
+                "INSERT OR REPLACE INTO push_alerts (list, session, what) VALUES (?1, ?2, ?3)",
+                params![list, a.shown_as, serde_json::to_string(&a.keys)?],
+            )?,
+            None => (self.conn).execute("DELETE FROM push_alerts WHERE list = ?1", [list])?,
+        };
+        Ok(())
     }
 
     fn add(&self, keys: &[Key]) -> anyhow::Result<()> {

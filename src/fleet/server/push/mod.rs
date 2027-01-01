@@ -725,6 +725,8 @@ pub enum Shown {
     Finished,
     /// What is open at an assistant ([`asks`]): removed once none of that is, wherever its session is.
     Asks,
+    /// What such a session itself waits for, in that alert's place: removed once both are over.
+    AsksAndWaiting,
     /// A move: removed only with its session.
     Other,
 }
@@ -772,9 +774,13 @@ impl Dispatcher {
             .shown
             .iter()
             .filter(|((_, id), kind)| {
-                (!known(id) && **kind != Shown::Asks)
+                (!known(id) && !matches!(kind, Shown::Asks | Shown::AsksAndWaiting))
                     || match kind {
                         Shown::Asks => !self.standing.contains_key(id.as_str()),
+                        Shown::AsksAndWaiting => {
+                            !self.standing.contains_key(id.as_str())
+                                && !(known(id) && (waiting(id) || !live(id)))
+                        }
                         Shown::Waiting => live(id) && !waiting(id),
                         Shown::Flag => !flagged(id) && !self.asked.contains(id),
                         Shown::Finished | Shown::Other => false,
@@ -843,6 +849,11 @@ impl Dispatcher {
         let in_place = alert.is_some();
         let both = alert.map(|a| Notice {
             body: format!("{} · {a}", notice.body),
+            // The finished ones go when the owner comes to a view.
+            category: match notice.category {
+                Category::Finished => Category::NeedsInput,
+                c => c,
+            },
             ..notice.clone()
         });
         let notice = both.as_ref().unwrap_or(notice);
@@ -864,7 +875,13 @@ impl Dispatcher {
                 match (&notice.session, notice.clear) {
                     (Some(id), false) if in_place => {
                         let key = (device.token.clone(), id.clone());
-                        self.shown.insert(key, Shown::Asks);
+                        let itself = Shown::of(notice) == Shown::Waiting
+                            && ![NEWS, "moved"].contains(&notice.event.as_str());
+                        let kind = match itself {
+                            true => Shown::AsksAndWaiting,
+                            false => Shown::Asks,
+                        };
+                        self.shown.insert(key, kind);
                     }
                     // It stays, whatever becomes of the session or of a wait it took the place of.
                     (Some(id), false) if notice.event == NEWS => self.forget(&device.token, id),
@@ -1034,6 +1051,17 @@ pub fn spawn(state: &Arc<FleetState>) {
         let mut reminders = Reminders::default();
         // Whether the owner was at a view on the previous tick.
         let mut was_active = false;
+        // The alerts that the server before this one left on the phones go once they are over.
+        if let Some(state) = weak.upgrade() {
+            if let Some(sender) = state.push.sender.as_ref() {
+                let mut sender = sender.lock().await;
+                let left = sender.alerts.standing();
+                for token in clear_devices(&state.auth) {
+                    let of = |id: &String| ((token.clone(), id.clone()), Shown::Asks);
+                    sender.dispatcher.shown.extend(left.keys().map(of));
+                }
+            }
+        }
         loop {
             {
                 let Some(state) = weak.upgrade() else { return };
@@ -1048,7 +1076,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                     .filter(|a| a.is_on())
                     .map(|a| OpenAt::of(a, &snap, now))
                     .collect();
-                let look = Look::of(&snap, &lists);
+                let mut look = Look::of(&snap, &lists);
                 // Its notification is of what is open there.
                 let asks = |id: &str| open.iter().any(|o| o.shown_as == id && !o.items.is_empty());
                 transitions.retain(|t| {
@@ -1070,7 +1098,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                     let at: Vec<_> = (open.iter())
                         .map(|o| (o.list.head.id.as_str(), o.items.as_slice()))
                         .collect();
-                    alerts.look(&look, &at, now);
+                    alerts.look(&mut look, &at, now);
                     dispatcher.standing = alerts.standing();
                     for id in alerts.told_of(&look) {
                         detector.told_question(id);
@@ -1333,7 +1361,8 @@ async fn tell_asks(
     let mut tally = Tally::default();
     let wants = |o: &&OpenAt| {
         let list = &o.list.head.id;
-        alerts.due(list, Pace::of(cfg), now) || !alerts.owed(list).is_empty()
+        let due = alerts.due(list, Pace::of(cfg), now) || !alerts.owed(list).is_empty();
+        due && !o.items.is_empty()
     };
     let open: Vec<&OpenAt> = open.iter().filter(wants).collect();
     if open.is_empty() {

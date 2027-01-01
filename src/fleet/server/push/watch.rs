@@ -41,7 +41,7 @@ const SAME_NEWS: Duration = Duration::from_secs(2 * 60);
 
 /// A board that is stale or gone for less than this still waits, as far as a phone shows: it is
 /// being written, its session moved, or its machine just woke.
-const BOARD_AWAY: Duration = Duration::from_secs(5 * 60);
+pub const BOARD_AWAY: Duration = Duration::from_secs(5 * 60);
 
 /// Waiting for an answer from its owner: blocked, or working with Claude Code's status `waiting`
 /// ([`covers::asks`]), and no other session has the question on its board
