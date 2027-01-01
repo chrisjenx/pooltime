@@ -242,7 +242,8 @@ notification of the assistant's session, so a tap opens the assistant's page.
 - **Those sessions send nothing themselves:** no question, flag, news, finish or "Moved to" (a move that failed or got stuck still
   pushes). An assistant looks after the sessions on an open request of its list, and those it started that are still tagged
   [automated](fleet.md#automated-sessions-fleet_tag). A question such a session only wrote in its text is the assistant's to answer, and counts
-  for nothing. What the assistant proposes to change about how it works, and its scripts, don't alert either.
+  for nothing. What the assistant proposes to change about how it works, and its scripts, don't alert either, nor
+  does a finished request that only waits for your press to close it: nothing stands still for that. At a step of yours in the middle of a request the assistant asks, and that question alerts.
 - **Each thing once.** An alert goes `min_interval` (1 minute) after the last question came, so several close together are one; at most
   three times that after the first. Two alerts are at least `idle_after` apart. There is no reminder. Answering some of them leaves it as it
   is; once all it told of is settled it is removed. While a session's machine is offline nobody knows, so it stays. What was told of, by an alert or

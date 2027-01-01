@@ -1876,6 +1876,11 @@ impl Whole {
                     "their last answer about {stage} was no yes (Q{q}): ask them again"
                 ));
             }
+            if self.missing_at(n, stage).is_some() {
+                return refuse(format!(
+                    "they said what is missing of R{n}: {stage} is theirs to pass now"
+                ));
+            }
         }
         Ok(())
     }
@@ -2016,7 +2021,17 @@ impl Whole {
     /// What keeps request `n` from leaving what it is a part of: a no there, or its own, would hold
     /// for less.
     pub(super) fn tied(&self, n: u64) -> Option<String> {
-        self.requests.get(&n)?.parent?;
+        let parent = self.requests.get(&n)?.parent?;
+        // What they said is missing holds until they pass that step.
+        let missing = [n, parent].into_iter().find_map(|m| {
+            let r = self.requests.get(&m)?;
+            let x = r.missing.as_ref()?;
+            let passed = |s: &String| r.passed.get(s).is_some_and(|p| p.by == super::By::Owner);
+            (!x.stages.iter().all(passed)).then(|| format!("M{}", x.message))
+        });
+        if missing.is_some() {
+            return missing;
+        }
         let noes = self.noes(Some(n)).into_iter();
         let mut its = noes.filter(|no| no.bears == Bears::Surely && !(no.any && no.open));
         its.find(|no| !self.lifted(no, Some(n), no.areas, no.stage))

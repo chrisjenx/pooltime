@@ -60,6 +60,9 @@ object DraftKeys {
     /** The picks on a session's open question card ([QuestionDraft]). */
     fun question(sessionId: String) = "question:$sessionId"
 
+    /** What is written about a session's open plan ([PlanDraft]). */
+    fun plan(sessionId: String) = "plan:$sessionId"
+
     /** What was typed and answered on the board of job [job] and is not known to have arrived. */
     fun board(job: String) = "board:$job"
 

@@ -56,7 +56,7 @@ fun MoveMenuItem(s: FleetSession, blocked: String?, onMove: () -> Unit, onAbort:
     val sub = why ?: m?.takeIf { phase == MovePhase.Abortable }?.let { "Keep it on ${it.from} (moving to ${it.to}: ${stepWords(it.step)})" }
     DropdownMenuItem(
         text = {
-            Column {
+            Column(Modifier.padding(vertical = if (sub != null) Spacing.s else 0.dp)) {
                 Text(label)
                 if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
