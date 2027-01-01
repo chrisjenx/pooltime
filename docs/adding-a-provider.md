@@ -27,6 +27,12 @@ pub trait Provider: Send + Sync {
     /// Optional live `/v1/models` rows (default: none).
     async fn live_models(&self) -> anyhow::Result<Vec<serde_json::Value>>;
     async fn refresh_live_models(&self) -> anyhow::Result<Vec<serde_json::Value>>;
+    /// The API host: while its DNS lookup fails, the provider's other accounts are skipped (default: none).
+    fn api_host(&self) -> Option<String>;
+    /// One `count_tokens` attempt; records nothing on the account (default: 404).
+    async fn count_tokens(&self, ctx: AttemptCtx<'_>, req: &InboundRequest, state: &StateBook) -> AttemptOutcome;
+    /// Wait for token refreshes still running at shutdown (default: nothing to wait for).
+    async fn drain_refreshes(&self);
 }
 ```
 

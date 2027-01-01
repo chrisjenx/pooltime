@@ -1027,8 +1027,9 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_shell: bool,
     /// Its tag is left out as it waits for its owner, whose it is as long as its assistant is paused:
-    /// news for them, also where it waited before. Within the server only.
-    #[serde(skip)]
+    /// news for them, also where it waited before. The server's to say: what an agent reports here is
+    /// ignored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub handed_over: bool,
     /// Whether it set a schedule or wake-up that it hasn't cancelled (one that fired already may
     /// count), also while it sleeps, when its `activity` can't tell. `None`: not known, or an older
@@ -3184,6 +3185,10 @@ pub fn valid_move_id(s: &str) -> bool {
 
 /// What an agent says of an image that it takes from nobody, whenever it comes. Nothing was sent.
 pub const IMAGE_REFUSED: &str = "an image can't be taken";
+
+/// How an agent's words begin for a session that can't be started, as its folder is gone and there is no
+/// other for it. Nothing was sent, and the same again would be refused until somebody makes the folder.
+pub const FOLDER_GONE: &str = "its folder is gone";
 
 /// An agent's refusal of a [`Command::Reply`] for a question dialog that is not in the transcript: the
 /// text would close it with only the first of its questions answered, and no hook waits beside it that
@@ -5688,6 +5693,24 @@ mod tests {
         assert_eq!(v["session_id"], "sess-1");
         assert!(v.get("entry").is_none());
         assert_eq!(serde_json::from_value::<RemotePeer>(v).unwrap(), p);
+    }
+
+    /// The view offers to keep a session by it: it has to get there.
+    #[test]
+    fn a_session_handed_over_says_so_on_the_wire() {
+        let info = SessionInfo {
+            handed_over: true,
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(&info).unwrap();
+        assert_eq!(sent["handed_over"], true);
+        let got: SessionInfo = serde_json::from_value(sent).unwrap();
+        assert!(got.handed_over);
+        // Left out, and read as not, where it isn't.
+        let sent = serde_json::to_value(SessionInfo::default()).unwrap();
+        assert!(sent.get("handed_over").is_none());
+        let got: SessionInfo = serde_json::from_value(sent).unwrap();
+        assert!(!got.handed_over);
     }
 
     #[test]

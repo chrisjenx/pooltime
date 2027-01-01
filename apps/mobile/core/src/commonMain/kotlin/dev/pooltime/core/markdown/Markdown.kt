@@ -27,7 +27,8 @@ sealed interface Span {
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
 private val BULLET = Regex("^(\\s*)[-*+]\\s+(.*)$")
 private val NUMBERED = Regex("^(\\s*)(\\d{1,9})[.)]\\s+(.*)$")
-private val FENCE = Regex("^\\s*(`{3,}|~{3,})\\s*([\\w+#.-]*)\\s*$")
+/** What follows the language (a title, line numbers) isn't shown; with a backtick in it it is code in a line. */
+private val FENCE = Regex("^\\s*(`{3,}|~{3,})\\s*([\\w+#.-]*)[^`]*$")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$")
 private val TASK = Regex("^\\[([ xX])]\\s+(.*)$")
@@ -79,7 +80,7 @@ fun parseMarkdown(src: String): List<MdBlock> {
                 flush()
                 val header = i + 1 < lines.size && TABLE_SEP.matches(lines[i + 1])
                 if (!TABLE_SEP.matches(line)) {
-                    val cells = line.trim().removePrefix("|").removeSuffix("|").split('|').map { parseInline(it.trim()) }
+                    val cells = cells(line.trim().removePrefix("|").removeSuffix("|")).map { parseInline(it.trim()) }
                     out += MdBlock.TableRow(cells, header)
                 }
             }
@@ -109,6 +110,38 @@ fun parseMarkdown(src: String): List<MdBlock> {
     return out
 }
 
+/** How many backticks stand at [at]. */
+private fun ticks(s: String, at: Int): Int {
+    var end = at
+    while (end < s.length && s[end] == '`') end++
+    return end - at
+}
+
+/** Where just [n] backticks stand from [from] on; -1 where they don't. */
+private fun closing(s: String, from: Int, n: Int): Int {
+    var i = s.indexOf('`', from)
+    while (i >= 0) {
+        val run = ticks(s, i)
+        if (run == n) return i
+        i = s.indexOf('`', i + run)
+    }
+    return -1
+}
+
+/** The cells of a table's row; `\|` is a bar in one, also in its code. */
+private fun cells(row: String): List<String> = row.split(Regex("(?<!\\\\)\\|")).map { it.replace("\\|", "|") }
+
+/** Where the address of a link that begins at [from] ends, its own pairs of brackets in it (`app/(shop)/page.tsx`); -1 without an end. With a space in it the first bracket ends it. */
+private fun addressEnd(s: String, from: Int): Int {
+    var open = 0
+    for (i in from until s.length) when (s[i]) {
+        '(' -> open++
+        ')' -> if (open-- == 0) return i
+        ' ', '\n' -> break
+    }
+    return s.indexOf(')', from)
+}
+
 private fun depthOf(indent: String): Int = (indent.replace("\t", "    ").length / 2).coerceAtMost(3)
 
 private val URL = Regex("https?://[^\\s<>()\\[\\]`]+[^\\s<>()\\[\\]`.,;:!?'\"]")
@@ -136,8 +169,19 @@ fun parseInline(s: String): List<Span> {
         when {
             c == '\\' && i + 1 < s.length && s[i + 1] in "\\`*_[]()#+-.!|" -> { buf.append(s[i + 1]); i += 2; continue }
             c == '`' -> {
-                val end = s.indexOf('`', i + 1)
-                if (end > i) { text(); out += Span.Code(s.substring(i + 1, end)); i = end + 1; continue }
+                // As many as open it end it: with two, one may stand in it.
+                val n = ticks(s, i)
+                val end = closing(s, i + n, n)
+                if (end > i) {
+                    text()
+                    val code = s.substring(i + n, end)
+                    out += Span.Code(if (n > 1) code.trim() else code)
+                    i = end + n
+                    continue
+                }
+                repeat(n) { buf.append('`') }
+                i += n
+                continue
             }
             (c == '*' || c == '_') && s.startsWith("$c$c", i) -> {
                 val end = s.indexOf("$c$c", i + 2)
@@ -164,7 +208,7 @@ fun parseInline(s: String): List<Span> {
             // An image (`![alt](path)`) is shown as a link to it; the file viewer shows images.
             c == '!' && s.getOrNull(i + 1) == '[' -> {
                 val close = s.indexOf("](", i + 2)
-                val end = if (close > 0) s.indexOf(')', close + 2) else -1
+                val end = if (close > 0) addressEnd(s, close + 2) else -1
                 if (close > i && end > close) {
                     val url = s.substring(close + 2, end)
                     val alt = s.substring(i + 2, close).ifBlank { url.substringAfterLast('/') }
@@ -173,7 +217,7 @@ fun parseInline(s: String): List<Span> {
             }
             c == '[' -> {
                 val close = s.indexOf("](", i + 1)
-                val end = if (close > 0) s.indexOf(')', close + 2) else -1
+                val end = if (close > 0) addressEnd(s, close + 2) else -1
                 if (close > i && end > close) {
                     text(); out += Span.Link(s.substring(i + 1, close), s.substring(close + 2, end)); i = end + 1; continue
                 }

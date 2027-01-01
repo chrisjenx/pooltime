@@ -207,12 +207,13 @@ pub fn print(checks: &[Check]) {
 /// Run every check.
 pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
     let mut out = Vec::new();
-    // A parse error could quote config.toml (it may hold the proxy key): no details.
     let cfg = match Config::load(paths) {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) => {
+            // Never quotes the file, which may hold the proxy key (`config::unquoted`).
+            let why = format!("config.toml could not be loaded ({})", e.root_cause());
             out.push(
-                Check::new(Level::Fail, "config", "config.toml could not be loaded")
+                Check::new(Level::Fail, "config", why)
                     .hint(format!("fix or move aside {}", paths.config.display())),
             );
             Config::default()
@@ -227,7 +228,11 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
         ));
         let (version, release_date) = version_check(opts).await;
         out.push(version);
-        out.push(clock_check(release_date, OffsetDateTime::now_utc()));
+        out.push(clock_within(
+            release_date,
+            OffsetDateTime::now_utc(),
+            RELEASE_CACHED,
+        ));
         out.extend(remote_checks(paths).await);
         out.extend(super::remote::doctor_checks(paths).await);
         out.extend(permission_checks(paths));
@@ -244,7 +249,11 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
         out.extend(super::remote::doctor_checks(paths).await);
         let (version, release_date) = version_check(opts).await;
         out.push(version);
-        out.push(clock_check(release_date, OffsetDateTime::now_utc()));
+        out.push(clock_within(
+            release_date,
+            OffsetDateTime::now_utc(),
+            RELEASE_CACHED,
+        ));
         out.extend(permission_checks(paths));
         return out;
     }
@@ -311,10 +320,11 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
     out.extend(upstream);
     let (version, release_date) = version_check(opts).await;
     out.push(version);
-    out.push(clock_check(
-        date.or(release_date),
-        OffsetDateTime::now_utc(),
-    ));
+    let now = OffsetDateTime::now_utc();
+    out.push(match date {
+        Some(d) => clock_check(Some(d), now),
+        None => clock_within(release_date, now, RELEASE_CACHED),
+    });
     out.push(notify_check(
         cfg.alerts.notify,
         &SystemNotifier::from_env(),
@@ -1380,6 +1390,16 @@ fn parse_http_date(s: &str) -> Option<OffsetDateTime> {
 }
 
 fn clock_check(date: Option<(String, OffsetDateTime)>, now: OffsetDateTime) -> Check {
+    clock_within(date, now, 0)
+}
+
+/// How old the release server's answer may be: GitHub's comes from a cache that keeps it, `Date`
+/// included, for a minute.
+const RELEASE_CACHED: i64 = 60;
+
+/// [`clock_check`] for an answer that may have been cached for `cached` seconds: a clock ahead by no more
+/// than that is right.
+fn clock_within(date: Option<(String, OffsetDateTime)>, now: OffsetDateTime, cached: i64) -> Check {
     let label = "clock";
     let Some((from, server)) = date else {
         return Check::new(
@@ -1388,7 +1408,12 @@ fn clock_check(date: Option<(String, OffsetDateTime)>, now: OffsetDateTime) -> C
             "not checked (no server answered with a Date header)",
         );
     };
-    let skew = (now - server).whole_seconds().abs();
+    let ahead = (now - server).whole_seconds();
+    let skew = if ahead > 0 {
+        (ahead - cached).max(0)
+    } else {
+        -ahead
+    };
     let detail = format!("{skew} s off {from}");
     let hint = "sync the system clock (sign-in and token expiry depend on it)";
     if skew > SKEW_FAIL {
@@ -1673,6 +1698,12 @@ mod tests {
         assert_eq!(clock_check(at(-90), now).level, Level::Warn);
         assert_eq!(clock_check(at(600), now).level, Level::Fail);
         assert_eq!(clock_check(None, now).level, Level::Info);
+        // GitHub's answer may be a minute old.
+        let github = |s: i64| clock_within(at(s), now, RELEASE_CACHED).level;
+        assert_eq!(github(70), Level::Ok);
+        assert_eq!(github(-70), Level::Warn);
+        assert_eq!(github(150), Level::Warn);
+        assert_eq!(github(600), Level::Fail);
     }
 
     #[test]

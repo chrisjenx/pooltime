@@ -400,6 +400,34 @@ fn dry_runs_report_mode_and_off_change_nothing() {
 }
 
 #[test]
+fn a_dry_run_says_how_much_waits_and_until_when() {
+    let day = |w: &World, d: u64| {
+        let t = w.now - Duration::from_secs(60) + Duration::from_secs(d * DAY);
+        time::OffsetDateTime::from(t).date().to_string()
+    };
+    // Written just now: the extras go first.
+    let w = World::new(0);
+    let r = w.run(&CleanupConfig::default(), true);
+    let extras = CleanupConfig::default().conversation_extras_days;
+    let waits = r.decisions.iter().find(|d| d.why[0].starts_with("not old"));
+    let waits = waits.unwrap();
+    assert_eq!(
+        waits.why[0],
+        format!("not old enough, goes on {}", day(&w, extras))
+    );
+    let extra = said("sub").len() + "{}".len() + "output".len();
+    assert_eq!(waits.bytes, Some(extra as u64));
+    // A pass says neither: its lines go into the log.
+    assert!(whys(&w.pass(), Action::Kept).contains(&"not old enough"));
+    // Only the conversation is left: that waits for its own time.
+    std::fs::remove_dir_all(w.at(GONE)).unwrap();
+    let r = w.run(&CleanupConfig::default(), true);
+    let all = CleanupConfig::default().conversation_days;
+    let waits = r.decisions.iter().find(|d| d.why[0].starts_with("not old"));
+    assert!(waits.unwrap().why[0].ends_with(&day(&w, all)), "{waits:?}");
+}
+
+#[test]
 fn links_are_neither_followed_nor_removed() {
     let w = World::new(30);
     let outside = w.tmp.path().join("outside");

@@ -150,8 +150,8 @@ pub struct SignInFlags {
     /// How to finish the sign-in (default: paste when headless, else callback).
     #[arg(long, value_enum)]
     pub mode: Option<Mode>,
-    /// The `code#state` line to submit instead of prompting for it.
-    #[arg(long, value_name = "CODE#STATE")]
+    /// Never worked (see `mode_of`); kept so that giving it says why.
+    #[arg(long, value_name = "CODE#STATE", hide = true)]
     pub code: Option<String>,
     /// Bind a first sign-in to the account without asking.
     #[arg(long, short)]
@@ -290,6 +290,13 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
             let c = client::require(paths).await?;
             // Never ask a question whose answer the pool would then refuse.
             c.check_manage().await?;
+            let known = c.get("/api/v1/status").await?;
+            if !known["accounts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|a| a["id"] == *name))
+            {
+                bail!("no account '{name}' (see `pooltime accounts list`)");
+            }
             if !yes
                 && !client::confirm(&format!(
                     "Remove account '{name}' and its saved credentials from {}?",
@@ -332,6 +339,9 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
             until,
             clear_override,
         } => {
+            if priority.is_none() && weight.is_none() && until.is_none() && !clear_override {
+                bail!("nothing to change: give --priority, --weight or --clear-override");
+            }
             let c = client::require(paths).await?;
             let mut body = serde_json::Map::new();
             if let Some(p) = priority {
@@ -383,6 +393,7 @@ fn parse_until(raw: &str, now: OffsetDateTime) -> anyhow::Result<String> {
     let t = time::Duration::try_from(d)
         .ok()
         .and_then(|d| now.checked_add(d))
+        .and_then(|t| t.replace_nanosecond(0).ok())
         .context("--until is too far away")?;
     Ok(t.format(&Rfc3339)?)
 }
@@ -417,6 +428,14 @@ fn save_codex_import(paths: &Paths, name: &str, imp: CodexAuthImport) -> anyhow:
 /// callback listener is on that machine's loopback, which this machine's browser cannot reach),
 /// else callback.
 fn mode_of(flags: &SignInFlags, remote: bool) -> anyhow::Result<Mode> {
+    // Each run starts a sign-in of its own, and a code belongs to the one whose link it came from:
+    // a code given up front can never fit.
+    if flags.code.is_some() {
+        bail!(
+            "--code can't work: a code belongs to the link of one sign-in, and each run makes a new \
+             link; run this with --mode paste and paste the code when asked"
+        );
+    }
     match flags.mode {
         Some(Mode::Callback) if remote => bail!(
             "--mode callback cannot finish for a pool on another machine (its sign-in callback \
@@ -520,11 +539,8 @@ impl Backend<'_> {
     }
 }
 
-/// Read pasted codes until one is accepted (`--code` is tried once, with no prompt).
-async fn paste(backend: &Backend<'_>, flags: &SignInFlags) -> anyhow::Result<()> {
-    if let Some(code) = &flags.code {
-        return backend.submit(code).await.map_err(|e| anyhow!(e));
-    }
+/// Read pasted codes until one is accepted.
+async fn paste(backend: &Backend<'_>) -> anyhow::Result<()> {
     for _ in 0..3 {
         print!("Code: ");
         std::io::Write::flush(&mut std::io::stdout())?;
@@ -607,7 +623,7 @@ pub async fn login(
                 signin: signin.clone(),
             };
             if mode == Mode::Paste {
-                paste(&backend, flags).await?;
+                paste(&backend).await?;
             }
             let outcome = wait_daemon(c, &signin).await?;
             conclude(name, &backend, outcome, flags).await
@@ -622,7 +638,7 @@ pub async fn login(
             let backend = Backend::Local {
                 handle: pending.handle(),
             };
-            let outcome = finish_local(&account, pending, &backend, mode, flags).await?;
+            let outcome = finish_local(&account, pending, &backend, mode).await?;
             let saved = conclude(name, &backend, outcome, flags).await?;
             // The login cleared a dead-refresh marker: make sure it is on disk before exit.
             local.state.flush().await?;
@@ -636,10 +652,9 @@ async fn finish_local(
     pending: PendingSignIn,
     backend: &Backend<'_>,
     mode: Mode,
-    flags: &SignInFlags,
 ) -> anyhow::Result<Outcome> {
     if mode == Mode::Paste {
-        paste(backend, flags).await?;
+        paste(backend).await?;
     }
     Ok(outcome_of(account, pending.wait().await))
 }
@@ -760,7 +775,7 @@ async fn spike_login_hint(paths: &Paths, hint: &str, flags: &SignInFlags) -> any
     let backend = Backend::Local {
         handle: pending.handle(),
     };
-    let outcome = finish_local(&id, pending, &backend, mode, flags).await?;
+    let outcome = finish_local(&id, pending, &backend, mode).await?;
     let got = match outcome {
         Outcome::NeedsBinding(got) | Outcome::Saved(got) => got,
         Outcome::Mismatch(m) | Outcome::Failed(m) => {
@@ -829,16 +844,6 @@ fn select_relogin(status: &Value, expiring: Option<u32>, dead: bool, all: bool) 
         .collect()
 }
 
-/// A pasted code belongs to exactly one sign-in (its `state`), so it cannot drive a batch.
-fn check_relogin_flags(flags: &SignInFlags) -> anyhow::Result<()> {
-    if flags.code.is_some() {
-        bail!(
-            "--code belongs to a single sign-in; use it with `accounts login <name>`, not relogin"
-        );
-    }
-    Ok(())
-}
-
 async fn relogin(
     paths: &Paths,
     expiring: Option<u32>,
@@ -846,7 +851,7 @@ async fn relogin(
     all: bool,
     flags: &SignInFlags,
 ) -> anyhow::Result<i32> {
-    check_relogin_flags(flags)?;
+    mode_of(flags, false)?;
     let c = client::find_for_signin(paths)
         .await?
         .ok_or_else(|| anyhow!(client::not_running_hint(paths)))?;
@@ -931,7 +936,9 @@ mod tests {
 
     #[test]
     fn until_accepts_rfc3339_and_durations() {
-        let now = datetime!(2026-11-07 12:00 UTC);
+        // No fraction of a second: the time is shown in the account list.
+        let now = datetime!(2026-11-07 12:00:00.987654 UTC);
+        assert!(parse_until("99999y", now).is_err());
         assert_eq!(
             parse_until("2026-11-14T09:00:00Z", now).unwrap(),
             "2026-11-14T09:00:00Z"
@@ -944,14 +951,17 @@ mod tests {
     }
 
     #[test]
-    fn relogin_refuses_a_code() {
-        assert!(check_relogin_flags(&SignInFlags::default()).is_ok());
-        let flags = SignInFlags {
-            code: Some("c#s".into()),
-            ..SignInFlags::default()
-        };
-        let e = check_relogin_flags(&flags).unwrap_err().to_string();
-        assert!(e.contains("--code"), "{e}");
+    fn a_code_given_up_front_is_refused_with_the_reason() {
+        assert!(mode_of(&SignInFlags::default(), true).is_ok());
+        for mode in [None, Some(Mode::Paste), Some(Mode::Callback)] {
+            let flags = SignInFlags {
+                code: Some("c#s".into()),
+                mode,
+                ..SignInFlags::default()
+            };
+            let e = mode_of(&flags, false).unwrap_err().to_string();
+            assert!(e.contains("--mode paste"), "{e}");
+        }
     }
 
     #[test]

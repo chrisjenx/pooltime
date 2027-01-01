@@ -129,7 +129,8 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
             is WaitsOn.Access -> on.why.trim().trimEnd('.')
             is WaitsOn.Another -> "${on.why ?: "couldn't reach $machine"}, trying again"
         }
-        is Delivery.Held -> sent to when (val by = d.by) {
+        // Its machine keeps it for a session that did not start: that one doesn't have it.
+        is Delivery.Held -> (if (d.by is HeldBy.Machine) (if (many) "${k.count} messages not delivered yet" else "Not delivered yet") else sent) to when (val by = d.by) {
             HeldBy.Work -> "Claude reads $it at its next step"
             HeldBy.Question -> "Claude reads $it after you answer its question"
             is HeldBy.Approval -> if (by.here) "Claude reads $it once you allow or deny what it asks" else by.needs?.takeIf { n -> n.isNotBlank() }?.let { n -> "Claude reads $it after you answer in a terminal: “$n”" }
@@ -153,7 +154,7 @@ private fun toneOf(d: Delivery): Tone = when (d) {
     is Delivery.Refused -> Tone.Failed
     is Delivery.Unsure, Delivery.NotSeen -> Tone.Yours
     is Delivery.Waiting -> if (d.on == WaitsOn.Question) Tone.Yours else Tone.Calm
-    is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) Tone.Yours else Tone.Calm
+    is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval || d.by is HeldBy.Machine) Tone.Yours else Tone.Calm
     else -> Tone.Calm
 }
 
@@ -242,7 +243,7 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
                             Column {
                                 Text(a.label, color = if (a.destroys) MaterialTheme.colorScheme.error else Color.Unspecified)
                                 if (a.destroys && d is Delivery.Held) {
-                                    Text("Only here: the session has it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(if (d.by is HeldBy.Machine) "Only here: its machine keeps it" else "Only here: the session has it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         },
@@ -300,7 +301,7 @@ private fun Mark(d: Delivery, color: Color, size: Dp) {
             WaitsOn.Question -> return Dot(color, size * 0.65f)
             else -> Icons.Default.Refresh
         }
-        is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color, size * 0.65f) else Icons.Default.Check
+        is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color, size * 0.65f) else if (d.by is HeldBy.Machine) Icons.Default.Info else Icons.Default.Check
         is Delivery.Refused -> Icons.Default.Warning
         is Delivery.Unsure, Delivery.NotSeen -> Icons.Default.Info
         Delivery.Ended -> Icons.Default.Check

@@ -368,10 +368,21 @@ fn describe_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         format!("no answer within {} s", PROBE_TIMEOUT.as_secs())
     } else if e.is_connect() {
-        "connection failed (refused, host unreachable or name not resolved)".into()
+        "connection failed (refused or host unreachable)".into()
     } else {
         "request failed".into()
     }
+}
+
+/// The host of `url` when it is a name that this computer's DNS doesn't know now. `None` when it does, and
+/// when it gives no answer in time, which says nothing about the name.
+pub async fn unknown_name(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_matches(['[', ']']);
+    let port = u.port_or_known_default()?;
+    let found = tokio::time::timeout(PROBE_TIMEOUT, tokio::net::lookup_host((host, port)));
+    found.await.ok()?.err()?;
+    Some(host.to_string())
 }
 
 /// Classify a `/health` answer: status code and body.
@@ -400,12 +411,22 @@ pub async fn probe_health(http: &reqwest::Client, base_url: &str) -> Health {
     let resp = match http.get(format!("{base_url}/health")).send().await {
         Ok(r) => r,
         Err(e) => {
+            let unknown = match e.is_connect() {
+                true => unknown_name(base_url).await,
+                false => None,
+            };
             return Health {
-                state: HealthState::Unreachable(describe_error(&e)),
+                state: HealthState::Unreachable(match unknown {
+                    Some(host) => format!(
+                        "the name {host} can't be resolved on this computer; the DNS in use now \
+                         doesn't know it"
+                    ),
+                    None => describe_error(&e),
+                }),
                 accounts: None,
                 available: None,
                 version: None,
-            }
+            };
         }
     };
     let status = resp.status().as_u16();

@@ -265,14 +265,21 @@ Everything lives in `~/.pooltime` (override with `POOLTIME_HOME`), mode 0700:
 | `remote-pool.toml` | on a machine that manages a pool elsewhere: its URL and remote admin key, 0600 (`pooltime pool use-remote`) |
 | `transferred/<time>/` | accounts taken out of this pool by `accounts export --transfer`, until `accounts reclaim` or a later import ([Accounts](accounts.md#move-the-pool-to-a-new-machine)); unfinished exports leave `FILE.partial` next to the export, never a valid file |
 | `superseded/<time>/` | copies from `transferred/` that a newer import replaced with a working sign-in; never deleted by pooltime |
+| `fleet/` | fleet mode: this machine's agent, view and server settings, tokens and databases ([Fleet](fleet.md)) |
+| `secrets/` | the Bitwarden login of `pooltime secrets`, for pooltime only ([Deploy keys](secrets.md)) |
+| `plugins/<name>/` | a plugin's state ([Plugins](plugins.md)) |
 
 `pooltime doctor` checks the permissions.
 
 ## Uninstall
 
 ```sh
-pooltime service uninstall   # restores every connected profile, removes the service
-pooltime disconnect          # (if you ran without the service) restore profiles
-brew uninstall pooltime      # or delete the binary from ~/.local/bin
-rm -rf ~/.pooltime           # removes accounts and history
+pooltime agent service uninstall     # only on a fleet machine
+pooltime server service uninstall    # only where the fleet server runs as its own service
+pooltime connect --direct            # lists the ~/.claude* profiles and where each points
+pooltime connect --direct <profile>  # each one that uses a pool on another machine (elsewhere: its path)
+pooltime service uninstall           # restores every profile on this machine's pool, removes the service
+pooltime disconnect                  # (if you ran without the service) restore profiles
+brew uninstall --force pooltime      # the older versions that updates kept too; or delete the binary from ~/.local/bin
+rm -rf ~/.pooltime                   # removes accounts, history and this machine's fleet sign-in
 ```

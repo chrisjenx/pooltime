@@ -55,7 +55,7 @@ pub fn parse(text: &str) -> anyhow::Result<Weights> {
 
 /// `[fleet.weights]`, `[fleet] start_on` and `[fleet.machines]` of the config file text.
 fn parse_all(text: &str) -> anyhow::Result<(Weights, StartOn, Machines)> {
-    let f: FileOnly = toml::from_str(text)?;
+    let f: FileOnly = toml::from_str(text).map_err(|e| crate::config::unquoted(text, &e))?;
     Ok((
         crate::config::weight_map(&f.fleet.weights),
         f.fleet.start_on,
@@ -170,8 +170,8 @@ pub fn write_start_on(paths: &crate::config::Paths, on: StartOn) -> anyhow::Resu
 
 /// `text` with `[fleet] start_on` set to `on`.
 fn edit_start_on(text: &str, on: StartOn) -> anyhow::Result<String> {
-    use toml_edit::{DocumentMut, Item, Table};
-    let mut doc: DocumentMut = text.parse()?;
+    use toml_edit::{Item, Table};
+    let mut doc = crate::config::parse_to_edit(text)?;
     doc.as_table_mut()
         .entry("fleet")
         .or_insert_with(|| Item::Table(Table::new()))
@@ -201,7 +201,7 @@ pub fn rename_machine(paths: &crate::config::Paths, old: &str, new: &str) -> any
 /// `text` with `old`'s table under `[fleet.machines]` called `new`; `None` when it has none.
 /// It replaces what a machine that had the name `new` before left there.
 fn edit_rename(text: &str, old: &str, new: &str) -> anyhow::Result<Option<String>> {
-    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let mut doc = crate::config::parse_to_edit(text)?;
     let Some(machines) = doc
         .get_mut("fleet")
         .and_then(|f| f.get_mut("machines"))
@@ -230,6 +230,7 @@ pub(super) fn rewrite(
     let next = edit(&text).with_context(|| format!("editing {}", paths.config.display()))?;
     // The result must still be a valid config.
     toml::from_str::<crate::config::Config>(&next)
+        .map_err(|e| crate::config::unquoted(&next, &e))
         .with_context(|| format!("{} would not parse after the edit", paths.config.display()))?;
     paths.ensure()?;
     crate::fsutil::atomic_write(&paths.config, next.as_bytes(), 0o600)
@@ -242,8 +243,8 @@ pub fn edit_weights(
     project: &str,
     weight: Option<ProjectWeight>,
 ) -> anyhow::Result<String> {
-    use toml_edit::{DocumentMut, Item, Table};
-    let mut doc: DocumentMut = text.parse()?;
+    use toml_edit::{Item, Table};
+    let mut doc = crate::config::parse_to_edit(text)?;
     let root = doc.as_table_mut();
     if !root.contains_key("fleet") {
         let mut t = Table::new();

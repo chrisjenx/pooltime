@@ -101,8 +101,10 @@ Files, under the pooltime home (`~/.pooltime`):
 When a plugin exits, pooltime starts it again after 1 s, then 2, 4, … up to 5 minutes; two
 minutes of running resets the wait. A plugin that can't start because of its configuration (a
 broken manifest, a capability it asks for but wasn't granted, a secret that can't be read, a
-protocol version pooltime doesn't speak) is marked failed and waits until its configuration
-changes.
+protocol version pooltime doesn't speak) is marked failed and waits until its table in
+`config.toml` changes. Fixing `plugin.toml`, the secret's file or the code alone doesn't start it
+again, and a running plugin keeps its old code: give `restart` in its table a new value
+(`restart = 2`, say).
 
 ## Writing a plugin
 
@@ -177,10 +179,10 @@ answer unknown requests with error `-32601`.
 | `log` (notification) | `{level, message}` | |
 | `kv.get` | `{key}` | `{value}` (`null` when unset) |
 | `kv.set` | `{key, value}` (any JSON; key ≤ 256 bytes, value ≤ 1 MiB, 16 MiB in all) | `null` |
-| `kv.delete` | `{key}` | `null` |
+| `kv.delete` | `{key}` | `{deleted}`: whether it was set |
 | `kv.list` | `{prefix?}` | `{keys}` |
 | `secrets.get` | `{name}` | `{value}` |
-| `events.subscribe` | `{events: [type…]}` or `["*"]` | `{sessions, machines}` now |
+| `events.subscribe` | `{events: [type…]}` or `["*"]` | `{sessions, machines}` now; both empty until pooltime has first heard from its session source, whose sessions then come as events |
 | `sessions.list` | | `{sessions}` |
 | `sessions.get` | `{session_id}` | `{session}` |
 | `machines.list` | | `{machines}` |
@@ -197,7 +199,7 @@ answer unknown requests with error `-32601`.
 | `host.push` | | `{enabled, events, devices}`: the fleet pushes `events` (`needs_input`, `finished`) to `devices` devices of any of the owner's views; `enabled: false` without a fleet. A source error when the fleet can't be reached. Counts only, never tokens |
 
 A **session** is the fleet's session: `session_id` (its identity), `machine`, `name`, `state`
-(`working`, `blocked` = waiting on you, `done`, `failed`, `stopped`), `status`, `needs` (what a
+(`working`, `blocked` = waiting on you, `done`, `failed`, `stopped`, `unknown`), `status`, `needs` (what a
 waiting session asks, one line), `detail`, `cwd`, `project` (`owner/repo` for a GitHub checkout),
 `prs`, `created_at`, … New fields may appear.
 
@@ -240,10 +242,11 @@ pooltime sends `{"method":"event","params":{"type":…, "at":…, …}}` for the
 | `-32601` | unknown method |
 | `-32602` | bad params |
 | `-32001` | capability not granted (the message names it) |
-| `-32002` | not found (session, secret, machine) |
+| `-32002` | not found (session, secret, machine); with a fleet, acting on an unknown session gives `-32003` |
 | `-32003` | the fleet or Claude Code failed (the message says why) |
-| `-32004` | key-value limit exceeded |
+| `-32004` | a limit: the key-value store's, more than 64 requests at once, or an answer too long for one line (8 MiB, so `files.read` gives files up to about 6 MB) |
 | `-32005` | protocol version not supported |
+| `-32603` | pooltime itself failed, e.g. on a secret or key-value file it can't read |
 
 ### In Python
 

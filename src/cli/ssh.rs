@@ -235,9 +235,15 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
     if !crate::fleet::server::auth::valid_name(machine) {
         bail!("{machine:?} is not a fleet machine name");
     }
-    let files = match refresh(paths).await {
+    // Spelled as in the config: `ssh` matches a `Host` line's letters exactly.
+    let (files, machine) = match refresh(paths).await {
         Ok((files, r)) => {
-            if !r.machines.iter().any(|(m, _)| m == machine) {
+            let listed = r.machines.iter().map(|(m, _)| m);
+            let Some(listed) = listed
+                .filter(|m| m.eq_ignore_ascii_case(machine))
+                .max_by_key(|m| *m == machine)
+                .cloned()
+            else {
                 let known: Vec<&str> = r.machines.iter().map(|(m, _)| m.as_str()).collect();
                 bail!(
                     "no machine {machine} that takes shells through the fleet server (there {})",
@@ -247,8 +253,8 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
                         format!("are: {}", known.join(", "))
                     }
                 );
-            }
-            files
+            };
+            (files, listed)
         }
         // The server is out of reach now: what was written last still names the machines.
         Err(e) => {
@@ -256,23 +262,28 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
             let Ok(text) = std::fs::read_to_string(&files.config) else {
                 return Err(e);
             };
-            if !last_listed(&text, machine) {
+            let Some(listed) = last_listed(&text, machine) else {
                 bail!(
                     "no machine {machine} in the last machine list, and the fleet server is out \
                      of reach ({e:#})"
                 );
-            }
+            };
             eprintln!("pooltime ssh: using the last machine list ({e:#})");
-            files
+            (files, listed)
         }
     };
-    Ok(exec_ssh(&files.config, &config::alias(machine), command))
+    Ok(exec_ssh(&files.config, &config::alias(&machine), command))
 }
 
-/// Whether the generated config written last has a `Host` entry for `machine` (`host_names`
-/// lowercases, as OpenSSH matches host names regardless of case).
-fn last_listed(text: &str, machine: &str) -> bool {
-    config::host_names(text).contains(&config::alias(&machine.to_ascii_lowercase()))
+/// `machine` as the generated config written last spells it, when it has a `Host` entry there.
+fn last_listed(text: &str, machine: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("Host "))
+        .flat_map(str::split_whitespace)
+        .filter_map(|h| h.strip_suffix(".pooltime"))
+        .filter(|m| m.eq_ignore_ascii_case(machine))
+        .max_by_key(|m| *m == machine)
+        .map(str::to_owned)
 }
 
 /// Run `ssh -F <config> -- <host> [command]` in place of this process (`--`: nothing after it
@@ -321,9 +332,12 @@ mod tests {
     #[test]
     fn the_last_machine_list_matches_names_in_any_case() {
         let text = "# pooltime fleet machines: mini\nHost mini.pooltime\n  HostName mini\n";
-        assert!(last_listed(text, "mini"));
-        assert!(last_listed(text, "Mini"));
-        assert!(last_listed(text, "MINI"));
-        assert!(!last_listed(text, "studio"));
+        assert_eq!(last_listed(text, "mini").as_deref(), Some("mini"));
+        assert_eq!(last_listed(text, "Mini").as_deref(), Some("mini"));
+        assert_eq!(last_listed(text, "MINI").as_deref(), Some("mini"));
+        assert_eq!(last_listed(text, "studio"), None);
+        // `ssh` is given the config's spelling: it matches letters exactly.
+        let text = "Host Studio.pooltime\n";
+        assert_eq!(last_listed(text, "studio").as_deref(), Some("Studio"));
     }
 }

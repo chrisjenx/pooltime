@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -163,6 +166,21 @@ class ModelControlTest {
         rule.onNodeWithTag("effort-option-low").performClick()
         rule.onNodeWithTag(MODEL_SWITCH).performClick()
         assertEquals(listOf<Pair<String?, String?>>("sonnet" to null, "sonnet" to "low"), sent.calls)
+    }
+
+    /** The turn that ended while they chose put everything back. */
+    @Test
+    fun whatIsPickedStaysWhenTheTurnEnds() {
+        val working = ModelControl.Idle(readout(row.copy(state = SessionState.Working), info), enabled = true)
+        var c: ModelControl.Shown by mutableStateOf(working)
+        val sent = Sent()
+        show { Column { ModelSheetContent(c) { m, e -> sent.calls += m to e } } }
+        rule.onNodeWithTag("model-option-sonnet").performClick()
+        rule.onNodeWithTag("effort-option-low").performClick()
+        assertTrue(working != idle)
+        rule.runOnIdle { c = idle }
+        rule.onNodeWithTag(MODEL_SWITCH).assertIsEnabled().performClick()
+        assertEquals(listOf<Pair<String?, String?>>("sonnet" to "low"), sent.calls)
     }
 
     @Test

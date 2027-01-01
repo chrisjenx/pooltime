@@ -16,6 +16,7 @@ mod scripts;
 pub(in crate::fleet::view) mod setup;
 pub(in crate::fleet::view) mod shots;
 mod stands;
+mod web;
 
 use super::*;
 use crate::fleet::proto::{MachineInfo, SessionInfo, SessionState, SessionStatus, Snapshot};

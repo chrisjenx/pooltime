@@ -76,9 +76,9 @@ pub async fn find(paths: &Paths) -> anyhow::Result<Option<Client>> {
         Located::Absent {
             probe: Probe::Free, ..
         } => Ok(None),
-        Located::Absent { addr, probe } => bail!(
-            "{addr} does not answer as a pooltime ({probe:?}); is another server using the port?"
-        ),
+        Located::Absent { addr, probe } => {
+            bail!("no pooltime answers on {addr}: {probe} (see `pooltime doctor`)")
+        }
     }
 }
 
@@ -117,10 +117,9 @@ pub async fn find_managed(paths: &Paths) -> anyhow::Result<Option<Client>> {
             Located::Absent {
                 probe: Probe::Free, ..
             } => Ok(None),
-            Located::Absent { addr, probe } => bail!(
-                "{addr} does not answer as a pooltime ({probe:?}); is another server using the \
-                 port?"
-            ),
+            Located::Absent { addr, probe } => {
+                bail!("no pooltime answers on {addr}: {probe} (see `pooltime doctor`)")
+            }
         };
     };
     if let Located::Daemon(local) = located {
@@ -691,15 +690,9 @@ impl Client {
 
 /// What to say when the host of the remote pool's `url` is a name that doesn't resolve now.
 async fn unresolved(url: &str) -> Option<String> {
+    let host = crate::claude_code::remote::unknown_name(url).await?;
     let u = reqwest::Url::parse(url).ok()?;
-    let host = u.host_str()?.trim_matches(['[', ']']);
     let port = u.port_or_known_default()?;
-    let found = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host, port)),
-    );
-    // No answer in time says nothing about the name.
-    found.await.ok()?.err()?;
     // A certificate names a host, so an https pool can't be set by an address instead. An address
     // that another machine gets later would be sent the key.
     let instead = match u.scheme() {
