@@ -26,7 +26,7 @@ use crate::fleet::server::lists::{asking::Asking, is_ours};
 const AT_MOST: u32 = 3;
 
 /// After a start the machines report one by one: this long a session that is listed nowhere may still come.
-const EARLY: Duration = Duration::from_secs(10 * 60);
+pub(super) const EARLY: Duration = Duration::from_secs(10 * 60);
 
 /// What was told of is kept this long: longer than a question is likely to stand.
 const KEEP: Duration = Duration::from_secs(90 * 86_400);
@@ -242,6 +242,11 @@ impl<'a> Look<'a> {
         }
     }
 
+    /// The sessions whose board was there a moment ago, that their owner was told of.
+    pub fn boards_away(&self) -> &HashSet<String> {
+        &self.boards_away
+    }
+
     /// Whether `k` is known to be settled: answered, done, or its session is gone.
     fn is_over(&self, k: &Key) -> bool {
         match self.sessions.get(k.of.as_str()) {
@@ -321,6 +326,23 @@ impl Alerts {
                 error = %format!("{e:#}"),
                 "an assistant's questions may alert again after a restart: fleet.db"
             ),
+        }
+        out
+    }
+
+    /// The sessions whose owner was told of something they wait for, and when last (Unix milliseconds).
+    pub fn sessions_told(&self) -> HashMap<String, u64> {
+        let all = self.store.as_ref().map(Store::told_at);
+        let all = all.unwrap_or_else(|| Ok(Vec::new()));
+        let mut out = HashMap::new();
+        match all {
+            Ok(all) => {
+                for (k, at) in all.into_iter().filter(|(k, _)| !k.is_listed()) {
+                    let last = out.entry(k.of).or_insert(at);
+                    *last = at.max(*last);
+                }
+            }
+            Err(e) => tracing::warn!("what the phones show from before is not known: {e:#}"),
         }
         out
     }
@@ -562,12 +584,15 @@ impl Store {
     }
 
     fn load(&self) -> anyhow::Result<Vec<Key>> {
-        let mut q = self
-            .conn
-            .prepare("SELECT what FROM push_asks ORDER BY at")?;
-        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
-        let rows = rows.collect::<Result<Vec<_>, _>>()?;
-        let read = |k: String| serde_json::from_str(&k).ok();
+        Ok(self.told_at()?.into_iter().map(|(k, _)| k).collect())
+    }
+
+    /// What was told of and when (Unix milliseconds), the oldest first.
+    fn told_at(&self) -> anyhow::Result<Vec<(Key, u64)>> {
+        let mut q = (self.conn).prepare("SELECT what, at FROM push_asks ORDER BY at")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        let rows = rows.collect::<Result<Vec<(String, u64)>, _>>()?;
+        let read = |(k, at): (String, u64)| Some((serde_json::from_str(&k).ok()?, at));
         Ok(rows.into_iter().filter_map(read).collect())
     }
 

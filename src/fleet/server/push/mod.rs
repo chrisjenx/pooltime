@@ -10,6 +10,7 @@ mod news_store;
 pub mod presence;
 pub mod remind;
 pub mod says;
+mod shown;
 pub mod watch;
 
 #[cfg(test)]
@@ -26,6 +27,7 @@ use self::asks::{Alerts, Item, Look, Pace};
 use self::fcm::{Fcm, Outcome};
 use self::gate::{Held, News, Still};
 use self::remind::{Reminders, Wait};
+use self::shown::{Shades, Shown};
 use self::watch::{Detector, Limiter, Transition};
 use super::auth::FleetAuth;
 pub use super::auth::PushToken;
@@ -124,11 +126,13 @@ impl Push {
     }
 
     /// Keep the news that waits in `db`, and take up what waited there when the server stopped; and
-    /// what assistants' alerts told of. Without pushes of news, forget that.
+    /// what assistants' alerts told of, and what the phones show. Without pushes of news, forget that.
     pub fn keep_in(mut self, db: Option<&std::path::Path>) -> Push {
         let Some(db) = db else { return self };
         if let Some(sender) = self.sender.as_mut() {
-            sender.get_mut().alerts = Alerts::open(Some(db));
+            let sender = sender.get_mut();
+            sender.alerts = Alerts::open(Some(db));
+            sender.dispatcher.shown = Shades::open(db);
         }
         let tells = self.cfg.enabled && self.cfg.events.contains(&PushEvent::NeedsInput);
         let kept = news_store::NewsStore::open(db).and_then(|s| match self.sender.as_mut() {
@@ -687,9 +691,8 @@ pub struct Dispatcher {
     step: Duration,
     /// The last failure logged: the same one again (a configuration error, every send) is not.
     last_failure: Option<String>,
-    /// What each device's shade shows of each session, as far as this server sent it:
-    /// (device token, session) → the kind of the last push that reached it.
-    shown: HashMap<(String, String), Shown>,
+    /// What each device's shade shows of each session: the kind of the last push that reached it.
+    shown: Shades,
     /// Where the text shown is the session's news: when the first since any other push came, and
     /// the last. Until another push takes it away; kept for [`NEWS_FRESH`] after the last.
     news: HashMap<(String, String), (Instant, Instant)>,
@@ -713,34 +716,6 @@ pub struct Dispatcher {
 /// A clear that keeps failing (not a backoff: FCM refused it) is given up after this many tries.
 const CLEAR_TRIES: u32 = 5;
 
-/// The kind of a session's notification on a device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shown {
-    /// Needs input or a reminder of that: removed once the session no longer needs its owner.
-    Waiting,
-    /// A flag alone, or a reminder of one: removed once the session shows no flag, even while its
-    /// machine is offline. It may have replaced a question's, and then stays until that ends too.
-    Flag,
-    /// Finished: removed when the owner comes to a view.
-    Finished,
-    /// What is open at an assistant ([`asks`]): removed once none of that is, wherever its session is.
-    Asks,
-    /// What such a session itself waits for, or a move of it, in that alert's place: removed once both are over.
-    AsksAndWaiting,
-    /// A move: removed only with its session.
-    Other,
-}
-
-impl Shown {
-    fn of(n: &Notice) -> Shown {
-        match n.category {
-            Category::NeedsInput | Category::Reminder => Shown::Waiting,
-            Category::Finished => Shown::Finished,
-            Category::System => Shown::Other,
-        }
-    }
-}
-
 impl Dispatcher {
     pub fn new(fcm: Arc<Fcm>) -> Dispatcher {
         Dispatcher {
@@ -748,7 +723,7 @@ impl Dispatcher {
             until: None,
             step: Duration::ZERO,
             last_failure: None,
-            shown: HashMap::new(),
+            shown: Shades::default(),
             news: HashMap::new(),
             asked: HashSet::new(),
             told: Vec::new(),
@@ -773,7 +748,8 @@ impl Dispatcher {
         let mut out: Vec<(String, String)> = self
             .shown
             .iter()
-            .filter(|((_, id), kind)| {
+            .filter(|(key, kind)| {
+                let id = &key.1;
                 (!known(id) && !matches!(kind, Shown::Asks | Shown::AsksAndWaiting))
                     || match kind {
                         Shown::Asks => !self.standing.contains_key(id.as_str()),
@@ -782,7 +758,11 @@ impl Dispatcher {
                                 && !(known(id) && (waiting(id) || !live(id)))
                         }
                         Shown::Waiting => live(id) && !waiting(id),
-                        Shown::Flag => !flagged(id) && !self.asked.contains(id),
+                        // Of one from before a restart nobody knows whether it took a question's place.
+                        Shown::Flag => {
+                            let asks = self.asked.contains(id);
+                            !flagged(id) && !asks && !(self.shown.is_left(key) && waiting(id))
+                        }
                         Shown::Finished | Shown::Other => false,
                     }
             })
@@ -795,11 +775,12 @@ impl Dispatcher {
     /// [`Dispatcher::stale`] by what `snap` says (`needs` is made of it).
     fn ended(&self, snap: &Snapshot, needs: &Needs<'_>) -> Vec<(String, String)> {
         let live = |id: &str| snap.sessions.iter().any(|s| s.info.session_id == id);
+        let unheard = |id: &str| self.shown.is_unheard(id);
         self.stale(
             |id| needs.owner.contains(id),
             live,
-            |id| live(id) || needs.away.contains(id),
-            |id| needs.flags.contains_key(id) && !needs.early.contains(id),
+            |id| live(id) || needs.away.contains(id) || unheard(id),
+            |id| needs.flags.contains_key(id) && !needs.early.contains(id) || unheard(id),
         )
     }
 
@@ -833,7 +814,7 @@ impl Dispatcher {
     /// The owner came to a view: the "finished" notifications are to go, from each device of
     /// `tokens` (those that take clears) until the clear reaches it.
     fn owe_finished(&mut self, tokens: impl IntoIterator<Item = String>) {
-        self.shown.retain(|_, k| *k != Shown::Finished);
+        self.shown.drop_where(|_, k| k == Shown::Finished);
         self.owed_finished.extend(tokens);
     }
 
@@ -905,7 +886,7 @@ impl Dispatcher {
                 }
             }
             Outcome::Unregistered => {
-                self.shown.retain(|(t, _), _| *t != device.token);
+                self.shown.drop_where(|(t, _), _| *t == device.token);
                 self.news.retain(|(t, _), _| *t != device.token);
                 self.clear_failures.retain(|(t, _), _| *t != device.token);
                 self.owed_finished.remove(&device.token);
@@ -959,7 +940,7 @@ impl Dispatcher {
         if t.flag_alone() {
             let key = (token.to_owned(), t.session_id.clone());
             // In the place of an assistant's alert it goes with that one too.
-            let in_place = self.shown.get(&key) == Some(&Shown::AsksAndWaiting);
+            let in_place = self.shown.get(&key) == Some(Shown::AsksAndWaiting);
             if !in_place {
                 self.shown.insert(key, Shown::Flag);
             }
@@ -1058,15 +1039,9 @@ pub fn spawn(state: &Arc<FleetState>) {
         let mut reminders = Reminders::default();
         // Whether the owner was at a view on the previous tick.
         let mut was_active = false;
-        // The alerts that the server before this one left on the phones go once they are over.
         if let Some(state) = weak.upgrade() {
             if let Some(sender) = state.push.sender.as_ref() {
-                let mut sender = sender.lock().await;
-                let left = sender.alerts.standing();
-                for token in clear_devices(&state.auth) {
-                    let of = |id: &String| ((token.clone(), id.clone()), Shown::Asks);
-                    sender.dispatcher.shown.extend(left.keys().map(of));
-                }
+                take_up(&state, &mut *sender.lock().await);
             }
         }
         loop {
@@ -1106,6 +1081,9 @@ pub fn spawn(state: &Arc<FleetState>) {
                         .map(|o| (o.list.head.id.as_str(), o.items.as_slice()))
                         .collect();
                     alerts.look(&mut look, &at, now);
+                    // Also one that was away already when this server started.
+                    let needs = needs.keep(&snap, look.boards_away());
+                    dispatcher.shown.hear(&snap, now);
                     dispatcher.standing = alerts.standing();
                     for id in alerts.told_of(&look) {
                         detector.told_question(id);
@@ -1318,6 +1296,32 @@ pub fn spawn(state: &Arc<FleetState>) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
+}
+
+/// What the server before this one left on the phones goes once it is over. One that is too old to have
+/// kept that did keep what it told of.
+fn take_up(state: &FleetState, sender: &mut Sender) {
+    let Sender {
+        dispatcher, alerts, ..
+    } = sender;
+    let asks = alerts.standing();
+    let mut left: Vec<(String, Shown)> = (asks.into_keys()).map(|id| (id, Shown::Asks)).collect();
+    if dispatcher.shown.is_first() {
+        let reg = state.registry();
+        let told = alerts.sessions_told().into_iter();
+        // News since took its place, and stays.
+        let up = told.filter(|(id, at)| reg.news_at(id).is_none_or(|news| news / 1000 < *at));
+        left.extend(up.map(|(id, _)| (id, Shown::Waiting)));
+    }
+    if left.is_empty() {
+        return;
+    }
+    for token in clear_devices(&state.auth) {
+        for (id, kind) in &left {
+            let key = (token.clone(), id.clone());
+            dispatcher.shown.left_by_older(key, *kind);
+        }
+    }
 }
 
 /// An assistant with all that is open there.
@@ -1954,7 +1958,12 @@ impl<'a> Needs<'a> {
     }
 
     /// With the sessions `ids` counted as waiting too.
-    fn keep(mut self, snap: &'a Snapshot, ids: &[String]) -> Needs<'a> {
+    fn keep<'b>(
+        mut self,
+        snap: &'a Snapshot,
+        ids: impl IntoIterator<Item = &'b String>,
+    ) -> Needs<'a> {
+        let ids: HashSet<&String> = ids.into_iter().collect();
         let all = snap.sessions.iter().map(|s| &s.info.session_id);
         for id in all.filter(|id| ids.contains(id)) {
             self.owner.insert(id);
@@ -3842,11 +3851,11 @@ mod tests {
             dispatcher.clear_failed("t", Some("s1"));
             dispatcher.clear_failed("t", None);
         }
-        assert_eq!(dispatcher.shown.len(), 1, "retried");
+        assert_eq!(dispatcher.shown.iter().count(), 1, "retried");
         assert!(dispatcher.owed_finished.contains("t"));
         dispatcher.clear_failed("t", Some("s1"));
         dispatcher.clear_failed("t", None);
-        assert!(dispatcher.shown.is_empty());
+        assert_eq!(dispatcher.shown.iter().count(), 0);
         assert!(dispatcher.owed_finished.is_empty());
         assert!(dispatcher.clear_failures.is_empty());
     }
