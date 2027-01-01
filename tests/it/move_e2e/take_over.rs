@@ -21,20 +21,28 @@ const LINE: &str = "Its session was asked how far it is";
 
 /// A model that does nothing before it is let work, and then looks at the list and notes something on it.
 fn model(rig: &Rig) {
+    let readme = rig.mini.repo().join("README.md");
     rig.fake.route("/v1/messages", move |r: &Recorded, _| {
         let body = r.json();
         let stream = body["stream"].as_bool().unwrap_or(false);
         let said = body["messages"].to_string();
-        let mut tools = body["tools"].as_array().into_iter().flatten();
-        if !said.contains(ON) || !tools.any(|t| t["name"] == SET) {
+        let offered = |name: &str| {
+            let mut tools = body["tools"].as_array().into_iter().flatten();
+            tools.any(|t| t["name"] == name)
+        };
+        if !said.contains(ON) || !offered("Read") {
             return answer("ready", stream);
         }
-        let (tool, input) = match said.matches("\"tool_result\"").count() {
-            0 => (SHOW, json!({})),
-            1 => (SET, json!({"request": "R1", "line": LINE})),
-            _ => return answer("ok", stream),
+        let n = said.matches("\"tool_result\"").count();
+        let (tool, input) = match () {
+            // The fleet's server is there a moment after the session.
+            () if !offered(SET) && n < 60 => ("Read", json!({"file_path": readme})),
+            () if !said.contains("You hand work out") => (SHOW, json!({})),
+            () if !said.contains(LINE) => (SET, json!({"request": "R1", "line": LINE})),
+            () => return answer("ok", stream),
         };
-        tool_call(&format!("toolu_{}", &tool[21..]), tool, &input, stream)
+        let wait = std::time::Duration::from_millis(500);
+        tool_call(&format!("toolu_{n}"), tool, &input, stream).delay_headers(wait)
     });
 }
 
@@ -88,6 +96,15 @@ async fn answers(rig: &Rig, list: &str) -> usize {
         n += 1;
     }
     n
+}
+
+async fn held(rig: &Rig, sid: &str) {
+    rig.wait("it to be held", SESSION_WAIT, async |r| {
+        let snap = r.view.snapshot().await?;
+        let its = snap.sessions.iter().find(|s| s.info.session_id == sid)?;
+        its.info.read_only.then_some(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -159,15 +176,21 @@ async fn e2e_a_list_that_was_taken_over_gets_its_assistant_and_goes_back() {
         assert!(!tools.contains("\"name\":\"Bash\""), "before it was let");
     }
 
+    // Off, and another goes on with the list.
+    says_yes(run(&rig, &dir, "--off"), "Its assistant is off.").await;
+    let (_, l) = ask(&rig, "GET", &list, json!({})).await;
+    assert_eq!(l["about"]["running"], "off");
+    assert!(l["requests"]["R1"].to_string().contains(LINE), "{l}");
+    held(&rig, &sid).await;
+    says_yes(run(&rig, &dir, "--start"), "is on.").await;
+    let (_, l) = ask(&rig, "GET", &list, json!({})).await;
+    let other = l["about"]["assistant"].as_str().unwrap().to_owned();
+    assert_ne!(other, sid);
+
     // And back: it is held, the list is gone, and the files are as they were.
     says_yes(run(&rig, &dir, "--back"), "Deleted.").await;
     let (_, all) = ask(&rig, "GET", "", json!({})).await;
     assert_eq!(all["lists"], json!([]));
-    rig.wait("it to be held", SESSION_WAIT, async |r| {
-        let snap = r.view.snapshot().await?;
-        let its = snap.sessions.iter().find(|s| s.info.session_id == sid)?;
-        its.info.read_only.then_some(())
-    })
-    .await;
+    held(&rig, &other).await;
     assert_eq!(all_of(&dir), was);
 }

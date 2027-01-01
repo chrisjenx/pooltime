@@ -945,3 +945,51 @@ async fn nothing_else_starts_without_a_page() {
     );
     assert!(after.get("setup").is_none(), "{after}");
 }
+
+/// Turned off, a list that files were taken over into stays, also where a set-up made it; and one that was
+/// emptied since is no such list any more.
+#[tokio::test]
+async fn what_was_taken_over_is_not_deleted_and_an_empty_list_is_not_taken_over() {
+    let rig = Rig::new().await;
+    let (made, _) = rig.started().await;
+    let (id, areas) = rig.taken_over().await;
+    assert_eq!(made, id);
+    let (status, v) = rig.turn(&id, "off").await;
+    assert_eq!((status, &v["dropped"]), (200, &json!(true)));
+    assert_eq!(rig.list(&id).await["requests"]["R1"]["title"], "Paint");
+
+    let (status, v) = rig.begin(json!({"keep": false})).await;
+    assert_eq!(status, 200, "{v}");
+    let list = rig.list(&id).await;
+    assert!(list.get("taken_over").is_none(), "{list}");
+    let (status, _) = rig.begin(json!({"taken_over": areas, "again": true})).await;
+    assert_eq!(status, 400);
+}
+
+/// What its owner did while one started that then failed stays.
+#[tokio::test]
+async fn a_start_that_fails_undoes_nothing_else() {
+    let rig = Rig::new().await;
+    let (id, areas) = rig.taken_over().await;
+    {
+        let mut m = rig.mini.lock().unwrap();
+        (m.fails, m.takes) = (Some("no room"), Duration::from_millis(300));
+    }
+    let said = async {
+        for _ in 0..1000 {
+            if rig.list(&id).await["setup"]["state"] == "reading" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let body = json!({"text": "And the door", "send_id": "one"});
+        let at = format!("/lists/{id}/messages");
+        assert_eq!(rig.view("POST", &at, body).await.0, 200);
+    };
+    let (started, ()) = tokio::join!(rig.begin(json!({"taken_over": areas})), said);
+    assert_eq!(started.0, 502);
+    let list = rig.list(&id).await;
+    assert_eq!(list["about"]["running"], "setting_up");
+    assert!(list.get("setup").is_none());
+    assert!(list["messages"].to_string().contains("And the door"));
+}

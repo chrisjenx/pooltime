@@ -178,7 +178,7 @@ async fn start(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<
     }
     let rules = list["rules"].as_object().into_iter().flatten();
     let rules = rules.filter(|(_, r)| r["ended_at"].is_null()).count();
-    println!("  and {rules} rules on the list's page.\n");
+    println!("Rules on the list's page that it goes by: {rules}.\n");
     if dry_run {
         println!("Nothing was changed (--dry-run).");
         return Ok(0);
@@ -190,7 +190,14 @@ async fn start(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<
         "profile": list["profile"], "project": list["project"], "title": list["about"]["title"],
         "again": failed, "taken_over": list["areas"],
     });
-    let done = client.assistant_start(body).await?;
+    let done = client.assistant_start(body).await.map_err(|e| {
+        let refused = e.downcast_ref::<Refused>().is_some();
+        let e = plain(e);
+        match refused {
+            true => e,
+            false => e.context("no answer came, so it may still start: --off switches it off"),
+        }
+    })?;
     println!(
         "Started on {}. To switch it off: this command with --off.",
         line(done["machine"].as_str().unwrap_or_default(), 100)
@@ -205,17 +212,28 @@ async fn start(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<
     Ok(0)
 }
 
-/// Switch the list's assistant off, as the owner said.
-async fn turn_off(client: &Client, id: &str) -> anyhow::Result<()> {
-    if let Some(why) = client.assistant_off(id).await? {
-        anyhow::bail!(
-            "its assistant is off, and the fleet server refuses it everything, but its machine hasn't stopped \
-             it yet: {}. pooltime tries again by itself",
+/// Switch the assistant of `list` off, as the owner said, and say what is still to come.
+async fn turn_off(client: &Client, id: &str, list: &Value) -> anyhow::Result<()> {
+    let waits = client.assistant_off(id).await.map_err(plain)?;
+    if !list["setup"].is_object() {
+        println!(
+            "Its assistant is off. Its session was named by hand and keeps its own tools: end it yourself."
+        );
+    } else if let Some(why) = waits {
+        println!(
+            "Its assistant is off: the fleet server refuses it everything. Its machine has not confirmed that \
+             it can only read: {}.",
             line(&why, 300)
         );
+    } else {
+        println!("Its assistant is off.");
     }
-    println!("Its assistant is off.");
     Ok(())
+}
+
+/// What a machine says can't move the cursor or hide anything.
+fn plain(e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(line(&format!("{e:#}"), 600))
 }
 
 async fn off(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i32> {
@@ -232,7 +250,7 @@ async fn off(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i3
     if !agreed("Switch it off? The list and the sessions it started stay.").await? {
         return Ok(1);
     }
-    turn_off(client, &id).await?;
+    turn_off(client, &id, &list).await?;
     Ok(0)
 }
 
@@ -267,9 +285,11 @@ async fn back(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i
         return Ok(1);
     }
     if on {
-        turn_off(client, &id).await?;
+        turn_off(client, &id, &list).await?;
     }
-    client.list_delete(&id).await?;
+    // Refused as long as its machine may still let it work.
+    let gone = client.list_delete(&id).await.map_err(plain);
+    gone.context("the list was not deleted: run this again later")?;
     println!("Deleted. The files are as they were: their assistant can go on with them.");
     Ok(0)
 }

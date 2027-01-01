@@ -926,13 +926,14 @@ impl Client {
             .await
     }
 
-    /// `POST /assistants`: start an assistant; its machine may clone the project first.
+    /// `POST /assistants`: start an assistant; its machine may clone the project first, and then has to let
+    /// it work.
     pub async fn assistant_start(&self, body: Value) -> anyhow::Result<Value> {
         self.write_within(
             reqwest::Method::POST,
             "/assistants",
             Some(body),
-            DISPATCH_TIMEOUT,
+            DISPATCH_TIMEOUT + 2 * COMMAND_TIMEOUT,
         )
         .await
     }

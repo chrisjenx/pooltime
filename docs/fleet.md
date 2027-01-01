@@ -3477,7 +3477,7 @@ Under how work gets done stands what of it pooltime checks on GitHub; for all ot
 
 - **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
   on with its conversation.
-- **Turned off before your yes**, its session goes, and the list too if it was made for it.
+- **Turned off before your yes**, its session goes, and the list too if it was made for it and no files were [taken over](#taking-over-a-try-outs-list) into it since.
 - **Turned off later**, it is held as when paused, for good. The list and the sessions it started stay, and those are yours. Setting one up
   again takes `keep`: `true` goes on with the list and the levels you had, `false` starts an empty one.
 

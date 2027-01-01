@@ -546,7 +546,12 @@ pub(super) struct Start {
 /// What becomes of the list when the session doesn't start.
 enum Undo {
     Delete,
-    Restore(Box<(Head, Whole)>),
+    /// All of it, where the set-up began an empty one in its place; else only what it changed, since the
+    /// owner may have used the list meanwhile.
+    Restore {
+        was: Box<(Head, Whole)>,
+        all: bool,
+    },
 }
 
 const NOT_TAKEN: &str = "this project has no list that was taken over";
@@ -686,7 +691,11 @@ async fn begin(
             Ok(old)
         });
         let (old, _) = begun?;
-        Ok((head.id, Undo::Restore(Box::new(was)), old))
+        let undo = Undo::Restore {
+            all: was.1.about.running == Running::Off && keep == Some(false),
+            was: Box::new(was),
+        };
+        Ok((head.id, undo, old))
     })
     .await?;
     if let Some(old) = old {
@@ -702,7 +711,7 @@ async fn begin(
                     true => l.delete(&gone),
                     false => Ok(()),
                 },
-                Undo::Restore(was) => l
+                Undo::Restore { was, all } => l
                     .change(
                         &gone,
                         (&who, "a set-up did not start"),
@@ -714,7 +723,13 @@ async fn begin(
                             let (old, whole) = *was;
                             // Its session is gone: only starting again helps.
                             head.machine = old.machine;
-                            *list = whole;
+                            if all {
+                                *list = whole;
+                                return Ok(());
+                            }
+                            list.about.running = whole.about.running;
+                            list.about.assistant = whole.about.assistant;
+                            list.about.setup = whole.about.setup;
                             Ok(())
                         },
                     )
@@ -730,8 +745,9 @@ async fn begin(
     let shown = req.taken_over.as_ref();
     let digest = shown.map(|v| crate::release::sha256_hex(v.to_string().as_bytes()));
     let works = digest.is_some();
+    let emptied = matches!(undo, Undo::Restore { all: true, .. });
     let named = with(state, move |l| {
-        l.change(
+        let done = l.change(
             &its,
             (&who, "started its assistant"),
             now_ms(),
@@ -749,7 +765,12 @@ async fn begin(
                     None => Ok(()),
                 }
             },
-        )
+        )?;
+        if emptied {
+            // Nothing of the files is on it any more.
+            l.forget_taken(&its)?;
+        }
+        Ok(done)
     });
     let rev = match named.await {
         Ok(((), rev)) => rev,
@@ -965,7 +986,9 @@ pub(super) async fn drop_unapproved(
                 None => return Ok(None),
             }
         };
-        if made {
+        // What was taken over into it since stays.
+        let holds = |w: &Whole| !(w.requests.is_empty() && w.messages.is_empty());
+        if made && !(l.taken_from(&list)?.is_some() && holds(&l.read(&list)?.1)) {
             l.delete(&list)?;
         }
         Ok(Some(session))
