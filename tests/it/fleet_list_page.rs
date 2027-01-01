@@ -14,7 +14,7 @@ use super::fleet_server::{machine, start_in, Fleet};
 use super::view_ends::View;
 
 /// What tool `name` of the list says to the assistant, session `a1` of the machine with `token`.
-pub(super) async fn tool(f: &Fleet, token: &str, name: &str, args: Value) -> String {
+pub(crate) async fn tool(f: &Fleet, token: &str, name: &str, args: Value) -> String {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": name, "arguments": args}});
     let got: Value = f
@@ -248,7 +248,7 @@ async fn what_other_sessions_wait_for_is_answered_on_the_page() {
 }
 
 /// `mini` with the assistant's session on it.
-pub(super) fn the_assistants_machine() -> MachineReport {
+pub(crate) fn the_assistants_machine() -> MachineReport {
     let mut report = machine("mini", &["shop"], 0);
     report.profiles = vec![ProfileInfo {
         id: "claude".into(),
@@ -266,7 +266,7 @@ pub(super) fn the_assistants_machine() -> MachineReport {
 }
 
 /// The list of that assistant, made by the view with token `v`: its path.
-pub(super) async fn a_list(f: &Fleet, v: &str) -> String {
+pub(crate) async fn a_list(f: &Fleet, v: &str) -> String {
     let lists = "/fleet/v1/lists";
     let new = json!({"profile": "claude", "project": "acme/shop", "title": "shop"});
     let made = f.req("POST", lists, Some(v), Some(new)).await;

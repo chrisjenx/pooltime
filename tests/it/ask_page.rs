@@ -11,6 +11,7 @@ use pooltime::fleet::server::Settings;
 use serde_json::{json, Value};
 
 use super::dialog_hook::{printed, Home, SID};
+use super::fleet_list_page::{a_list, the_assistants_machine, tool};
 use super::fleet_server::{start_in, Fleet};
 use super::view_ends::View;
 use crate::support::{eventually, until};
@@ -98,6 +99,77 @@ impl Page {
     }
 }
 
+/// The file that the view opened in the browser.
+async fn opens(view: &mut View, opened: &Path) -> PathBuf {
+    let (long, often) = (Duration::from_secs(60), Duration::from_millis(100));
+    until("the page", long, often, async || {
+        view.read();
+        let file = std::fs::read_to_string(opened).ok()?;
+        let file = file.strip_prefix("file://")?;
+        (!file.is_empty()).then(|| PathBuf::from(file))
+    })
+    .await
+}
+
+/// A list's question with its page open in the view: answered in the browser it has the answer there, without
+/// a key and before the assistant has read it; and changed there, it has that in the browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_shows_in_the_open_view_and_one_from_there_in_the_browser() {
+    let f = fleet().await;
+    let m = f.join(Role::Machine, "mini").await;
+    f.report(&m, &the_assistants_machine()).await;
+    let owner = f.join(Role::View, "owner").await;
+    a_list(&f, &owner).await;
+    let ask = json!({"text": "Show the old price?", "kind": "look", "areas": {},
+        "options": [{"label": "Yes", "text": "small"}, {"label": "Only in the sale"}]});
+    tool(&f, &m, "list_ask", ask).await;
+    let (mut view, opened) = view(&f).await;
+    view.shows("Shop: assistant").await;
+    let (long, often) = (Duration::from_secs(60), Duration::from_millis(100));
+    until("its page", long, Duration::from_secs(2), async || {
+        view.read();
+        let there = view.screen.screen().contents().contains("1 to answer");
+        if !there {
+            view.keys(b"\r");
+        }
+        there.then_some(())
+    })
+    .await;
+    view.keys(b"\x10");
+    let page = Page::read(&opens(&mut view, &opened).await);
+    let now = page.call("null", "now", "{}").await.1;
+    let answer = |n: u8| {
+        let given = json!({"version": now["ask"]["version"], "answers": [{"picked": [n]}]});
+        given.to_string()
+    };
+    until("it to be taken", long, often, async || {
+        let (_, got) = page.call("null", "answer", answer(2)).await;
+        (got["state"] == "sent").then_some(())
+    })
+    .await;
+    view.shows("✓ Show the old price?  Only in the sale").await;
+    view.shows("waits for the assistant").await;
+    assert!(!view.screen.screen().contents().contains("1 Yes"));
+
+    // Now the other way round.
+    view.keys(b"\r");
+    view.shows("1 Yes").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    view.keys(b"1");
+    view.shows("enter to answer: Yes").await;
+    view.keys(b"\r");
+    until("the browser to have it", long, often, async || {
+        view.read();
+        let (_, now) = page.call("null", "now", "{}").await;
+        (now == json!({"state": "there", "said": "Yes", "ask": now["ask"]})
+            || now["ask"]["answer"]["text"] == "Yes")
+            .then_some(())
+    })
+    .await;
+    let (status, why) = page.call("null", "answer", answer(2)).await;
+    assert_eq!(status, 409, "{why}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_question_answered_in_the_browser_reaches_its_session_with_the_pasted_picture() {
     let f = fleet().await;
@@ -123,13 +195,7 @@ async fn a_question_answered_in_the_browser_reaches_its_session_with_the_pasted_
     view.shows("cards").await;
     view.keys(b"\x10");
     let (long, often) = (Duration::from_secs(60), Duration::from_millis(100));
-    let file = until("the page", long, often, async || {
-        view.read();
-        let file = std::fs::read_to_string(&opened).ok()?;
-        let file = file.strip_prefix("file://")?;
-        (!file.is_empty()).then(|| PathBuf::from(file))
-    })
-    .await;
+    let file = opens(&mut view, &opened).await;
     let page = Page::read(&file);
 
     // Another web page has the key and still gets nothing.
@@ -149,9 +215,15 @@ async fn a_question_answered_in_the_browser_reaches_its_session_with_the_pasted_
         {"picked": [1], "words": "but in this green", "pictures": [picture["id"]]}]});
     let (status, _) = (page.call("https://shop.example", "answer", given.to_string())).await;
     assert_eq!(status, 403);
-    let (status, held) = page.call("null", "answer", given.to_string()).await;
-    assert_eq!((status, &held["state"]), (200, &json!("held")), "{held}");
-
+    let owner = async {
+        // Refused for the first moment that the page is up.
+        let (status, sent) = until("it to be taken", long, often, async || {
+            let got = page.call("null", "answer", given.to_string()).await;
+            (got.1 != "Not sent yet. Press Send again.").then_some(got)
+        })
+        .await;
+        assert_eq!((status, &sent["state"]), (200, &json!("sent")), "{sent}");
+    };
     let session = async {
         let out: Value = serde_json::from_str(&printed(hook).await).unwrap();
         let answers = &out["hookSpecificOutput"]["decision"]["updatedInput"]["answers"];
@@ -162,16 +234,12 @@ async fn a_question_answered_in_the_browser_reaches_its_session_with_the_pasted_
             .unwrap()
             .to_owned()
     };
-    let owner = until("it to be there", long, often, async || {
-        view.read();
-        let (_, now) = page.call("null", "now", "{}").await;
-        (now["state"] == "sent").then_some(())
-    });
     let (said, ()) = tokio::join!(session, owner);
     assert!(said.starts_with("Yes — but in this green\n"), "{said}");
     let (_, name) = said.split_once("[Image #1: ").unwrap();
     let there = home.root.join(name.trim_end().trim_end_matches(']'));
     assert_eq!(std::fs::read(&there).unwrap(), PNG, "{said}");
+    view.shows("cards has your answer").await;
 
     // It is over: the same answer again goes nowhere.
     let (status, again) = page.call("null", "answer", given.to_string()).await;

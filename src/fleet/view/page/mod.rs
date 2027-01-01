@@ -20,6 +20,7 @@ mod script;
 mod setup;
 #[cfg(test)]
 pub(super) mod tests;
+mod web;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -44,6 +45,7 @@ pub use data::{heads, Head, NotRead, Read, Waits};
 pub(super) use draw::{layout, paint, Layout};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use setup::Ask as SetupAsk;
+pub(super) use web::{FromWeb, Here};
 
 /// How often the lists are asked for while one is open, and while none is.
 const EVERY: Duration = Duration::from_millis(1500);
@@ -337,6 +339,8 @@ pub struct Lists {
     just: HashMap<String, (Instant, Option<String>)>,
     /// The answers to prompts on their way, by the prompt's id.
     prompts: HashMap<String, Pressed>,
+    /// Those of `held` that come from a page in the browser, by the answer's id: list and question.
+    web: HashMap<String, (String, Key)>,
 }
 
 /// An answer to a permission prompt on its way.
@@ -1375,7 +1379,9 @@ impl App {
     pub(super) fn answers_unsent(&self) -> Vec<String> {
         let gone = |h: &&Held| !matches!(h.state, HeldState::Sent(_));
         let mut out = Vec::new();
-        match self.lists.held.iter().filter(gone).count() {
+        // Of those from a page in the browser that says it itself.
+        let all = self.lists.held.iter().filter(gone).count();
+        match all.saturating_sub(self.lists.web.len()) {
             0 => {}
             1 => out
                 .push("An answer on your assistant's list may not have arrived: look at it again."),

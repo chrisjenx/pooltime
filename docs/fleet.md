@@ -3670,8 +3670,11 @@ off, as does the line on top. `Esc` or `←` leads back to the list, where you w
 open question of [a list's page](#the-page-of-a-list). There you see its pictures, pick an option or write, paste a screenshot with `Cmd+V` (`Ctrl+V` on
 Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The session that asked gets your words, and your pictures in its folder.
 
-- The answer waits 5 seconds with **Take back**, then goes the way one from the terminal does: into the very dialog you saw or nowhere,
+- The answer goes at once, the way one from the terminal does: into the very dialog you saw or nowhere,
   to the list, or as a message to the board's session. Where a board's `covers` names the dialog of a session in its profile, it goes straight into that dialog.
+  The page says who has it once they do. While it can't be handed over the page says so, tries again and offers **Take back**.
+- `pooltime view` shows your answer from the press on. And what you answer there or on the phone shows on the page, which takes no other answer then.
+- An answer to a list's question can be changed until the assistant has read it, with **Change it**, and the page says which answer that replaces. One to a session's own question can't: the session goes on with it.
 - An option with words or pictures added goes as words that begin with the option: "Yes, but ..." is never a plain yes.
 - 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
 - A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.

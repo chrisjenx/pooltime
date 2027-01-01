@@ -393,7 +393,7 @@ fn asks_first(s: &FleetSession, first: &str) -> bool {
 
 impl Lists {
     /// What session waited for at `key` is answered; `asks`: the dialog it was.
-    fn answered(&mut self, key: &Key, asks: Option<&Asks>, now: Instant) {
+    pub(super) fn answered(&mut self, key: &Key, asks: Option<&Asks>, now: Instant) {
         self.just
             .retain(|_, (at, _)| within(Some(*at), now, SETTLES));
         if let Some(s) = key.session() {

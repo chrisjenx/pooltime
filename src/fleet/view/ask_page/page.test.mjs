@@ -62,7 +62,7 @@ const png = { type: 'image/png', size: 9, name: 'a.png' };
 
 const tests = {
   async 'only a real press sends, and none that came too soon'() {
-    const p = await open({ now: () => asks('v1', 'Build it?'), answer: () => ({ state: 'held', left: 5 }) });
+    const p = await open({ now: () => asks('v1', 'Build it?'), answer: () => ({ state: 'sent', last: true }) });
     p.pick(0);
     await p.send();
     assert.equal(p.sent().length, 0, 'within the first moment');
@@ -74,11 +74,14 @@ const tests = {
   },
   async 'a press is for the question that was there, also if another comes while its picture is on its way'() {
     let now = asks('v1', 'Keep the shop?'), arrive;
-    const p = await open({ now: () => now, picture: () => new Promise(d => (arrive = d)), drop: () => ({}), answer: () => ({ state: 'held', left: 5 }) });
+    const p = await open({ now: () => now, picture: () => new Promise(d => (arrive = d)), drop: () => ({}), answer: () => ({ state: 'sent', last: true }) });
     p.pick(0);
     await p.paste([png]);
     p.wait(2000);
     await p.send();
+    assert.match(p.main.textContent, /Sending …/);
+    await p.poll();
+    assert.match(p.main.textContent, /Sending …/, 'the view has not heard of the press yet');
     now = asks('v2', 'Delete the shop?');
     await p.poll();
     arrive({ id: 'p1' });
@@ -126,20 +129,100 @@ const tests = {
     await p.press(p.main.querySelector('.added').querySelector('button'));
     assert.deepEqual(p.calls.at(-1), ['drop', { id: 'p1' }]);
   },
-  async 'a picture taken out while it is on its way goes nowhere'() {
-    let arrive;
-    const p = await open({ now: () => asks('v1', 'Build it?'), picture: () => new Promise(d => (arrive = d)), drop: () => ({}), answer: () => ({ state: 'held', left: 5 }) });
-    p.pick(0);
-    await p.paste([png], ['Files']);
+  async 'it says sent as soon as the view does, and asks no more'() {
+    let done, now = asks('v1', 'Build it?');
+    const p = await open({ now: () => now, answer: () => new Promise(d => (done = d)) });
+    p.pick(1);
     p.wait(2000);
     await p.send();
-    await p.press(p.main.querySelector('.added').querySelector('button'));
-    arrive({ id: 'p1' });
+    assert.match(p.main.textContent, /Sending ….*No/s);
+    done((now = { state: 'sent', last: true }));
     await settle();
-    assert.deepEqual([p.sent(), p.calls.at(-1)], [[], ['drop', { id: 'p1' }]]);
-    assert.match(p.main.textContent, /Press Send again/);
+    assert.match(p.main.textContent, /✓ Shop: cards has your answer.*No/s);
+    assert.ok(!/Sending|Not sent|Change it/.test(p.main.textContent), p.main.textContent);
+    await p.poll();
+    const calls = p.calls.length;
+    await p.poll();
+    assert.equal(p.calls.length, calls);
+  },
+  async 'an answer that is refused, or whose picture is, can be sent again as it was'() {
+    const no = { status: 400, why: 'Not sent: try again.' };
+    for (const fails of ['answer', 'picture']) {
+      const view = { now: () => asks('v1', 'Build it?'), drop: () => ({}), picture: () => ({ id: 'p1' }), answer: () => ({ state: 'sent', last: true }) };
+      const works = view[fails];
+      view[fails] = () => no;
+      const p = await open(view);
+      p.pick(1);
+      await p.paste([png]);
+      p.wait(2000);
+      await p.send();
+      assert.match(p.main.textContent, /Not sent: try again\./);
+      view[fails] = works;
+      p.wait(2000);
+      await p.send();
+      assert.deepEqual(p.sent().at(-1).answers, [{ picked: [2], words: '', pictures: ['p1'] }]);
+      assert.match(p.main.textContent, /has your answer/);
+    }
+  },
+  async 'an answer that nobody read can be changed, and says which one that is'() {
+    const answer = (picked, text) => ({ answer: { picked, text } });
+    let now = asks('v1', 'Build it?');
+    const p = await open({ now: () => now, answer: () => ({ state: 'sent' }) });
+    p.pick(0);
+    p.wait(2000);
     await p.send();
-    assert.deepEqual(p.sent()[0].answers[0].pictures, []);
+    now = asks('v2', 'Build it?', answer(1, 'Yes'));
+    await p.poll();
+    const button = text => p.main.querySelectorAll('button').find(b => b.textContent === text);
+    assert.match(p.main.textContent, /has your answer.*Change it.*Yes/s);
+    await p.press(button('Change it'));
+    assert.match(p.main.textContent, /This changes your answer “Yes”/);
+    await p.press(button('Keep it'));
+    assert.equal(p.main.querySelector('.send'), null);
+    await p.press(button('Change it'));
+    await p.send();
+    assert.equal(p.sent().length, 1, 'a second press that came too soon');
+    // Meanwhile it is changed elsewhere: the press would replace another answer than the one that was shown.
+    now = asks('v3', 'Build it?', answer(null, 'Later\n[Image #1: .pooltime-uploads/answer-1.png]'));
+    await p.poll();
+    assert.match(p.main.textContent, /This changes your answer “Later”.*The question changed: look at it again/s);
+    now = { state: 'answered', read: true, last: true };
+    await p.poll();
+    assert.match(p.main.textContent, /has read your answer.*Later.*with a picture/s);
+    assert.ok(!button('Change it') && !button('Send'));
+  },
+  async 'an answer given in the terminal is shown, and what was written here stays'() {
+    let now = asks('v1', 'Build it?');
+    const p = await open({ now: () => now });
+    p.main.querySelector('textarea').value = 'but later';
+    p.main.querySelector('textarea').on.input[0]();
+    now = { state: 'there', said: 'No' };
+    await p.poll();
+    assert.match(p.main.textContent, /You answered it in pooltime view.*No.*Not sent:.*but later/s);
+    assert.equal(p.main.querySelector('.send'), null);
+    // Taken back there.
+    now = { state: 'open' };
+    await p.poll();
+    assert.equal(p.main.querySelector('textarea').value, 'but later');
+  },
+  async 'without the view it says what is known of the answer'() {
+    const gone = () => { throw new TypeError('Failed to fetch'); };
+    for (const [view, says] of [
+      [{}, /can no longer send.*Not sent:/s],
+      [{ answer: gone }, /may not have arrived/],
+      [{ answer: () => ({ state: 'sending' }) }, /may not have arrived/],
+      [{ answer: () => ({ state: 'sent' }) }, /has your answer/],
+    ]) {
+      const all = { now: () => asks('v1', 'Build it?'), ...view };
+      const p = await open(all);
+      p.pick(0);
+      p.wait(2000);
+      if (view.answer) await p.send();
+      all.now = gone;
+      await p.poll();
+      assert.match(p.main.textContent, says);
+      if (view.answer) assert.ok(!/Not sent/.test(p.main.textContent));
+    }
   },
   async 'no text takes long'() {
     const p = await open({ now: () => asks('v1', '?', { wrote: '`'.repeat(40000) + '['.repeat(40000) + '[a]('.repeat(9000) }) });
