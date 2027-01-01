@@ -830,7 +830,7 @@ fn fill_merged_pr(wt: &mut Worktree, prs: &dyn prs::PrLookup) {
         return;
     }
     if let Some(n) = prs
-        .merged(&wt.repo_path, branch)
+        .merged(&wt.repo_path, branch, head)
         .and_then(|list| prs::merged_at_head(&list, head))
     {
         wt.merged_pr = Some(n);
@@ -3556,7 +3556,7 @@ mod tests {
     struct FakePrs(HashMap<String, Vec<prs::MergedPr>>);
 
     impl prs::PrLookup for FakePrs {
-        fn merged(&self, _: &Path, branch: &str) -> Option<Vec<prs::MergedPr>> {
+        fn merged(&self, _: &Path, branch: &str, _: &str) -> Option<Vec<prs::MergedPr>> {
             Some(self.0.get(branch).cloned().unwrap_or_default())
         }
     }
@@ -4778,7 +4778,7 @@ mod tests {
         #[derive(Default)]
         struct Turns(std::sync::Mutex<(usize, HashMap<String, std::time::Instant>)>);
         impl prs::PrLookup for Turns {
-            fn merged(&self, _: &Path, branch: &str) -> Option<Vec<prs::MergedPr>> {
+            fn merged(&self, _: &Path, branch: &str, _: &str) -> Option<Vec<prs::MergedPr>> {
                 let mut t = self.0.lock().unwrap();
                 t.0 = t.0.checked_sub(1)?;
                 t.1.insert(branch.into(), std::time::Instant::now());

@@ -586,17 +586,25 @@ fn status(wt: &Path) -> Option<String> {
     )
 }
 
+/// A name as [`status`] lists it. git puts one with a space in quotes as it is. `None` for one with
+/// unusual characters, which it writes in another way: what that is, nobody is to guess.
+fn plain(name: &str) -> Option<&str> {
+    match name.strip_prefix('"') {
+        Some(quoted) => quoted.strip_suffix('"').filter(|n| !n.contains('\\')),
+        None => Some(name),
+    }
+}
+
 /// Whether [`status`] lists a change or an untracked file that is no [`leftover`]. `main` is the
 /// main checkout.
 fn uncommitted(wt: &Path, main: &Path, status: &str, budget: &mut Budget) -> bool {
     let mut lines = status.lines().filter(|l| !l.trim().is_empty());
-    lines.any(|l| match l.strip_prefix("?? ") {
-        // A quoted name (unusual characters): don't guess what it is.
-        Some(rel) if !rel.starts_with('"') => {
+    lines.any(|l| match l.strip_prefix("?? ").and_then(plain) {
+        Some(rel) => {
             let path = wt.join(rel.trim_end_matches('/'));
             !leftover::only_leftovers(wt, main, &path, budget)
         }
-        _ => !l.starts_with("!! "),
+        None => !l.starts_with("!! "),
     })
 }
 
@@ -604,6 +612,7 @@ fn uncommitted(wt: &Path, main: &Path, status: &str, budget: &mut Budget) -> boo
 /// settings, `local.properties`, which removal would lose, unless the main checkout has the same.
 fn local_files<'a>(wt: &'a Path, main: &'a Path, status: &'a str) -> impl Iterator<Item = &'a str> {
     let ignored = status.lines().filter_map(|l| l.strip_prefix("!! "));
+    let ignored = ignored.map(|name| plain(name).unwrap_or(name));
     ignored.filter(move |p| is_own_file(wt, main, &wt.join(p)))
 }
 
@@ -757,10 +766,9 @@ fn ignored_dirs_hold_local(
         let Some(rel) = line.strip_prefix("!! ") else {
             continue;
         };
-        // A quoted name (unusual characters): don't guess what it is.
-        if rel.starts_with('"') {
+        let Some(rel) = plain(rel) else {
             return Some(IGNORED_UNSEARCHABLE);
-        }
+        };
         if !rel.ends_with('/') {
             continue;
         }
@@ -1684,6 +1692,32 @@ pub(crate) mod tests {
         // A folder that can't be read, a quoted name or a vanished folder: kept.
         assert_eq!(search("!! gone/\n"), Some(IGNORED_UNSEARCHABLE));
         assert_eq!(search("!! \"we\\tird/\"\n"), Some(IGNORED_UNSEARCHABLE));
+    }
+
+    /// git puts a name with a space in quotes, which says nothing against it.
+    #[test]
+    fn a_space_in_an_ignored_name_keeps_no_worktree_but_a_local_file_there_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap();
+        g(&wt, &["init", "-q"]);
+        std::fs::write(wt.join(".git/info/exclude"), "build/\n*.png\n.env\n").unwrap();
+        let build = wt.join("My App/build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("a.o"), "x").unwrap();
+        std::fs::write(wt.join("home screen.png"), "x").unwrap();
+        let why = || {
+            let now = status(&wt).unwrap();
+            assert!(now.contains("\"home screen.png\""), "{now}");
+            let local = kept_for(&wt, &now);
+            let held = ignored_dirs_hold_local(&wt, &wt, &now, Budget::default());
+            (local, held)
+        };
+        assert_eq!(why(), (false, None));
+        std::fs::write(build.join(".env"), "KEY=abc").unwrap();
+        assert_eq!(why(), (false, Some(IGNORED_HOLDS)));
+        std::fs::remove_file(build.join(".env")).unwrap();
+        std::fs::write(wt.join("My App/.env"), "KEY=abc").unwrap();
+        assert_eq!(why(), (true, None));
     }
 
     #[test]

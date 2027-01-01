@@ -3163,9 +3163,10 @@ async fn resource_loop(
         // Session events (a merged PR settled, a stop, a removal): their worktrees now.
         let evs = lock(tracker).take_events();
         if !evs.is_empty() && cfg.cleanup.enabled {
-            // They come once: not without `gh` because the last pass used up its calls.
+            // They come once: not without `gh` because the last pass used up its calls, or had
+            // asked right before the merge.
             if let Some(g) = &gh {
-                g.new_pass();
+                g.new_events();
             }
             let policy = lock(tracker).policy(&cfg.cleanup);
             let pass =
