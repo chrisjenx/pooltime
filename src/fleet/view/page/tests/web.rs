@@ -281,3 +281,23 @@ fn the_browser_hears_what_was_answered_here() {
     p.app.set_snapshot(f);
     assert!(p.app.answered_here().is_empty());
 }
+
+/// What a page in the browser goes on to: what stands under "Needs you", as it stands there.
+#[test]
+fn a_page_in_the_browser_is_told_what_waits_here_in_its_order() {
+    let mut p = Page_::open(&day(), (104, 60));
+    let (list, all) = p.app.waiting_here().expect("a page is open");
+    assert_eq!(list, "l1");
+    let questions: Vec<&Key> = (all.iter()).filter_map(|w| w.key.as_ref()).collect();
+    let rows: Vec<Key> = p.page().rows.iter().map(|r| r.key.clone()).collect();
+    assert_eq!(questions, rows.iter().collect::<Vec<_>>());
+    // What only the view can answer is named, and never opened in the browser.
+    let theirs: Vec<&str> = (all.iter().filter(|w| w.of.is_none()))
+        .map(|w| w.title.as_str())
+        .collect();
+    assert!(!theirs.is_empty(), "{all:?}");
+    // One with its answer on the way waits no more.
+    p.app.web_goes(to_list(Some(1), None));
+    let (_, all) = p.app.waiting_here().expect("a page is open");
+    assert!(all.iter().all(|w| w.key != Some(Key::Asked(1))));
+}
