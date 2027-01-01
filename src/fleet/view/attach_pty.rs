@@ -87,7 +87,12 @@ fn refusal(reason: &str) -> bool {
 /// Whether asking again brings nothing else: the server said it, or its certificate isn't trusted.
 fn is_final(e: &anyhow::Error) -> bool {
     match retry::refused(e) {
-        Some(r) => r.is_an_answer() && r.status != reqwest::StatusCode::TOO_MANY_REQUESTS,
+        // Without words of its own it is a page of what stands before the server.
+        Some(r) => {
+            r.message != r.status.to_string()
+                && !r.status.is_server_error()
+                && r.status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        }
         None => in_words(e) == NOT_TRUSTED,
     }
 }
@@ -665,6 +670,30 @@ mod tests {
         assert!(!refusal(NO_ANSWER));
         assert!(refusal("too many attach streams here"));
         assert!(refusal("the machine refused to open the session"));
+    }
+
+    /// A proxy answers with a page of its own while the server restarts: that is not the server's word.
+    #[test]
+    fn only_the_servers_own_words_end_the_opening_at_once() {
+        let said = |status: u16, message: &str| {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            anyhow::Error::from(retry::Refused {
+                status,
+                retry_after: None,
+                message: message.into(),
+                code: None,
+            })
+        };
+        assert!(is_final(&said(404, "no machine named attic")));
+        for (status, message) in [
+            (404, "404 Not Found"),
+            (403, "403 Forbidden"),
+            (502, "502 Bad Gateway"),
+            (503, "mini is not there yet"),
+            (429, "slow down"),
+        ] {
+            assert!(!is_final(&said(status, message)), "{status} {message}");
+        }
     }
 
     #[test]

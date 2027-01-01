@@ -131,10 +131,13 @@ impl Dialer {
                     message,
                     code: None,
                 };
-                Err(Refusal(
-                    Some(status.as_u16()),
-                    anyhow::Error::from(refused).context(format!("server answered {status}")),
-                ))
+                // Said once where it has no words beside its status.
+                let said = refused.message != status.to_string();
+                let mut e = anyhow::Error::from(refused);
+                if said {
+                    e = e.context(format!("server answered {status}"));
+                }
+                Err(Refusal(Some(status.as_u16()), e))
             }
             Ok(Err(e)) => Err(anyhow::Error::from(e).context("websocket handshake").into()),
         }

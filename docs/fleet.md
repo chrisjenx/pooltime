@@ -1477,8 +1477,8 @@ why it can't go on, such as an unknown session or a move), or after 2 minutes wi
 the link back, enough for a server update and a pool handover. The list then says why. A
 machine that refuses a session you are opening (at its limit of attach streams, say) ends it at
 once with its reason; one you already had open is asked again until the 2 minutes run out.
-While a session opens, a server that can't be reached is tried for 10 seconds; what you typed meanwhile goes to the
-session.
+While a session opens, a server that can't be reached is tried for about 10 seconds. What the server itself answers
+(no such machine, say) ends it at once.
 
 A lost link ends only the attach client, never the session. An agent that hangs up its
 `claude attach` processes before it restarts onto an update doesn't report that as the
