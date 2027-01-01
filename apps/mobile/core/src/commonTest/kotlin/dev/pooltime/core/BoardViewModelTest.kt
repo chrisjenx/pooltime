@@ -54,19 +54,26 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Delay
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainCoroutineDispatcher
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -250,6 +257,11 @@ class BoardViewModelTest {
             val reader = BoardReader(repo.state, conn, BoardCache(files), app, StandardTestDispatcher(scope.testScheduler), clock)
             prompts = Prompts(repo.state, conn::api, drafts, app, ticksOn)
             return Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), reader, drafts, app, LastSaid(app, ticksOn) { id -> conn.api()!!.lastMessage(id) }, clock, ticksOn), reader, BoardPictures(conn, app))
+        }
+
+        /** The prompts are kept on [main], as the app has them. */
+        fun promptsOn(main: CoroutineDispatcher) {
+            prompts = Prompts(repo.state, conn::api, drafts, CoroutineScope(app.coroutineContext + main), ticksOn)
         }
 
         private fun row() = FleetSession(
@@ -2168,6 +2180,73 @@ class BoardViewModelTest {
         runCurrent()
         assertEquals(listOf(2, 1, 1), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
         assertEquals("prompt:b", vm.shown)
+    }
+
+    /** A phone's main thread: what is resumed on it runs at once, and what comes from elsewhere waits while a [frame] is made. */
+    @OptIn(InternalCoroutinesApi::class)
+    private class MainThread(private val later: TestDispatcher) : MainCoroutineDispatcher(), Delay by later {
+        private var here = false
+        private var frame = false
+        private val waiting = ArrayDeque<Runnable>()
+        override val immediate = object : MainCoroutineDispatcher() {
+            override val immediate get() = this
+            override fun isDispatchNeeded(context: CoroutineContext) = !here
+            override fun dispatch(context: CoroutineContext, block: Runnable) = this@MainThread.dispatch(context, block)
+        }
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (frame) waiting += block else later.dispatch(context, Runnable { on { block.run() } })
+        }
+
+        fun <T> on(block: () -> T): T {
+            val was = here
+            here = true
+            try {
+                return block()
+            } finally {
+                here = was
+            }
+        }
+
+        suspend fun frame(block: suspend () -> Unit) {
+            frame = true
+            block()
+            frame = false
+            while (waiting.isNotEmpty()) waiting.removeFirst().let { on { it.run() } }
+        }
+    }
+
+    /** Regression: a fleet that changed while the screen was being made crashed the app as it came up. */
+    @Test
+    fun theSessionsItLooksAfterMayChangeWhileItsScreenComesUp() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a", "b", "c", "d", "e")
+        f.standing = listOf("a", "b", "c").associateWith { listOf("p-$it" to 1L) }
+        // The list is on this device already.
+        f.close(f.open())
+        val main = MainThread(StandardTestDispatcher(testScheduler))
+        Dispatchers.setMain(main)
+        f.promptsOn(main)
+        lateinit var vm: BoardViewModel
+        main.frame {
+            vm = main.on { BoardViewModel("s1", f.repo, f.boards, f.clock, prompts = f.prompts) }
+            f.standing = listOf("b", "d", "e").associateWith { listOf("p-$it" to 1L) }
+            f.push()
+            main.on { vm.screenShown() }
+        }
+        runCurrent()
+        fun read() = listOf("a", "b", "c", "d", "e").filter { f.prompts.of(it).value.items.isNotEmpty() }
+        assertEquals(listOf("prompt:b", "prompt:d", "prompt:e"), vm.now.items.map { it.id }.filter { it.startsWith("prompt:") })
+        assertEquals(listOf("b", "d", "e"), read())
+        main.on { vm.screenLeft() }
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(emptyList(), read(), "nothing of them stays in memory")
+        main.on { vm.screenShown() }
+        runCurrent()
+        assertEquals(listOf("b", "d", "e"), read())
+        f.close(vm)
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(emptyList(), read())
     }
 
     @Test

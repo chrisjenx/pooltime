@@ -36,6 +36,7 @@ import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.SessionFollower
 import dev.pooltime.core.sessions.offlineMark
 import dev.pooltime.core.util.nowMs
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -209,6 +210,9 @@ class BoardViewModel(
     /** So many screens show them now. */
     private var screens = 0
 
+    /** Those of [managed] whose prompts are watched: all of them while a screen shows them. */
+    private val watched = HashSet<String>()
+
     init {
         find(repo.state.value)
         follow(session?.let(::boardKey) ?: key)
@@ -243,18 +247,28 @@ class BoardViewModel(
 
     override fun onCleared() {
         reader.unwatch(key)
-        if (screens > 0) managed.keys.forEach { prompts?.unwatch(it) }
+        watched.toList().forEach(::unwatch)
         managed.clear()
     }
 
     /** Its screen is there: what the sessions it looks after ask is read, and in memory until [screenLeft]. */
     fun screenShown() {
-        if (screens++ == 0) managed.keys.forEach { prompts?.watch(it) }
+        // A prompt store that is told to watch says at once what it knows, which [refresh]es this and
+        // may change [managed]: never walk the map itself here.
+        if (screens++ == 0) managed.keys.toList().forEach(::watch)
     }
 
     /** Its screen is gone, though it may still be under another one. */
     fun screenLeft() {
-        if (--screens == 0) managed.keys.forEach { prompts?.unwatch(it) }
+        if (--screens == 0) watched.toList().forEach(::unwatch)
+    }
+
+    private fun watch(id: String) {
+        if (id in managed && watched.add(id)) prompts?.watch(id)
+    }
+
+    private fun unwatch(id: String) {
+        if (watched.remove(id)) prompts?.unwatch(id)
     }
 
     /** Follow the prompts of the sessions this board looks after: those of its own profile, as the server takes it. */
@@ -268,11 +282,14 @@ class BoardViewModel(
         val now = rows.mapTo(HashSet()) { it.sessionId }
         for (id in managed.keys - now) {
             managed.remove(id)?.cancel()
-            if (screens > 0) store.unwatch(id)
+            unwatch(id)
         }
         for (id in now - managed.keys) {
-            if (screens > 0) store.watch(id)
-            managed[id] = viewModelScope.launch { store.of(id).collect { refresh() } }
+            // In the map before it runs: its first word comes at once, and brings us here again.
+            val follows = viewModelScope.launch(start = CoroutineStart.LAZY) { store.of(id).collect { refresh() } }
+            managed.put(id, follows)?.cancel()
+            if (screens > 0) watch(id)
+            follows.start()
         }
         return rows
     }
