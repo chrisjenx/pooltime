@@ -97,6 +97,8 @@ data class NeedRead(
     /** The id of the session's last message, and the line of it that asks, where an answer can quote one. */
     val last: String? = null,
     val line: String? = null,
+    /** [Peek.heardAt] then. */
+    val heard: Long? = null,
     /** What it asks in its own words: what an answer names where it can't quote. */
     val about: String? = null,
     /** An open dialog, as its card takes it, and what its answer is held against. */
@@ -141,7 +143,7 @@ fun readNeed(s: FleetSession, need: Need, peek: Peek): NeedRead {
             val w = peek.wrote
             NeedRead(
                 need, w?.asks?.let(::withoutMarks) ?: waitsFor(s), w?.rest ?: said, w?.choices.orEmpty(), pictures(peek.last?.shown.orEmpty()),
-                last = last?.id.takeIf { peek.question == null }, line = w?.line, about = w?.asks,
+                last = last?.id.takeIf { peek.question == null }, line = w?.line, heard = peek.heardAt, about = w?.asks,
             ).let {
                 if (w != null && it.last != null) it
                 else it.copy(options = emptyList(), shut = "$ONLY_THERE it wrote more than can be shown here.")

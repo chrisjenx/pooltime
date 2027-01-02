@@ -63,6 +63,8 @@ data class NeedAnswer(
     /** What the screen calls it, and what it answers. */
     val label: String,
     val title: String,
+    /** What its session goes by, for the bar that says where it goes. */
+    val name: String = "",
     /** Since when its session waited, as its row said: a question in text has nothing else that names the wait. */
     val since: Long? = null,
     /** What the screen it was given on calls the question. */
@@ -73,6 +75,8 @@ data class NeedAnswer(
     val after: After? = null,
     /** Else, for a question in text: the message that has to be the last one still. */
     val last: String? = null,
+    /** With [last]: when somebody had last said something to it, which has to be so still. */
+    val heard: Long? = null,
     val answers: List<DialogAnswer> = emptyList(),
     val shown: List<ShownQuestion> = emptyList(),
     /** Under a flag, `Done`: it goes once the session has the message. */
@@ -130,7 +134,10 @@ class NeedAnswers(
         drafts.flush()
     }
 
-    private fun put(a: NeedAnswer) = change { all -> all.filterNot { it.key == a.key } + a }
+    // A refused answer to the same wait makes room, whichever message it was for: it would be read as this one's.
+    private fun put(a: NeedAnswer) = change { all ->
+        all.filterNot { it.key == a.key || (it.step == GivenStep.Failed && it.session == a.session && it.need == a.need && it.since == a.since) } + a
+    }
 
     private fun update(a: NeedAnswer, f: (NeedAnswer) -> NeedAnswer) = change { all -> all.map { if (it.sendId == a.sendId) f(it) else it } }
 
@@ -140,7 +147,7 @@ class NeedAnswers(
         val said = (words ?: picked)?.trim()?.ifEmpty { null } ?: return false
         if (words == null && picked !in read.options) return false
         val one = listOf(DialogAnswer(read.line.orEmpty(), listOfNotNull(picked.takeIf { words == null }), words?.trim()))
-        val a = NeedAnswer(list, s.sessionId, keyOf(s, read.need, read.last), read.need, Uuid.random().toString(), text = said, label = said, title = read.title, since = s.alertsWith?.since, item = item, words = words?.trim())
+        val a = NeedAnswer(list, s.sessionId, keyOf(s, read.need, read.last), read.need, Uuid.random().toString(), text = said, label = said, title = read.title, name = s.name, since = s.alertsWith?.since, item = item, words = words?.trim())
         return hold(
             when (read.need) {
                 Need.Text -> {
@@ -151,7 +158,7 @@ class NeedAnswers(
                         val after = After(last, line)
                         a.copy(text = messageOf(after, said), after = after, answers = one)
                     } else {
-                        a.copy(text = aboutIt(line ?: read.about, "To what you asked last:", said), last = last)
+                        a.copy(text = aboutIt(line ?: read.about, "To what you asked last:", said), last = last, heard = read.heard)
                     }
                 }
                 is Need.Flag -> a.copy(text = aboutIt(read.about?.let(::quotable), "To what you need me for:", said), done = words == null)
@@ -166,7 +173,7 @@ class NeedAnswers(
     fun giveDialog(s: FleetSession, list: String, read: NeedRead, text: String, answers: List<DialogAnswer>, item: String = ""): Boolean {
         val need = read.need as? Need.Dialog ?: return false
         if (read.shut != null || text.isBlank()) return false
-        val held = hold(NeedAnswer(list, s.sessionId, keyOf(s, need, null), need, Uuid.random().toString(), text, text, read.title, s.alertsWith?.since, item, answers = answers, shown = read.shown))
+        val held = hold(NeedAnswer(list, s.sessionId, keyOf(s, need, null), need, Uuid.random().toString(), text, text, read.title, s.name, s.alertsWith?.since, item, answers = answers, shown = read.shown))
         if (held) sendNow()
         return held
     }
@@ -255,9 +262,20 @@ class NeedAnswers(
                     return true
                 }
                 // Read again right before, where its machine can't tell by itself.
-                if (now.last != null && to.peek(now.session)?.last?.id != now.last) {
-                    wentOn(now)
-                    return true
+                if (now.last != null) {
+                    // Nothing was sent: a read that fails is tried again, and says nothing of the session.
+                    val peek = try {
+                        to.peek(now.session)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (failureOf(e) == Failure.Final) throw e
+                        null
+                    } ?: return false
+                    if (peek.last?.id != now.last || peek.heardAt != now.heard) {
+                        wentOn(now)
+                        return true
+                    }
                 }
                 val ago = now.tried?.let { maxOf(0, clock() - it) }
                 val dialog = when (val need = now.need) {
@@ -274,7 +292,16 @@ class NeedAnswers(
             }
             // Only now that the session has it. A flag that is gone or newer stays as it is.
             val flag = now.need as? Need.Flag
-            if (now.done && flag != null) to.dismissFlag(now.session, flag.since)
+            if (now.done && flag != null) {
+                try {
+                    to.dismissFlag(now.session, flag.since)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Refused: the flag stays, and `Done` is not said a second time.
+                    if (failureOf(e).let { it == Failure.NotSent || it == Failure.Maybe }) throw e
+                }
+            }
             update(now) { it.copy(step = GivenStep.There, there = clock(), why = null) }
             return true
         } catch (e: CancellationException) {

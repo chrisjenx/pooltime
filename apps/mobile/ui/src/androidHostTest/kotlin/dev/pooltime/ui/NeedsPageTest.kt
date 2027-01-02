@@ -267,7 +267,7 @@ class NeedsPageTest {
             }
         }
         until { rule.onAllNodesWithTag(HELD_ANSWER).fetchSemanticsNodes().isNotEmpty() }
-        shown("goes to its session")
+        shown("goes to coupons")
         // The held one is counted no longer.
         shown("Answer 3 questions")
         shot("held")

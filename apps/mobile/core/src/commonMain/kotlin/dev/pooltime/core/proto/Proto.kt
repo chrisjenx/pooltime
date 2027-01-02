@@ -834,7 +834,14 @@ data class Peek(
     val plan: OpenPlan? = null,
     /** What its last message asks, as its machine reads it; null from older agents and servers. */
     val wrote: PeekWrote? = null,
-)
+    /** When its owner last typed to it, answered it in a dialog, or their assistant asked it something (Unix ms). */
+    @SerialName("last_user_at") val lastUserAt: Long? = null,
+    @SerialName("answered_at") val answeredAt: Long? = null,
+    @SerialName("asked_at") val askedAt: Long? = null,
+) {
+    /** The last time somebody else said something to it. */
+    val heardAt: Long? get() = listOfNotNull(lastUserAt, answeredAt, askedAt).maxOrNull()
+}
 
 /** A session's last message whole, by the id of its last row in the transcript (`types::LastMessage`). */
 @Serializable

@@ -53,6 +53,8 @@ class NeedAnswersTest {
         /** The last message the machine has now. */
         var last = "m1"
         var status = HttpStatusCode.OK
+        var peeks = HttpStatusCode.OK
+        var typedThere: Long? = null
         val sent = mutableListOf<Pair<String, JsonObject>>()
         val state = MutableStateFlow(
             SessionsState(
@@ -66,7 +68,7 @@ class NeedAnswersTest {
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath.removePrefix("/fleet/v1/sessions/")
             val headers = headersOf("Content-Type", "application/json")
-            if (path.endsWith("/peek")) return@testEngine respond("""{"result":{"ok":true,"peek":{"last":{"id":"$last","text":"Which card?"}}}}""", headers = headers)
+            if (path.endsWith("/peek")) return@testEngine respond("""{"result":{"ok":true,"peek":{"last":{"id":"$last","text":"Which card?"},"last_user_at":$typedThere}}}""", peeks, headers)
             sent += path to FleetJson.parseToJsonElement(req.body.toByteArray().decodeToString().ifEmpty { "{}" }).jsonObject
             if (status != HttpStatusCode.OK) respond("""{"error":"no"}""", status, headers) else respond("""{"result":{"ok":true}}""", headers = headers)
         }
@@ -230,6 +232,42 @@ class NeedAnswersTest {
         runCurrent()
         assertEquals(1, f.sent.size)
         assertEquals(GivenStep.Failed, f.answers.state.value.single().step)
+    }
+
+    /** The read before a send says nothing of the session where it fails: it is tried again, as never sent. */
+    @Test
+    fun aReadThatFailsIsTriedAgain() = runTest {
+        val f = Fleet(this, base, all)
+        f.peeks = HttpStatusCode.InternalServerError
+        f.answers.give(base, "shop", text(line = null), words = "red")
+        f.held()
+        assertTrue(f.sent.isEmpty())
+        assertEquals(GivenStep.Going to null, f.answers.state.value.single().let { it.step to it.tried })
+        f.peeks = HttpStatusCode.OK
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(GivenStep.There, f.answers.state.value.single().step)
+    }
+
+    /** They typed to it in the session meanwhile: that was the answer. */
+    @Test
+    fun whatWasTypedInTheSessionTakesNoAnswerAfterIt() = runTest {
+        val f = Fleet(this, base, all)
+        f.answers.give(base, "shop", text(line = null), words = "the red one")
+        f.typedThere = 99
+        f.held()
+        assertTrue(f.sent.isEmpty())
+        assertEquals(GivenStep.Failed, f.answers.state.value.single().step)
+    }
+
+    @Test
+    fun aNewAnswerTakesTheRefusedOnesPlace() = runTest {
+        val f = Fleet(this, base, all)
+        f.last = "m2"
+        f.answers.give(base, "shop", text(line = null), words = "red")
+        f.held()
+        f.answers.give(base, "shop", text(line = null, last = "m2"), words = "red")
+        assertEquals(GivenStep.Holding, f.answers.state.value.single().step)
     }
 
     @Test

@@ -248,7 +248,7 @@ class AssistantViewModel(
     private fun read(item: BoardItem) {
         val shown = item.need ?: return
         val s = session(shown.session) ?: return
-        val row = listOf(s.needs, s.detail, s.activity?.kind, s.needsYou, s.plan, s.dialog, s.offlineSince, s.moving, s.status, s.state)
+        val row = listOf(given(s, shown.need)?.why, s.needs, s.detail, s.activity?.kind, s.needsYou, s.plan, s.dialog, s.offlineSince, s.moving, s.status, s.state)
         val r = reads.getOrPut(item.id) { Reading(emptyList()) }
         if (r.row == row || r.job?.isActive == true) return
         r.row = row
@@ -288,7 +288,26 @@ class AssistantViewModel(
     private fun settle() {
         val snap = fleet.value.snapshot ?: return
         for (a in needs.state.value) if (a.step == GivenStep.There && a.words != null) answers.type(a.list, a.item, "")
-        needs.settle { a -> snap.sessions.firstOrNull { it.sessionId == a.session }?.let { s -> s.alertsWith?.waits == true && s.alertsWith.since == a.since && needOf(s) == a.need } == true }
+        fun stands(a: NeedAnswer) = snap.sessions.firstOrNull { it.sessionId == a.session }?.let { s -> s.alertsWith?.waits == true && s.alertsWith.since == a.since && needOf(s) == a.need } == true
+        // One that was refused and is asked no longer has no question to stand under: it is said here, once.
+        needs.state.value.filter { it.step == GivenStep.Failed && !stands(it) }.forEach(::lost)
+        needs.settle(::stands)
+    }
+
+    private fun lost(a: NeedAnswer) {
+        val how = if (a.tried == null) "Not sent" else "Not confirmed"
+        notice = "$how: “${a.label}” to ${a.name.ifEmpty { "its session" }}, ${a.why}"
+        if (keep(a.list, a.item)) notice += ". What you typed is in the field for the assistant."
+    }
+
+    /** Words typed for [item], which is asked no longer, move to the field for its assistant. */
+    private fun keep(list: String, item: String): Boolean {
+        val typed = answers.typed(list, item)
+        if (typed.isBlank()) return false
+        answers.type(list, item, "")
+        answers.type(list, "", sequenceOf(answers.typed(list), typed).filter { it.isNotBlank() }.joinToString("\n"))
+        put++
+        return true
     }
 
     private fun item(a: Assistant, q: ListQuestion, g: Given?): BoardItem {
@@ -394,13 +413,10 @@ class AssistantViewModel(
     /** [item] is no longer asked: what was typed for it isn't lost. */
     private fun gone(item: BoardItem) {
         val (list, q) = item.id.substringBeforeLast('/') to item.id.substringAfterLast('/')
-        val typed = answers.typed(list, q)
+        // A refusal says more than this, and has moved the words already.
+        if (item.need != null && answers.typed(list, q).isBlank() && notice?.startsWith("Not ") == true) return
         notice = "No longer asked: ${withoutMarks(item.asked)}"
-        if (typed.isBlank()) return
-        answers.type(list, q, "")
-        answers.type(list, "", sequenceOf(answers.typed(list), typed).filter { it.isNotBlank() }.joinToString("\n"))
-        put++
-        notice += ". What you typed is in the field for ${item.of}."
+        if (keep(list, q)) notice += ". What you typed is in the field for ${item.of}."
     }
 
     /** Open [next], or be done. */
@@ -469,10 +485,16 @@ class AssistantViewModel(
 
     /** Send the answer to the open question that was refused again; words changed since are what goes. */
     fun again(): Boolean {
-        val a = _ui.value.board.current?.answer ?: return false
+        val item = _ui.value.board.current ?: return false
+        val a = item.answer ?: return false
         val typed = typed().trim()
+        // A dialog's card again, only onto just what it was filled in for.
+        item.need?.takeIf { it.need is Need.Dialog }?.let { n ->
+            val was = session(n.session)?.let { given(it, n.need) } ?: return false
+            return was.shown == n.read?.shown && answerDialog(was.text, was.answers)
+        }
         if (a.to.words != null || typed.isNotEmpty()) return say(typed.ifEmpty { a.to.words.orEmpty() })
-        return _ui.value.board.current?.question?.options?.firstOrNull { it.label == a.to.option }?.let(::pick) == true
+        return item.question?.options?.firstOrNull { it.label == withoutMarks(a.to.option.orEmpty()) }?.let(::pick) == true
     }
 
     /** Answers the open question; the next one shows at once. False when it wasn't taken. */

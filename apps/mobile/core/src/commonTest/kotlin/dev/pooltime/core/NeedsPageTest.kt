@@ -170,6 +170,24 @@ class NeedsPageTest {
         assertEquals(listOf("cards"), vm.ui.value.others.map { it.sessionId })
     }
 
+    /** Refused once the session went on: there is no question left to stand under, so the page says it. */
+    @Test
+    fun aRefusedAnswerToWhatIsGoneIsSaid() = runTest {
+        val f = Fleet(this, caps - Capability.REPLY_AFTER)
+        val vm = f.screen()
+        vm.select(id)
+        settled()
+        assertTrue(vm.say("the red one"))
+        f.message = "m2"
+        advanceTimeBy(NeedAnswers.HOLD_MS + 1)
+        runCurrent()
+        f.session { it.copy(needs = null, state = SessionState.Working, alertsWith = null) }
+        runCurrent()
+        assertTrue(vm.ui.value.board.notice.orEmpty().startsWith("Not sent: “the red one” to cart cards"), vm.ui.value.board.notice)
+        assertTrue(f.needs.state.value.isEmpty() && f.replies.isEmpty())
+        assertEquals("the red one", vm.message("shop"))
+    }
+
     /** Another question under their finger takes no tap, and no answer that was meant for the one before. */
     @Test
     fun anotherQuestionOfTheSessionIsNotAnsweredByATapForTheOneBefore() = runTest {

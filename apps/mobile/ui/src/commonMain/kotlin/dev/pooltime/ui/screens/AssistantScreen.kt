@@ -248,7 +248,8 @@ class AssistantPart internal constructor(
         if (!typing) OfflineStrip(ui)
         // A session's wait has its answers under what it wrote, unless it is read or nothing takes one.
         val need = ui.board.current?.need
-        AnswerArea(ui.board, actions, focus, typing, if (fill) Modifier.weight(1f) else Modifier, viewer = viewer, desk = desk, choices = reading.takeIf { fill && (need == null || need.read?.let { it.shut == null && it.call == null } == true) })
+        // Under a picture there is no field where none would send: a dialog's card, or a wait that takes nothing.
+        if (!(viewer && need != null && (need.read == null || need.read?.shut != null || need.read?.call != null))) AnswerArea(ui.board, actions, focus, typing, if (fill) Modifier.weight(1f) else Modifier, viewer = viewer, desk = desk, choices = reading.takeIf { fill && (need == null || need.read?.let { it.shut == null && it.call == null } == true) })
     }
 
     /** The open question beside the page. */

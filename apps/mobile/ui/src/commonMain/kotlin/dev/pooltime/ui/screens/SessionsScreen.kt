@@ -724,7 +724,7 @@ private fun HeldAnswer(vm: SessionsViewModel, all: List<Assistant>) {
     val now = rememberNow(counting = true)
     dev.pooltime.ui.components.ActionBar(MaterialTheme.colorScheme.primary, Modifier.testTag(HELD_ANSWER), content = MaterialTheme.colorScheme.onSurface, actions = { TextButton(onClick = vm::undoAnswer) { Text("Undo", maxLines = 1) } }) {
         val label = held?.label ?: need!!.label
-        val to = if (held == null) "its session" else all.firstOrNull { it.list.id == held.list }?.list?.title ?: "the assistant"
+        val to = if (held == null) need!!.name.ifEmpty { "its session" } else all.firstOrNull { it.list.id == held.list }?.list?.title ?: "the assistant"
         Text("${quoted(label)} goes to $to in ${secondsLeft(held?.goes ?: need!!.goes, now, ListAnswers.HOLD_FOR_GOOD_MS)} s", style = MaterialTheme.typography.bodyMedium)
     }
 }
