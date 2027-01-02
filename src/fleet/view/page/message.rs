@@ -20,7 +20,7 @@ const BETWEEN: usize = 2;
 /// No column gets narrower to make room.
 const COLUMN: usize = 6;
 /// The link of a name that has none: no address has this number.
-const NONE: u32 = u32::MAX;
+pub(super) const NONE: u32 = (1 << 24) - 1;
 
 static LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^!?\[([^\]\n]{1,500})\]\(<?([^)\n]*?)>?\)").expect("it is tested")
@@ -172,11 +172,10 @@ fn marked(line: &str, strong: bool, files: &mut Files, out: &mut Text) {
             let from = out.len();
             marked(label, strong, files, out);
             let web = to.starts_with("http");
-            // Only the name is shown for a file: it opens that. For a web address it is no path.
-            let link = if web { Some(NONE) } else { files.address(to) };
-            if link.is_some() {
-                out[from..].iter_mut().for_each(|c| c.2 = link);
-            }
+            // The name stands for the address, and is no path of its own: it opens the file
+            // there, if that is one.
+            let link = files.address(to).filter(|_| !web).unwrap_or(NONE);
+            out[from..].iter_mut().for_each(|c| c.2 = Some(link));
             if web && label.trim_matches('`') != to {
                 let to = format!(" ({to})");
                 out.extend(to.chars().map(|c| (c, strong, None)));
@@ -319,7 +318,13 @@ fn table(mut all: Vec<Vec<Text>>, room: usize, out: &mut Vec<Row>) {
             }
             row.pop();
             if n == 0 && headed {
-                row.iter_mut().for_each(|s| s.style = grey());
+                // A link's mark stays.
+                row.iter_mut().for_each(|s| {
+                    s.style = Style {
+                        underline_color: s.style.underline_color,
+                        ..grey()
+                    }
+                });
             }
             out.push(row);
         }

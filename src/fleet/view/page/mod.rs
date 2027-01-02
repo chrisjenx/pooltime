@@ -579,6 +579,8 @@ struct Page {
     /// The assistant's own page opens once the list is there.
     to_itself: bool,
     view: View,
+    /// The paths that were found in its texts.
+    paths: RefCell<links::Cache>,
 }
 
 /// A question that has, or had, a row.
@@ -677,6 +679,7 @@ impl Page {
             setup: setup::State::default(),
             to_itself: false,
             view: View::default(),
+            paths: RefCell::default(),
         }
     }
 

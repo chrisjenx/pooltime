@@ -1574,6 +1574,12 @@ fn paint_links<W: Write>(
     // The cells of a link, each with where it is, but for the second halves of wide ones.
     let cells = |l: &ui::Link| {
         let mut x = l.x;
+        // From the start of a wide character whose second half this is: writing that half's
+        // blank would wipe it off the screen.
+        let left = x.checked_sub(1).and_then(|left| frame.cell((left, l.y)));
+        if left.is_some_and(|c| c.symbol().width() > 1) {
+            x -= 1;
+        }
         let end = l.x.saturating_add(l.text.width() as u16);
         let mut out = Vec::new();
         while x < end {

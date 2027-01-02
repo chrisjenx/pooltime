@@ -127,7 +127,7 @@ fn a_sessions_words_link_its_files() {
     let said = format!(
         "I drew it, see [the card]({SHOT}).\n\n```\ncat out/build.log\n```\n\n\
          | File | Then |\n|---|---|\n| `src/cart.rs:7` | **docs/a.md** |\n\n- /tmp/x.txt, \
-         but [docs/b.md](https://example.com/b) and [b](more)"
+         but [docs/b.md](https://example.com/b) and [README.md](mailto:me@example.com)"
     );
     let belongs = Belongs {
         said,
@@ -283,4 +283,99 @@ fn a_detail_and_an_opened_request_link_their_files() {
     let all = links_of(&mut p);
     let want = "http://l/mini-1/s-sale/tmp/prices.md";
     assert!(all.contains_key(want), "{all:#?}\n{}", p.screen());
+}
+
+/// What the review of the change found, each case.
+#[test]
+fn a_named_link_opens_its_address_and_nothing_else() {
+    let mut f = able();
+    at_dialog(&mut f, "cart", "d1", "Is it right?", HOUR);
+    of(&mut f, "cart").info.cwd = "/Users/me/shop".into();
+    let mut p = page_of(f, (100, 80));
+    p.app.links = Some(Links::fixed("http://l"));
+    let said = "- [docs/a.md](file:///Users/me/other/a.md)\n\
+        - [report.md](</Users/me/My Docs/report.md>)\n\
+        - [app.rs](src/my%20dir/app.rs)\n\
+        - [notes.md](/etc/x/notes.md)\n\
+        - [Makefile](Makefile)\n\
+        - http://localhost:8080/docs/index.html and https://x.com/?file=docs/q.md\n\n\
+        | docs/h.md | x |\n|---|---|\n| y | z |";
+    let belongs = Belongs {
+        said: said.into(),
+        ..Belongs::default()
+    };
+    p.read_with(
+        vec![ask("Go?", false, &[("Yes", ""), ("No", "")])],
+        vec![belongs],
+    );
+    p.key(KeyCode::Enter);
+    let at = |path: &str| format!("http://l/mini-1/s-cart{path}");
+    let want = BTreeMap::from([
+        (at("/Users/me/other/a.md"), "docs/a.md".to_owned()),
+        (at("/Users/me/My%20Docs/report.md"), "report.md".to_owned()),
+        (
+            at("/Users/me/shop/src/my%20dir/app.rs"),
+            "app.rs".to_owned(),
+        ),
+        (at("/etc/x/notes.md"), "notes.md".to_owned()),
+        (at("/Users/me/shop/Makefile"), "Makefile".to_owned()),
+        (at("/Users/me/shop/docs/h.md"), "docs/h.md".to_owned()),
+    ]);
+    assert_eq!(links_of(&mut p), want, "{}", p.screen());
+}
+
+/// Text that is shown as it was written: quotes of the page's own, bold marks, a name for something
+/// else, and the reason for a pick beside its choice.
+#[test]
+fn as_written_too() {
+    let mut l = day();
+    let text = "[docs/b.md](https://example.com/b) or /tmp/bold.md?";
+    l["questions"] = json!({ "Q1": question(text, HOUR, &["Yes", "No"]) });
+    l["questions"]["Q1"]["detail"] = json!("see **/tmp/detail.md** ok");
+    l["questions"]["Q1"]["pick"] = json!(1);
+    l["questions"]["Q1"]["why"] = json!("as in /tmp/why.md");
+    l["requests"]["R5"]["words"] = json!("/tmp/first.md is like /tmp/last.md");
+    let mut p = Page_::open(&l, (200, 60));
+    serve(&mut p);
+    let ends = |p: &mut Page_| -> Vec<String> {
+        let urls = links_of(p).into_keys();
+        urls.map(|u| u.rsplit('/').next().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ends(&mut p),
+        ["bold.md", "detail.md", "why.md"],
+        "{}",
+        p.screen()
+    );
+    p.page_mut().open = Some(Open::Request(5));
+    p.page_mut().at = Spot::Request(5);
+    p.screen();
+    let all = ends(&mut p);
+    assert!(all.contains(&"first.md".into()), "{all:?}");
+    assert!(all.contains(&"last.md".into()), "{all:?}");
+}
+
+/// A link that leaves from over the second half of a wide letter leaves the letter.
+#[test]
+fn a_link_that_leaves_keeps_the_wide_letter_there() {
+    let mut frame = Buffer::empty(ratatui::layout::Rect::new(0, 0, 10, 1));
+    frame.set_string(0, 0, "日本語", ratatui::style::Style::new());
+    let was = ui::Link {
+        x: 3,
+        y: 0,
+        text: "a.md".into(),
+        url: "http://l/a.md".into(),
+        fg: None,
+        bold: false,
+    };
+    let mut term = Term::new(1, 10);
+    term.feed("\x1b[H日本語".as_bytes());
+    let before = term.picture();
+    let mut out = Vec::new();
+    let mut backend = CrosstermBackend::new(&mut out);
+    let none = ui::Hit::default();
+    crate::fleet::view::paint_links(&mut backend, &frame, &none, &[was]).unwrap();
+    term.feed(&out);
+    assert_eq!(term.picture(), before);
 }

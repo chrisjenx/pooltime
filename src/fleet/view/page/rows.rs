@@ -180,7 +180,7 @@ pub struct Builder<'a> {
     out: Vec<Row>,
     /// The session whose files the text being built names, and the addresses of its links.
     files: Option<String>,
-    urls: Vec<String>,
+    urls: Vec<links::Url>,
     /// The open prompt, once it is among them.
     prompt: Option<Drawn>,
     /// How each request stands, and in which group its row is.
@@ -225,7 +225,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The lines, the open prompt as it is in them, and the addresses of their links.
-    pub fn build(mut self) -> (Vec<Row>, Option<Drawn>, Vec<String>) {
+    pub fn build(mut self) -> (Vec<Row>, Option<Drawn>, Vec<links::Url>) {
         if let Some(find) = &self.page.find {
             self.found_by(&find.text.trim().to_lowercase());
             return (self.out, None, self.urls);
@@ -793,8 +793,10 @@ impl<'a> Builder<'a> {
                 }
                 false => {
                     let mut rows = marked(l, self.width.saturating_sub(4));
-                    let found = self.files().text(l);
-                    links::carry(&mut rows, l, &found);
+                    // As `marked` reads it.
+                    let plain = l.replace("**", "`");
+                    let found = self.files().text(&plain);
+                    links::carry(&mut rows, &plain, &found);
                     detail.extend(rows);
                 }
             }
@@ -1116,7 +1118,8 @@ impl<'a> Builder<'a> {
                         }
                         continue;
                     } else if fits {
-                        line.push(Span::styled(format!("  {why}"), green()));
+                        let said = vec![format!("  {why}")];
+                        line.extend(self.linked(said, &why, green()).concat());
                     } else {
                         self.push(line, Some(spot.clone()));
                         self.text(&why, 5, green(), Some(spot.clone()));

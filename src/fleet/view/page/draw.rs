@@ -116,7 +116,7 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     }
     lines.extend(bottom);
     spots.resize(height, None);
-    let links = links::take(&mut lines, &urls, width);
+    let links = links::take(app, &mut lines, &urls, width);
     Some(Layout {
         links,
         lines,
