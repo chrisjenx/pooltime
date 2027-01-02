@@ -26,7 +26,6 @@ fn server() -> Server {
 }
 
 /// A conversation that is on a screen goes on there when its session moves to another machine.
-#[ignore = "shows a fault that is being fixed: the stream stays with the machine it was opened on"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_conversation_follows_its_session_to_another_machine() {
     let server = server();

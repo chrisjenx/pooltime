@@ -34,8 +34,10 @@ import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.core.vm.SessionDetailViewModel
 import java.io.BufferedReader
+import java.io.File
 import java.net.Socket
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
 import kotlin.test.Test
@@ -86,7 +88,8 @@ import kotlinx.serialization.json.putJsonArray
  *     POOLTIME_STATE_SYNC_RIG=... ./gradlew :core:testAndroidHostTest --tests '*StateSyncTest*'
  *
  * `POOLTIME_STATE_SYNC_SEEDS` is a list (`3,7`) or a range (`1-50`); `POOLTIME_STATE_SYNC_MOVES=1`
- * moves the open session too.
+ * moves the open session too. `POOLTIME_STATE_SYNC_REPORT` names a file that gets each failed seed
+ * as it happens, for the nightly run (`.github/workflows/state-sync.yml`), which opens an issue from it.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class StateSyncTest {
@@ -97,19 +100,36 @@ class StateSyncTest {
         val spec = System.getenv("POOLTIME_STATE_SYNC_SEEDS") ?: "1-12"
         val seeds = spec.split(",").flatMap { p -> p.split("-").map { it.trim().toLong() }.let { it.first()..it.last() } }
         val atOnce = Semaphore(6)
+        val report = System.getenv("POOLTIME_STATE_SYNC_REPORT")?.let(::File)
+        fun tell(text: String) = synchronized(seeds) { report?.appendText(text + "\n") }
+        val again = AtomicInteger()
         val failed = coroutineScope {
             seeds.map { seed ->
                 async(Dispatchers.IO) {
                     atOnce.withPermit {
-                        Phone(port, seed).use { p ->
-                            runCatching { p.live() }.onFailure { p.wrong += "stopped: ${it.stackTraceToString().take(600)}" }
-                            if (p.wrong.isEmpty()) null else "seed $seed\n  ${p.wrong.joinToString("\n  ")}\n  --\n  ${p.log.joinToString("\n  ")}"
+                        val first = once(port, seed) ?: return@withPermit null
+                        tell("FAILED $seed\n$first")
+                        // It depends on timing, so the same seed may well pass: once more says which.
+                        val second = if (again.incrementAndGet() <= AGAIN) runCatching { once(port, seed) } else null
+                        val verdict = when {
+                            second == null -> "was not run again"
+                            second.getOrElse { it.toString() } == null -> "did not fail again"
+                            else -> "failed again"
                         }
+                        tell("AGAIN $seed $verdict\n${second?.getOrNull().orEmpty()}")
+                        "seed $seed ($verdict)\n$first"
                     }
                 }
             }.awaitAll().filterNotNull()
         }
+        tell("RAN ${seeds.size}")
         assertEquals("", failed.joinToString("\n\n"), "${failed.size} of ${seeds.size} seeds")
+    }
+
+    /** What the sequence of [seed] found wrong, with its log; null: nothing. */
+    private suspend fun once(port: Int, seed: Long): String? = Phone(port, seed).use { p ->
+        runCatching { p.live() }.onFailure { p.wrong += "stopped: ${it.stackTraceToString().take(600)}" }
+        if (p.wrong.isEmpty()) null else "  ${p.wrong.joinToString("\n  ")}\n  --\n  ${p.log.joinToString("\n  ")}"
     }
 
     /** A machine that goes on telling of a question that is over must not hold the owner's words back. */
@@ -369,6 +389,9 @@ class StateSyncTest {
             if (on) { repo.start(); vm?.startTranscript() } else { vm?.stopTranscript(); repo.stop() }
         }
 
+        /** The open conversation, if the app is in front: nothing is typed or tapped on a screen that nobody sees. */
+        private fun screen() = vm.takeIf { foreground.value }
+
         /** What [block] put in the outbox. */
         private fun sending(block: () -> Unit) {
             val before = outbox.messages.value.mapTo(HashSet()) { it.id }
@@ -380,14 +403,14 @@ class StateSyncTest {
         }
 
         suspend fun say(text: String) = main {
-            val v = vm ?: return@main
+            val v = screen() ?: return@main
             v.setReply(text)
             sending(v::sendReply)
         }
 
         /** Answer the card on screen, if there is one. */
         private suspend fun answer(word: String) = main {
-            val v = vm ?: return@main
+            val v = screen() ?: return@main
             val t = v.transcript.value
             val (q, plan) = t.question to t.plan
             when {
@@ -402,7 +425,7 @@ class StateSyncTest {
         }
 
         private suspend fun allow() {
-            val id = opened ?: return
+            val id = opened?.takeIf { foreground.value } ?: return
             val x = main { prompts.of(id).value.first?.also { prompts.shown(id, it.id, it.digest, this); prompts.saw(id, it.id, it.digest, listOf(1L), listOf(1L)) } } ?: return
             delay(600)
             main { if (prompts.allow(id, x.id, x.digest)) note("PHONE allows ${x.id}") }
@@ -561,8 +584,7 @@ class StateSyncTest {
                 val kept = outbox.messages.value.filter { it.text == s.text }
                 if (given.isEmpty() && kept.isEmpty()) out += "'${s.text}' is lost: ${s.session} doesn't have it, and the phone says nothing"
                 val met = given.firstOrNull()?.takeIf { s.card == null }?.get("dialog")?.jsonPrimitive?.contentOrNull
-                val crossed = asked.any { (session, at) -> session == s.session && s.at - at in -CROSSES..CROSSES }
-                if (met != null && !crossed) out += "'${s.text}', a message, answered question $met"
+                if (met != null && !crossed(s)) out += "'${s.text}', a message, answered question $met"
                 for (m in kept) {
                     val at = world[m.session]?.jsonObject ?: continue
                     val open = at["call"]?.jsonPrimitive?.contentOrNull
@@ -572,8 +594,21 @@ class StateSyncTest {
                     if (given.isNotEmpty() && m.state != OutState.Taken && !(m.state == OutState.Waiting && open != null)) out += "'${s.text}' was delivered, the phone has it as ${m.state} ${m.why}"
                 }
             }
-            for ((text, d) in deliveries()) if (d == Delivery.NotSeen) out += "'$text' is shown as $d (${d.stuck})"
+            for ((text, d) in deliveries()) {
+                // Words that met a question as it opened are its answer, and no message of the conversation.
+                if (d == Delivery.NotSeen && !metAsItOpened(text, world)) out += "'$text' is shown as $d (${d.stuck})"
+            }
         }
+
+        private fun metAsItOpened(text: String, world: JsonObject): Boolean {
+            val s = sent.firstOrNull { it.text == text && it.card == null } ?: return false
+            val taken = world.values.flatMap { it.jsonObject["given"]!!.jsonArray }.map { it.jsonObject }
+                .any { it["text"]!!.jsonPrimitive.content == text && it["dialog"]?.jsonPrimitive?.contentOrNull != null }
+            return taken && crossed(s)
+        }
+
+        /** Its session began to ask in the very moment it was sent. */
+        private fun crossed(s: Sent) = asked.any { (session, at) -> session == s.session && s.at - at in -CROSSES..CROSSES }
 
         override fun close() {
             runBlocking(Dispatchers.Main) {
@@ -587,6 +622,9 @@ class StateSyncTest {
     }
 
     private companion object {
+        /** So many failed seeds run once more: a run in which all fail still ends in time. */
+        const val AGAIN = 10
+
         const val ROUNDS = 2
         const val STEPS = 30
 
