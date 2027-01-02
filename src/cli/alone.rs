@@ -723,7 +723,7 @@ async fn turn_on(
             let v: Value = serde_json::from_slice(&text).ok()?;
             Some(v[SERVERS][FLEET_MCP_NAME]["url"] == url)
         };
-        (told() == Some(true) && tools_answer(&cfg, &url).await).then_some(())
+        (told() == Some(true) && tools_answer(&fleet, &url).await).then_some(())
     };
     until(UP_WITHIN, tools)
         .await
@@ -742,14 +742,17 @@ fn tools_url(cfg: &AgentConfig, profile: &str) -> String {
 }
 
 /// Whether the sessions' tools answer there, with the key Claude Code will show.
-async fn tools_answer(cfg: &AgentConfig, url: &str) -> bool {
+async fn tools_answer(fleet: &Path, url: &str) -> bool {
+    let Ok(key) = mcp_relay::local_key(fleet) else {
+        return false;
+    };
     let Ok(http) = reqwest::Client::builder().no_proxy().build() else {
         return false;
     };
     let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
     let sent = http
         .post(url)
-        .bearer_auth(mcp_relay::local_key(&cfg.token))
+        .bearer_auth(key)
         .header("content-type", "application/json")
         .timeout(Duration::from_secs(15))
         .body(ping);
@@ -935,6 +938,7 @@ async fn undo(paths: &Paths) -> anyhow::Result<()> {
     for (theirs, file) in [
         (since.agent, "agent.toml"),
         (since.agent, "agent-server.pem"),
+        (since.agent, mcp_relay::KEY_FILE),
         (since.view, "view.toml"),
         (since.view, "view-server.pem"),
     ] {

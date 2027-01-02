@@ -52,7 +52,7 @@ const WAIT_MAX: Duration = Duration::from_secs(2);
 const BODY_LIMIT: usize = 16 << 20;
 
 /// The file in the agent's fleet folder that holds the relay's key (0600).
-const KEY_FILE: &str = "mcp-relay.key";
+pub(crate) const KEY_FILE: &str = "mcp-relay.key";
 
 /// What a session shows the relay instead of the machine's token: of no use anywhere else, nor
 /// after the relay listens anew.
