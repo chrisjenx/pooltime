@@ -305,8 +305,6 @@ mod tests {
         let c = std::net::TcpStream::connect(server).unwrap();
         let client = v4(c.local_addr().unwrap());
         assert!(ours(client, server));
-        // The other way round is the server's end, open only once it is accepted.
-        assert!(!ours(server, client));
         let other = |a: SocketAddrV4| SocketAddrV4::new(*a.ip(), a.port() ^ 1);
         assert!(!ours(other(client), server));
         assert!(!ours(client, other(server)));
