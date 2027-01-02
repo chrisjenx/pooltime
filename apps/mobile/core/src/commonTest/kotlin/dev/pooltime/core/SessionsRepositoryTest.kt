@@ -192,6 +192,18 @@ class SessionsRepositoryTest {
         assertEquals(Group.Working, stateGroup(repo.state.value.snapshot!!.sessions.single()))
     }
 
+    /** An id only ever goes from a stand-in to the real one, so this is another question, whatever it says. */
+    @Test
+    fun aStandInAfterAnAnsweredQuestionThatHadItsIdIsANewOne() = runTest {
+        var row = """{"session_id":"a","state":"blocked","dialog":"toolu_1","needs":"answer: Which one?"}"""
+        val repo = replied { row }
+        repo.reply("a", "The first")
+        row = """{"session_id":"a","state":"blocked","dialog":"unwritten:2","needs":"answer: Which one?"}"""
+        repo.refresh()
+        repo.stop()
+        assertEquals(Group.NeedsInput, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+    }
+
     @Test
     fun whatTheServerListedShowsOnceAReplyHasHadItsTime() = runTest {
         val (repo, list) = following()

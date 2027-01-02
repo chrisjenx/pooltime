@@ -50,12 +50,14 @@ fun asks(s: FleetSession): Boolean =
 
 /**
  * Whether [now] asks something that [then], the same session before, did not: another dialog, or
- * another text where the ids can't tell (one is missing, or only one is pooltime's own).
+ * another text where the ids can't tell (one is missing, or a stand-in has got its real id).
  */
 fun asksAnew(now: FleetSession, then: FleetSession?): Boolean = when {
     !asks(now) -> false
     then == null || !asks(then) -> true
     now.dialog != null && then.dialog != null && standsIn(now.dialog) == standsIn(then.dialog) -> now.dialog != then.dialog
+    // An id only goes from a stand-in to the real one, never back.
+    standsIn(now.dialog) && then.dialog != null -> true
     else -> now.needs != then.needs
 }
 
