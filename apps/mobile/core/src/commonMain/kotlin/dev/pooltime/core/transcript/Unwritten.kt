@@ -33,7 +33,7 @@ private fun shows(items: List<Item>, q: OpenQuestion): Boolean {
 }
 
 /** As the conversation would have it. */
-private fun callOf(q: OpenQuestion): ToolCall {
+internal fun callOf(q: OpenQuestion): ToolCall {
     val input: JsonObject = buildJsonObject {
         putJsonArray("questions") {
             for (one in q.questions) add(

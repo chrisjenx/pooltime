@@ -281,6 +281,8 @@ internal fun QuestionBody(
     typing: Boolean,
     modifier: Modifier = Modifier,
     lead: (@Composable () -> Unit)? = null,
+    /** To the session that asks; for one that an assistant looks after. */
+    onOpenSession: ((String) -> Unit)? = null,
     answers: (@Composable (BoardQuestion) -> Unit)? = null,
 ) {
     // Another question starts at its top; a new list or a fold keeps the place.
@@ -321,8 +323,9 @@ internal fun QuestionBody(
             if (item.stand == Stand.Asks && q?.prepared == false) {
                 Text(standLine(item.copy(answer = null), ui.name, 0).orEmpty(), style = MaterialTheme.typography.labelLarge, color = LocalStatusColors.current.needsInput)
             }
-            // A prompt's is a session's name, not markdown.
-            if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
+            // A prompt's is a session's name, not markdown. A dialog's card asks it itself.
+            if (item.stand == Stand.Asks && item.need?.read?.let { it.call != null && it.shut == null } == true) Unit
+            else if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
             else QuestionText(item.asked, links, Modifier.onGloballyPositioned(reading::placed), style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 23.sp, letterSpacing = 0.2.sp, color = MaterialTheme.colorScheme.onSurface))
             if (q == null) return@Column
             hiddenLine(q)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -332,6 +335,7 @@ internal fun QuestionBody(
                     PictureStrip(q, picture, onPicture, Modifier.padding(top = Spacing.xs), side = Spacing.edge)
                 }
             }
+            item.need?.let { NeedBody(it, links, onOpenSession) }
             for (p in remember(q.detail) { detailParts(q.detail) }) when (p) {
                 is DetailPart.Markdown -> MarkdownText(p.text, links, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface))
                 is DetailPart.Tickets -> TicketList(p.rows, links)

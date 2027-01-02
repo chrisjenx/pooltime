@@ -27,7 +27,8 @@ fun secondsLeft(at: Long, now: Long, most: Long = BoardAnswers.HOLD_MS): Int = (
  */
 fun standLine(item: BoardItem, board: String, now: Long, offset: (Long) -> Long = ::localOffsetMs): String? {
     val a = item.answer
-    val name = item.of ?: board
+    // A session that waits gets its answer itself: its assistant has no part in it.
+    val name = if (item.need != null) askerOf(item) else item.of ?: board
     val to = goesTo(item, name)
     return when (item.stand) {
         Stand.Asks -> when (a?.step) {
@@ -58,7 +59,7 @@ fun standLine(item: BoardItem, board: String, now: Long, offset: (Long) -> Long 
 }
 
 /** Whom the answer to [item] goes to: the session that asks, or the one whose list it is on ([name]). */
-fun goesTo(item: BoardItem, name: String): String = if (item.answer?.straight == true) askerOf(item) else item.of ?: name
+fun goesTo(item: BoardItem, name: String): String = if (item.need != null || item.answer?.straight == true) askerOf(item) else item.of ?: name
 
 private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item)} didn't take ${quoted(item.answer?.label.orEmpty())} directly, so it goes through $name"
 

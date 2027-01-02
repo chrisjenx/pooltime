@@ -96,7 +96,7 @@ class AssistantViewModelTest {
         val turns = Turns(lists, scope.backgroundScope) { api }
         var done = 0
 
-        fun screen(first: String = "", answering: Boolean = first.isEmpty()) = AssistantViewModel(first, answering, state, lists, answers, pictures, filter, turns, now).also { vm ->
+        fun screen(first: String = "", answering: Boolean = first.isEmpty()) = AssistantViewModel(first, answering, state, lists, answers, pictures, filter, turns, dev.pooltime.core.needs.NeedAnswers(state, DraftStore(testDriver(), scope.backgroundScope), scope.backgroundScope, now) { api }, null, { api }, now).also { vm ->
             vm.shown()
             scope.backgroundScope.launch { vm.done.collect { done++ } }
             scope.runCurrent()

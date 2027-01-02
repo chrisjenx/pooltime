@@ -2108,6 +2108,10 @@ Where a session asked with no dialog, a view can send your answer as your own ne
 still the last thing the session said. `peek` tells that message: `last`, `{id, text}`. The view shows it to you whole, and the finished
 message under it, before it sends:
 
+A view with no reader of its own, such as the phone app, takes what that message asks from the peek's `wrote`: `asks` (what it
+asks, in its words), `line` (the line an answer can quote), `choices` and `rest`. It is there only where the peek was asked for with
+`shown` and no dialog is open, and only where the server and the machine both list `peek_wrote`.
+
 ```json
 {"text": "Yes", "send_id": "…", "after": {"id": "1f0c…", "line": "Shall I merge #12?"},
  "answers": [{"question": "Shall I merge #12?", "picked": ["Yes"]}]}

@@ -26,6 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.lists.Turn
+import dev.pooltime.core.needs.NeedShown
+import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.vm.AssistantUi
 import dev.pooltime.core.vm.AssistantViewModel
 import dev.pooltime.ui.components.BackPress
@@ -51,12 +53,19 @@ import dev.pooltime.ui.screens.board.QuestionBody
 import dev.pooltime.ui.screens.board.QuestionHead
 import dev.pooltime.ui.screens.board.QuestionList
 import dev.pooltime.ui.screens.board.Reading
+import dev.pooltime.ui.screens.prompt.PromptBody
+import dev.pooltime.ui.screens.prompt.PromptDesk
+import dev.pooltime.ui.screens.transcript.QuestionCard
 import dev.pooltime.ui.screens.board.TellBar
 import dev.pooltime.ui.screens.board.counting
 import dev.pooltime.ui.screens.board.questionKey
 import dev.pooltime.ui.screens.board.rememberNow
+import org.koin.compose.koinInject
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
+
+/** Test tag of the dialog card of a session that waits. */
+const val NEED_DIALOG = "need-dialog"
 
 /**
  * An assistant: what it asks, what was asked of it and how far that is, with its chat a tap away.
@@ -126,6 +135,9 @@ class AssistantPart internal constructor(
     private val beside: MutableState<Boolean>,
     private val onFile: (machine: String, path: String, session: String) -> Unit,
     private val onOpenSession: (String) -> Unit,
+    /** The permission prompts of the session whose wait is open. */
+    private val desk: PromptDesk?,
+    private val onSent: () -> Unit,
 ) {
     var tab by tab
         private set
@@ -187,10 +199,27 @@ class AssistantPart internal constructor(
     @Composable
     private fun Question(links: LinkHandler, onOpenFile: (String) -> Unit, typing: Boolean, choices: Boolean, modifier: Modifier) {
         val item = ui.board.current ?: return
+        desk?.let { return PromptBody(it, rememberNow(false), modifier) }
+        val need = item.need
         QuestionBody(
-            ui.board, item, links, vm::picture, { viewing = it }, onOpenFile, reading, typing, modifier,
-            answers = if (choices) ({ q -> Choices(ui.board, item, q, actions, focus, typing, reading, reading.pane) }) else null,
+            ui.board, item, links, vm::picture, { viewing = it }, onOpenFile, reading, typing, modifier, onOpenSession = onOpenSession,
+            answers = when {
+                need == null -> if (choices) ({ q -> Choices(ui.board, item, q, actions, focus, typing, reading, reading.pane) }) else null
+                // Nothing takes an answer until it is read, nor where it says why not.
+                need.read == null || need.read?.shut != null -> null
+                need.read?.call != null -> ({ _ -> DialogCard(need, links) })
+                else -> ({ q -> Choices(ui.board, item, q, actions, focus, typing, reading, reading.pane) })
+            },
         )
+    }
+
+    /** The card of an open dialog, as the session's own screen has it. */
+    @Composable
+    private fun DialogCard(need: NeedShown, links: LinkHandler) {
+        val call = need.read?.call ?: return
+        Column(Modifier.testTag(NEED_DIALOG)) {
+            QuestionCard(call, busy = false, onLink = links, onAnswer = { text, answers -> if (vm.answerDialog(text, answers)) onSent() })
+        }
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -217,7 +246,10 @@ class AssistantPart internal constructor(
     @Composable
     internal fun Answers(modifier: Modifier, typing: Boolean, fill: Boolean = false, viewer: Boolean = false) = Column(modifier) {
         if (!typing) OfflineStrip(ui)
-        AnswerArea(ui.board, actions, focus, typing, if (fill) Modifier.weight(1f) else Modifier, viewer = viewer, choices = reading.takeIf { fill })
+        // A session's wait has its answers under what it wrote, unless it is read or nothing takes one.
+        val need = ui.board.current?.need
+        // Under a picture there is no field where none would send: a dialog's card, or a wait that takes nothing.
+        if (!(viewer && need != null && (need.read == null || need.read?.shut != null || need.read?.call != null))) AnswerArea(ui.board, actions, focus, typing, if (fill) Modifier.weight(1f) else Modifier, viewer = viewer, desk = desk, choices = reading.takeIf { fill && (need == null || need.read?.let { it.shut == null && it.call == null } == true) })
     }
 
     /** The open question beside the page. */
@@ -290,5 +322,7 @@ private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: 
             onOpenSession = onOpenSession,
         )
     }
-    return AssistantPart(vm, ui, tab, wide, picture, actions, focus, tellFocus, chatFocus, reading, about, beside, onFile, onOpenSession)
+    val prompts: Prompts = koinInject()
+    val desk = current?.prompt?.let { p -> PromptDesk(prompts, p.session, p.prompts, p.session.projectDir, haptics, onOpenSession = { onOpenSession(p.session.sessionId) }, putInChat = null) }
+    return AssistantPart(vm, ui, tab, wide, picture, actions, focus, tellFocus, chatFocus, reading, about, beside, onFile, onOpenSession, desk) { haptics.confirm() }
 }

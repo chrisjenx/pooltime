@@ -24,6 +24,7 @@ class SettingsViewModel(
     private val boards: dev.pooltime.core.board.Boards,
     private val lists: dev.pooltime.core.lists.Lists,
     private val listAnswers: dev.pooltime.core.lists.ListAnswers,
+    private val needAnswers: dev.pooltime.core.needs.NeedAnswers,
     private val setUps: dev.pooltime.core.lists.SetUps,
     private val turns: dev.pooltime.core.lists.Turns,
 ) : ViewModel() {
@@ -56,6 +57,7 @@ class SettingsViewModel(
                 chat.clearAll()
                 boards.clearAll()
                 listAnswers.clearAll()
+                needAnswers.clearAll()
                 setUps.clearAll()
                 turns.clearAll()
                 lists.clearAll()

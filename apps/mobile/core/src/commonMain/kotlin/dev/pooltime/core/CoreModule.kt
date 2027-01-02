@@ -61,7 +61,7 @@ val coreModule: Module = module {
     viewModelOf(::ChatListViewModel)
     viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get(), get()) }
     viewModelOf(::OnboardingViewModel)
-    viewModel { SessionsViewModel(get(), get(), get(), get(), get<dev.pooltime.core.lists.Assistants>().state, get(), get<dev.pooltime.core.lists.Lists>().state, get<dev.pooltime.core.lists.Assistants>().settingUp, get<dev.pooltime.core.lists.SetUps>().state, get()) }
+    viewModel { SessionsViewModel(get(), get(), get(), get(), get<dev.pooltime.core.lists.Assistants>().state, get(), get<dev.pooltime.core.lists.Lists>().state, get<dev.pooltime.core.lists.Assistants>().settingUp, get<dev.pooltime.core.lists.SetUps>().state, get(), get()) }
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)
@@ -91,12 +91,20 @@ val coreModule: Module = module {
     // The assistants' lists, and what their owner answers on them: on the main thread, as the drafts.
     single { dev.pooltime.core.lists.Lists(get<SessionsRepository>().state, CoroutineScope(SupervisorJob() + Dispatchers.Main), files = get()) { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.lists.ListAnswers(get<SessionsRepository>().state, get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
-    single { dev.pooltime.core.lists.Assistants(get(), get(), get<SessionsRepository>().state, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
+    single { dev.pooltime.core.lists.Assistants(get(), get(), get<SessionsRepository>().state, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), get<dev.pooltime.core.needs.NeedAnswers>().state) }
+    single {
+        val typed = get<dev.pooltime.core.lists.ListAnswers>()
+        dev.pooltime.core.needs.NeedAnswers(
+            get<SessionsRepository>().state, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main),
+            // Newer words than those that went stay.
+            arrived = { a -> if (a.words != null && typed.typed(a.list, a.item).trim() == a.words) typed.type(a.list, a.item, "") },
+        ) { get<ConnectionRepository>().api() }
+    }
     single { dev.pooltime.core.lists.Turns(get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.lists.SetUps(get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
     viewModel { (project: String, profile: String) -> dev.pooltime.core.vm.SetUpViewModel(project.ifEmpty { null }, profile.ifEmpty { null }, get<SessionsRepository>().state, get(), get(), get(), get()) }
-    viewModel { (first: String, answering: Boolean) -> dev.pooltime.core.vm.AssistantViewModel(first, answering, get<SessionsRepository>().state, get(), get(), get<dev.pooltime.core.board.Boards>().pictures, get(), get()) }
-    single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull(), get()) }
+    viewModel { (first: String, answering: Boolean) -> dev.pooltime.core.vm.AssistantViewModel(first, answering, get<SessionsRepository>().state, get(), get(), get<dev.pooltime.core.board.Boards>().pictures, get(), get(), get(), get(), { get<ConnectionRepository>().api() }) }
+    single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull(), get(), get()) }
     // Permission prompts: an answer under way outlives the screen. On the main thread, as its words' drafts are.
     single { dev.pooltime.core.prompt.Prompts(get<SessionsRepository>().state, { get<ConnectionRepository>().api() }, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get(), prompts = get()) }

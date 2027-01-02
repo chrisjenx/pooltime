@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pooltime_plugin::{
-    AskingMessage, LastMessage, OpenQuestion, OwnerWords, Peek, Question, QuestionOption, ToolCall,
-    ToolStatus,
+    AskingMessage, LastMessage, OpenQuestion, OwnerWords, Peek, PeekWrote, Question,
+    QuestionOption, ToolCall, ToolStatus,
 };
 use serde_json::Value;
 
@@ -107,6 +107,17 @@ impl ClaudeCli {
                     live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
                 })
                 .unwrap_or_default();
+            }
+            if shown && peek.question.is_none() {
+                peek.wrote = (peek.last.is_some() || peek.asks.is_some()).then(|| {
+                    let w = crate::fleet::wrote::Wrote::of_peek(&peek);
+                    PeekWrote {
+                        asks: w.asks,
+                        line: w.line,
+                        choices: w.choices,
+                        rest: w.rest,
+                    }
+                });
             }
             peek.suggested_reply = state
                 .as_ref()
@@ -1631,6 +1642,38 @@ mod tests {
         assert_eq!(p.suggested_reply.as_deref(), Some("Yes"));
         assert!(p.question.is_some());
         assert!(!p.attached);
+    }
+
+    /// What the phone shows of a question in a session's text comes read from here, so it reads it as the
+    /// view does.
+    #[tokio::test]
+    async fn a_peek_says_what_the_last_message_asks() {
+        let d = tempfile::tempdir().unwrap();
+        let transcript = d.path().join("t.jsonl");
+        let text = "Both are drawn.\n\nWhich do you want?\n\n- red\n- blue";
+        std::fs::write(
+            &transcript,
+            json!({"type": "assistant", "uuid": "00000000-0000-4000-8000-000000000001",
+                "parentUuid": null, "message": {"content": [{"type": "text", "text": text}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let job = d.path().join("jobs/ab12");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            json!({"sessionId": "s-1", "linkScanPath": transcript}).to_string(),
+        )
+        .unwrap();
+        let mut cli = ClaudeCli::new(vec!["false".into()]);
+        cli.config_dir = Some(d.path().to_path_buf());
+        let p = cli.peek_with("s-1", 1, true).await.unwrap();
+        let w = p.wrote.expect("the message asks");
+        assert_eq!(w.line.as_deref(), Some("Which do you want?"));
+        assert_eq!(w.choices, ["red", "blue"]);
+        assert_eq!(w.rest, "Both are drawn.");
+        // Only who asks for what is shown gets it.
+        assert_eq!(cli.peek("s-1", 1).await.unwrap().wrote, None);
     }
 
     /// What the owner said last, typed or in a dialog; what pooltime wrote is none of it, and its
