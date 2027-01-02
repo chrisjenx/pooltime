@@ -48,6 +48,17 @@ fun asks(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
 
 /**
+ * Whether [now] asks something that [then], the same session before, did not: another dialog, or
+ * without one to tell them apart another text.
+ */
+fun asksAnew(now: FleetSession, then: FleetSession?): Boolean = when {
+    !asks(now) -> false
+    then == null || !asks(then) -> true
+    now.dialog != null && then.dialog != null -> now.dialog != then.dialog
+    else -> now.needs != then.needs
+}
+
+/**
  * Waiting for an answer from its owner (as the server's "needs input" push). One whose question
  * another session has on its board isn't ([FleetSession.with]): it is asked there.
  */
