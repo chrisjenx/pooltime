@@ -5,6 +5,7 @@ pub mod app;
 pub mod auth;
 pub mod automated;
 pub mod covers;
+mod db;
 pub mod direct;
 pub mod lists;
 pub mod local_pool;

@@ -37,6 +37,7 @@ mod lists;
 mod mcp;
 mod moves;
 mod peers;
+mod pictures;
 mod prompt;
 pub(super) mod setup;
 mod sync;
@@ -76,6 +77,10 @@ impl ApiError {
     /// The same with `code` for a view to go by, whatever the message says.
     pub(super) fn coded(self, code: &'static str) -> ApiError {
         ApiError(self.0, self.1, Some(code))
+    }
+
+    pub(crate) fn status(&self) -> StatusCode {
+        self.0
     }
 
     pub(crate) fn message(&self) -> &str {
@@ -246,6 +251,10 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/fleet/v1/lists/{id}/questions/{question}/answer",
             post(lists::answer),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/questions/{question}/pictures/{picture}",
+            get(pictures::show),
         )
         .route(
             "/fleet/v1/lists/{id}/requests/{request}/drop",
@@ -862,29 +871,27 @@ struct FileQuery {
     len: Option<u64>,
 }
 
-/// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
-/// part of it (see `Command::ReadFile`). When there is no such file there, it comes from the
-/// machine where a session's folder holds that path ([`elsewhere`]).
-async fn file(
-    State(state): State<Shared>,
-    headers: HeaderMap,
-    Path(machine): Path<String>,
-    Query(q): Query<FileQuery>,
-) -> Result<Response, ApiError> {
-    authorize(&state, &headers, Role::View)?;
-    let since = Instant::now();
-    let span = (q.offset, q.offset.and(q.len));
+/// `path` on `machine`, or its part `span` (offset, length), for a request that came at `since`; and the
+/// other machine and session it came from, if it is not there ([`elsewhere`]).
+async fn read_file(
+    state: &FleetState,
+    machine: &str,
+    path: &str,
+    session_id: Option<String>,
+    span: (Option<u64>, Option<u64>),
+    since: Instant,
+) -> Result<(CommandResult, Option<(String, String)>), ApiError> {
     let command = Command::ReadFile {
-        path: q.path.clone(),
-        session_id: q.session.filter(|s| !s.is_empty()),
+        path: path.to_owned(),
+        session_id,
         offset: span.0,
         len: span.1,
     };
-    let Json(out) = run_command(&state, machine.clone(), command).await?;
+    let Json(out) = run_command(state, machine.to_owned(), command).await?;
     let mut result = out.result;
     let mut from = None;
     if !result.ok && result.error.as_deref().is_some_and(elsewhere::is_missing) {
-        match elsewhere::read(&state, &machine, &q.path, span, since).await {
+        match elsewhere::read(state, machine, path, span, since).await {
             Ok(found) => {
                 result = found.result;
                 from = Some((found.machine, found.session));
@@ -898,6 +905,23 @@ async fn file(
             result.error.unwrap_or_else(|| "file unavailable".into()),
         ));
     }
+    Ok((result, from))
+}
+
+/// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
+/// part of it (see `Command::ReadFile`). When there is no such file there, it comes from the
+/// machine where a session's folder holds that path ([`elsewhere`]).
+async fn file(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(machine): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let since = Instant::now();
+    let span = (q.offset, q.offset.and(q.len));
+    let session = q.session.filter(|s| !s.is_empty());
+    let (result, from) = read_file(&state, &machine, &q.path, session, span, since).await?;
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(result.data.unwrap_or_default())

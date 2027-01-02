@@ -1,7 +1,6 @@
 //! Fleet enrollment and tokens in `fleet.db`: single-use join codes exchanged for bearer tokens,
 //! both stored only as SHA-256 hashes, and each machine's inference proxy key (hashed too).
 
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use super::db::open_private;
 use super::push::PushPrefs;
 use super::rename::RenameError;
 
@@ -325,17 +325,7 @@ fn check_name(role: Role, name: &str) -> anyhow::Result<()> {
 
 impl FleetAuth {
     pub fn open(path: &Path) -> anyhow::Result<FleetAuth> {
-        if let Some(dir) = path.parent() {
-            super::super::tls::create_private_dir(dir)?;
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("create {}", path.display()))?;
-        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = open_private(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS join_codes (
                  code_hash TEXT PRIMARY KEY,
