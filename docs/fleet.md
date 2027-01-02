@@ -3668,19 +3668,19 @@ Your sessions go on reaching the pool directly.
 It works while this Mac is awake. Asleep, nothing is lost: it goes on after.
 
 It is turned on only where the pool runs as a background service (`pooltime service install`), both ports are free and Claude Code is new
-enough; else it says what is in the way, and changes nothing. If it stops halfway, all of it is taken back. It needs a Mac, as
+enough; else it says what is in the way, and changes nothing. If it stops halfway, or you stop it with `Ctrl+C`, all of it is taken back; after a crash, the next `pooltime assistant` or `pooltime fleet off` does that. It needs a Mac, as
 [messages between sessions](#messages) do. A machine that is in a fleet already is left as it is.
 
 `pooltime fleet off` takes it back: it says what goes and asks (`--yes` doesn't).
 
 | Goes | Stays |
 |---|---|
-| the agent's service, the fleet server and its `[fleet]` settings | the pool, its accounts and its other settings |
-| both tokens, also on the server; what else joined since can't reach this Mac any more | your sessions |
+| the agent's service, the fleet server and its `[fleet]` settings (but what you set there from a view, which does nothing while it is off) | the pool, its accounts and its other settings |
+| every token, also on the server: what else joined can't reach this Mac any more | your sessions |
 | what the agent put into your Claude Code profile: the `pooltime-fleet` tools and `crossSessionInbound`. A file that nobody changed meanwhile is again as it was, to the byte | what you said yes to for an assistant: that Claude Code trusts the folder, and the pooltime plugin |
 | the assistants: each is turned off first, as from [its box](#setting-up-an-assistant) | their lists with what you wrote to them, in `~/.pooltime/fleet/fleet.db`. Turned on again, they are there |
 
-It does nothing to a fleet that was set up in another way.
+It does nothing to a fleet that was set up in another way, or that this Mac joined since: what belongs to that stays.
 
 ### The state of a request
 

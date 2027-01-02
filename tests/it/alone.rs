@@ -20,7 +20,8 @@ use serde_json::{json, Value};
 use crate::support::procs::{self, free_port};
 use crate::support::scripts::script;
 
-const WAIT: Duration = Duration::from_secs(90);
+/// Longer than all that one step waits for, on a busy machine.
+const WAIT: Duration = Duration::from_secs(240);
 
 /// Each label's process id is in a file of `$JOBS`; `$JOBS/refuse` names a label it can't start.
 const LAUNCHCTL: &str = r#"#!/bin/sh
@@ -371,9 +372,13 @@ const CLAUDE: &str =
 fn one_yes_turns_it_on_and_fleet_off_leaves_all_as_it_was() {
     let m = Mac::new(CLAUDE);
     m.start_pool();
-    let before = m.theirs();
-    // Twice: the second time it finds what the first left.
-    for _ in 0..2 {
+    // Twice: the second time it finds what the first left, and `.claude.json` as Claude Code writes it.
+    for round in 0..2 {
+        if round == 1 {
+            let text = "{\n  \"numStartups\": 3\n}\n";
+            fs::write(m.profile().join(".claude.json"), text).unwrap();
+        }
+        let before = m.theirs();
         let mut t = m.assistant();
         let asks = t.shows("Turn it on? [Y/n]");
         let asks = asks.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -445,14 +450,78 @@ fn one_yes_turns_it_on_and_fleet_off_leaves_all_as_it_was() {
 
         let (ok, said) = m.run(&["fleet", "off"]);
         assert!(!ok && said.contains("Nothing was changed"), "{said}");
-        let (ok, said) = m.run(&["fleet", "off", "--yes"]);
-        assert!(ok, "{said}");
-        assert!(said.contains("off. Your pool runs as before."), "{said}");
+        let mut t = Terminal::start(m.command(&["fleet", "off"]));
+        t.shows("Turn it off? [y/N]");
+        t.keys("y\r");
+        t.shows("off. Your pool runs as before.");
+        assert_eq!(t.ends(), Some(0));
         m.is_as_before(&before);
     }
     let (ok, said) = m.run(&["fleet", "off", "--yes"]);
     assert!(!ok && said.contains("Nothing to turn off"), "{said}");
+}
+
+/// Ctrl+C takes it back at once; what a killed one leaves goes with `pooltime fleet off`.
+#[test]
+fn what_was_stopped_halfway_is_taken_back() {
+    let m = Mac::new(CLAUDE);
+    m.start_pool();
+    let before = m.theirs();
+    let begun = || {
+        let mut t = m.assistant();
+        t.shows("Turn it on? [Y/n]");
+        t.keys("y\r");
+        let end = Instant::now() + WAIT;
+        while !m.at("pt/fleet/view.toml").exists() {
+            t.text();
+            assert!(Instant::now() < end, "{}", t.text());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        t
+    };
+    let mut t = begun();
+    t.keys("\x03");
+    let text = t.shows("To try again: pooltime assistant");
+    assert!(text.contains("All of it was undone"), "{text}");
+    assert_eq!(t.ends(), Some(1));
     m.is_as_before(&before);
+
+    drop(begun());
+    let record = fs::read_to_string(m.at("pt/fleet/alone.json")).unwrap();
+    assert!(record.contains("between"), "{record}");
+    let (ok, said) = m.run(&["fleet", "off", "--yes"]);
+    assert!(ok, "{said}");
+    m.is_as_before(&before);
+}
+
+/// A fleet that was joined after it was turned on keeps its machine, its view and its service.
+#[test]
+fn a_fleet_joined_since_stays() {
+    let m = Mac::new(CLAUDE);
+    m.start_pool();
+    let config = fs::read(m.at("pt/config.toml")).unwrap();
+    let mut t = m.assistant();
+    t.shows("Turn it on? [Y/n]");
+    t.keys("y\r");
+    t.shows("Set up an assistant for shop");
+    drop(t);
+    for f in ["agent.toml", "view.toml"] {
+        let f = m.at("pt/fleet").join(f);
+        let text = fs::read_to_string(&f).unwrap();
+        let ours = format!("https://127.0.0.1:{}", m.ports.split(',').next().unwrap());
+        assert!(text.contains(&ours), "{}", f.display());
+        fs::write(&f, text.replace(&ours, "https://127.0.0.1:9")).unwrap();
+    }
+    let read = || ["agent.toml", "view.toml"].map(|f| fs::read(m.at("pt/fleet").join(f)).unwrap());
+    let theirs = read();
+    let (ok, said) = m.run(&["fleet", "off", "--yes"]);
+    assert!(
+        ok && said.contains("This Mac joined another fleet since."),
+        "{said}"
+    );
+    assert!(read() == theirs && m.running(AGENT));
+    assert_eq!(fs::read(m.at("pt/config.toml")).unwrap(), config);
+    assert_eq!(m.joined(), 0, "a token of the server here still works");
 }
 
 /// The process of `label` and those it started.
@@ -483,7 +552,7 @@ fn a_service_that_does_not_start_leaves_all_as_it_was() {
     fs::remove_file(m.profile().join(".claude.json")).unwrap();
     m.start_pool();
     let before = m.theirs();
-    // It starts and ends at once, over and over: no agent is ever heard.
+    // launchd takes no service of that name.
     script(
         &m.at("bin/claude"),
         "#!/bin/sh\necho '2.1.358 (Claude Code)'\n",
@@ -537,6 +606,16 @@ fn what_is_in_the_way_is_said_and_nothing_is_changed() {
         "#!/bin/sh\necho '2.0.1 (Claude Code)'\n",
     );
     says("claude update, then run pooltime assistant again.");
+    let file = m.profile().join(".claude.json");
+    let text = fs::read(&file).unwrap();
+    fs::write(&file, "{ // mine\n}").unwrap();
+    let odd = m.theirs();
+    let mut t = m.assistant();
+    let said = t.shows("Correct that file");
+    assert!(said.contains("is not valid JSON"), "{said}");
+    assert_eq!(t.ends(), Some(1));
+    assert_eq!(m.theirs(), odd);
+    fs::write(&file, text).unwrap();
     // No terminal to say yes in, and a no.
     script(&m.at("bin/claude"), CLAUDE);
     let (ok, said) = m.run(&["assistant", "--ports", &m.ports]);

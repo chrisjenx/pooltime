@@ -1110,7 +1110,7 @@ pub(super) fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<Vec<String>>
 /// --restore`, `--auto off`, and `agent service uninstall`): its lines, and whether all went.
 /// `force` (the explicit `--restore`): also put back a sign-in the fleet server can't be asked
 /// about.
-async fn restore_held(
+pub(super) async fn restore_held(
     dir: &std::path::Path,
     cfg: &AgentConfig,
     force: bool,

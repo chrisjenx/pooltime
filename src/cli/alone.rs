@@ -14,14 +14,16 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context};
+use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::claude_code::Profile;
 use crate::config::{Config, FleetCfg, Paths};
 use crate::fleet::agent::{
-    self, mcp::FLEET_MCP_NAME, mcp_relay, peer_settings, peers, AgentConfig,
+    self,
+    mcp::{is_fleet_entry, FLEET_MCP_NAME},
+    mcp_relay, peer_settings, peers, AgentConfig,
 };
 use crate::fleet::list::Running;
 use crate::fleet::proto::capability;
@@ -31,7 +33,7 @@ use crate::fleet::service::{self, Job};
 use crate::fleet::view::client::{self as view_client, Client, ViewConfig};
 use crate::fleet::view::model::wrap;
 use crate::fleet::{ssh, tls};
-use crate::fsutil::FileLock;
+use crate::fsutil::{FileLock, Patch, WriteOutcome};
 use crate::service::{launchd, Backend, Env, Runner, SystemRunner};
 use crate::supervisor::proto::live_state;
 
@@ -80,30 +82,37 @@ pub enum Is {
 }
 
 /// A file of the profile as it was before.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Before {
+    #[default]
     Missing,
     /// As Claude Code writes it: taking a key out again leaves the same bytes.
     Usual,
-    /// Laid out otherwise: kept as it was under this name, until it is off again.
-    Kept(String),
+    /// The same, without `mcpServers`.
+    Bare,
+    /// Laid out otherwise: a copy is kept until it is off again ([`COPIES`]).
+    Kept,
 }
+
+/// The copies of the profile's `settings.json` and `.claude.json`.
+const COPIES: [&str; 2] = ["alone-settings.json", "alone-claude.json"];
 
 /// What was turned on here (`fleet/alone.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
     pub is: Is,
-    machine: String,
-    view: String,
+    /// Its server's address, which tells what was made here from a fleet joined since.
+    url: String,
     /// `CLAUDE_CONFIG_DIR`, when it was set.
     config_dir: Option<PathBuf>,
     /// The agent's service may be there.
     service: bool,
     /// `[fleet]` in `config.toml` was changed.
     server: bool,
-    files: Vec<(PathBuf, Before)>,
+    /// `settings.json` and `.claude.json`.
+    files: Option<[Before; 2]>,
 }
 
 impl Record {
@@ -134,6 +143,20 @@ impl Record {
         let dir = self.config_dir.clone();
         Profile::from_dir(&dir.unwrap_or_else(|| home.join(".claude")), home)
     }
+
+    /// Whether `agent.toml` and `view.toml` are of a fleet that was joined since: those stay as they are.
+    fn joined_since(&self, fleet: &Path) -> anyhow::Result<Since> {
+        let agent =
+            AgentConfig::path(fleet).exists() && AgentConfig::load(fleet)?.server != self.url;
+        let view = ViewConfig::path(fleet).exists() && ViewConfig::load(fleet)?.server != self.url;
+        Ok(Since { agent, view })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Since {
+    agent: bool,
+    view: bool,
 }
 
 /// Why it isn't turned on: what is in the way, and the one thing to do.
@@ -150,8 +173,6 @@ fn stop<T>(says: impl Into<String>, todo: &'static str) -> Result<T, Stop> {
     })
 }
 
-const AGAIN: &str = "Then run pooltime assistant again.";
-
 /// This Mac has something of a fleet that wasn't made here: that is its owner's, and stays as it is.
 fn in_a_fleet(paths: &Paths, cfg: &FleetCfg, record: Option<&Record>, loaded: bool) -> bool {
     let fleet = paths.fleet_dir();
@@ -160,12 +181,12 @@ fn in_a_fleet(paths: &Paths, cfg: &FleetCfg, record: Option<&Record>, loaded: bo
         enabled: cfg.enabled,
         ..FleetCfg::default()
     };
-    there("agent.toml")
-        || there("view.toml")
-        || (record.is_none() && there("fleet.db"))
-        || cfg.enabled
-        || *cfg != bare
-        || loaded
+    // What a view set while it was on stays in `[fleet]`, and is no other fleet.
+    let other = match record {
+        Some(_) => !cfg.bind.is_loopback(),
+        None => there("fleet.db") || *cfg != bare,
+    };
+    there("agent.toml") || there("view.toml") || cfg.enabled || other || loaded
 }
 
 /// Whether launchd has a service of the fleet, whoever's it is: a label is there once for each user.
@@ -211,6 +232,30 @@ fn ports_free(Ports { server, relay }: Ports) -> Result<(), Stop> {
             "Close that program, then run pooltime assistant again.",
         ),
     }
+}
+
+/// The profile's two files can be changed, and put back.
+fn files_fit(profile: &Profile) -> Result<(), Stop> {
+    for file in [&profile.settings_json, &profile.claude_json] {
+        let fits = as_it_is(file).and_then(|(_, _, v)| {
+            let its = v.as_ref().and_then(|v| v[SERVERS].get(FLEET_MCP_NAME));
+            ensure!(
+                its.is_none_or(is_fleet_entry),
+                "{} has an MCP server of yours called {FLEET_MCP_NAME}",
+                file.display()
+            );
+            Ok(())
+        });
+        if let Err(e) = fits {
+            return stop(
+                format!(
+                    "The session list can't be added to Claude Code: {e:#}. Nothing was changed."
+                ),
+                "Correct that file, then run pooltime assistant again.",
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The version in what `claude --version` says: `2.1.358 (Claude Code)`.
@@ -299,6 +344,14 @@ impl Said {
         println!("{} {text}", self.paint("32", "✓"));
     }
 
+    /// The cause in its own words, for whoever looks into it.
+    fn why(&self, e: &anyhow::Error) {
+        let cause: Vec<String> = e.chain().skip(1).map(ToString::to_string).collect();
+        if !cause.is_empty() {
+            self.grey(&format!("  ({})", cause.join(": ")));
+        }
+    }
+
     fn heed(&self, says: &str, todo: &str) {
         for (i, l) in says.lines().flat_map(|l| wrap(l, 74)).enumerate() {
             let sign = if i == 0 {
@@ -348,36 +401,46 @@ fn question(profile: &str) -> [String; 2] {
 
 const UNDO: &str =
     "Undo it with: pooltime fleet off. Your phone and other machines can be added later.";
+const ASSISTANT: &str = "pooltime assistant";
+const OFF: &str = "pooltime fleet off";
 
 /// Turn the session list on, if this Mac has only the pool and its owner says yes. `dir`: where they are.
 pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::Result<Next> {
     let fleet = paths.fleet_dir();
-    let record = Record::load(&fleet)?;
     let said = Said::new();
-    let view = ViewConfig::path(&fleet).exists();
-    match record.as_ref().map(|r| r.is) {
-        Some(Is::On) if view => return Ok(Next::Open { now: false }),
-        // Halfway, or something of it was taken away by hand: back to a start that is known.
-        Some(Is::On | Is::Between) => {
-            if !std::io::stdin().is_terminal() {
-                said.heed(
-                    "Turning the session list on or off stopped halfway.",
-                    FINISH,
-                );
-                return Ok(Next::Over(1));
-            }
+    let halfway = |r: &Record| match r.is {
+        Is::Off => false,
+        Is::Between => true,
+        Is::On => !ViewConfig::path(&fleet).exists(),
+    };
+    let mut record = Record::load(&fleet)?;
+    // Halfway, or something of it was taken away by hand: back to a start that is known.
+    if record.as_ref().is_some_and(halfway) {
+        if !std::io::stdin().is_terminal() {
+            said.heed(
+                "Turning the session list on or off stopped halfway.",
+                FINISH,
+            );
+            return Ok(Next::Over(1));
+        }
+        let Some(_held) = hold(&fleet, &said, ASSISTANT)? else {
+            return Ok(Next::Over(1));
+        };
+        // Whoever held it may have finished it.
+        record = Record::load(&fleet)?;
+        if record.as_ref().is_some_and(halfway) {
             println!("Turning the session list on or off stopped halfway. Taking back what is left of it…");
-            let Some(_held) = hold(&fleet, &said)? else {
-                return Ok(Next::Over(1));
-            };
-            if !undone(paths, &said).await {
+            if let Err(e) = undo(paths).await {
                 said.heed("Not all of it could be undone.", FINISH);
+                said.why(&e);
                 return Ok(Next::Over(1));
             }
             println!();
+            record = Record::load(&fleet)?;
         }
-        _ if view => return Ok(Next::Open { now: false }),
-        _ => {}
+    }
+    if ViewConfig::path(&fleet).exists() {
+        return Ok(Next::Open { now: false });
     }
     if !cfg!(target_os = "macos") {
         let cfg = Config::load_file(paths)?;
@@ -399,15 +462,20 @@ pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::R
         ..Record::default()
     };
     let ports = ports.unwrap_or_default();
-    let fits = match pool_is_ours(&env, &SystemRunner) {
+    let ours = pool_is_ours(&env, &SystemRunner);
+    if !ours && super::client::remote_pool_in_use(paths).is_some() {
+        // A pool of its own is the last thing it needs.
+        return Ok(Next::NotHere);
+    }
+    let fits = match ours {
         false => stop(
             "pooltime doesn't run as a background service here, and the session list runs with it. Nothing \
              was changed.",
             "Start it: pooltime service install, then run pooltime assistant again.",
         ),
-        true => match ports_free(ports) {
+        true => match ports_free(ports).and_then(|()| files_fit(&new.profile(&env.home))) {
             Ok(()) => claude_fits().await,
-            taken => taken,
+            no => no,
         },
     };
     if let Err(Stop { says, todo }) = fits {
@@ -420,7 +488,9 @@ pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::R
     for l in wrap(&does, 80) {
         println!("{l}");
     }
-    said.grey(UNDO);
+    for l in wrap(UNDO, 80) {
+        said.grey(&l);
+    }
     println!();
     if !std::io::stdin().is_terminal() {
         println!("Nothing was changed: run it in a terminal to say yes.");
@@ -430,36 +500,57 @@ pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::R
         println!("Nothing was changed.");
         return Ok(Next::Over(1));
     }
-    let Some(_held) = hold(&fleet, &said)? else {
+    let Some(_held) = hold(&fleet, &said, ASSISTANT)? else {
         return Ok(Next::Over(1));
     };
     // Another one may have turned it on while this one asked.
     if Record::load(&fleet)?.is_some_and(|r| r.is != Is::Off) {
-        said.heed("Something else turned it on meanwhile.", AGAIN);
+        said.heed(
+            "It was turned on in another window meanwhile.",
+            "Run pooltime assistant again to open it.",
+        );
         return Ok(Next::Over(1));
     }
     said.meanwhile("Turning it on. This can take a minute…");
-    let went = turn_on(paths, &env, new, ports, dir).await;
+    let went = tokio::select! {
+        went = turn_on(paths, &env, new, ports, dir) => went,
+        _ = stopped() => Err(anyhow::anyhow!("it was stopped")),
+    };
+    let Err(e) = went else {
+        said.over();
+        return Ok(Next::Open { now: true });
+    };
+    // Before a word is said: the terminal may be gone.
+    let back = undo(paths).await;
     said.over();
-    match went {
-        Ok(()) => Ok(Next::Open { now: true }),
-        Err(e) => {
-            let back = undone(paths, &said).await;
-            let (rest, todo) = match back {
-                true => (
-                    "All of it was undone, and your pool runs as before.",
-                    "To try again: pooltime assistant",
-                ),
-                false => ("Not all of it could be undone.", FINISH),
-            };
-            said.heed(&format!("It didn't turn on: {e}.\n{rest}"), todo);
-            // The cause in its own words, for whoever looks into it.
-            let cause: Vec<String> = e.chain().skip(1).map(ToString::to_string).collect();
-            if !cause.is_empty() {
-                said.grey(&format!("  ({})", cause.join(": ")));
-            }
-            Ok(Next::Over(1))
+    let (rest, todo) = match &back {
+        Ok(()) => (
+            "All of it was undone, and your pool runs as before.",
+            "To try again: pooltime assistant",
+        ),
+        Err(_) => ("Not all of it could be undone.", FINISH),
+    };
+    said.heed(&format!("It didn't turn on: {e}.\n{rest}"), todo);
+    said.why(&e);
+    if let Err(e) = &back {
+        said.grey(&format!("  ({e:#})"));
+    }
+    Ok(Next::Over(1))
+}
+
+/// Ctrl+C, or the terminal is closed.
+async fn stopped() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let hear = |kind| async move {
+        match signal(kind) {
+            Ok(mut s) => drop(s.recv().await),
+            Err(_) => std::future::pending().await,
         }
+    };
+    tokio::select! {
+        () = hear(SignalKind::interrupt()) => {}
+        () = hear(SignalKind::terminate()) => {}
+        () = hear(SignalKind::hangup()) => {}
     }
 }
 
@@ -487,13 +578,13 @@ pub fn repo_name(dir: &Path) -> Option<String> {
 }
 
 /// Only one at a time turns it on or off.
-fn hold(fleet: &Path, said: &Said) -> anyhow::Result<Option<FileLock>> {
+fn hold(fleet: &Path, said: &Said, command: &str) -> anyhow::Result<Option<FileLock>> {
     tls::create_private_dir(fleet)?;
     let lock = FileLock::try_acquire(&fleet.join("alone.lock"))?;
     if lock.is_none() {
         said.heed(
-            "Another pooltime turns the session list on or off right now.",
-            AGAIN,
+            "Another pooltime is turning the session list on or off right now.",
+            &format!("Wait a minute, then run {command} again."),
         );
     }
     Ok(lock)
@@ -542,37 +633,47 @@ async fn turn_on(
 ) -> anyhow::Result<()> {
     let fleet = paths.fleet_dir();
     let profile = record.profile(&env.home);
-    record.is = Is::Between;
-    record.machine = machine_name(&crate::plugins::source::local::short_hostname());
-    record.view = format!("{}-view", record.machine);
-    record.files = vec![
-        as_it_is(&profile.settings_json, &fleet, "alone-settings.json")?,
-        as_it_is(&profile.claude_json, &fleet, "alone-claude.json")?,
+    let machine = machine_name(&crate::plugins::source::local::short_hostname());
+    let view = format!("{machine}-view");
+    let files = [
+        as_it_is(&profile.settings_json)?,
+        as_it_is(&profile.claude_json)?,
     ];
+    record.is = Is::Between;
+    record.url = join_url("127.0.0.1", server);
+    record.files = Some([files[0].0, files[1].0]);
     record.server = true;
     record.save(&fleet)?;
+    for ((before, bytes, _), copy) in files.iter().zip(COPIES) {
+        let copy = fleet.join(copy);
+        // Never through a link that lies there.
+        remove(&copy)?;
+        if *before == Before::Kept {
+            crate::fsutil::atomic_write(&copy, bytes, 0o600)
+                .context("a copy of your Claude Code settings could not be kept")?;
+        }
+    }
 
     weights::rewrite(paths, |text| switch_on(text, server))
         .context("config.toml could not be changed")?;
-    restart_pool(env).context("the pool did not take it in")?;
+    restart_pool(env).context("pooltime could not restart with the session list")?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server));
     let up = async || tokio::net::TcpStream::connect(addr).await.ok();
     until(UP_WITHIN, up)
         .await
-        .context("the server of the list did not answer")?;
+        .context("the session list didn't answer within a minute")?;
 
     let material = tls::load_or_create(&fleet.join("tls"), None)?;
     let auth = FleetAuth::open(&fleet.join("fleet.db"))?;
     let code = |role, name: &str| {
-        let url = join_url("127.0.0.1", server);
         let trust = CodeTrust::Pinned(&material.fingerprint);
-        auth.create_join_code(role, name, JOIN_TTL, &url, trust)
+        auth.create_join_code(role, name, JOIN_TTL, &record.url, trust)
     };
-    let joins = "this Mac could not join its own list";
-    agent::join(&fleet, &code(Role::Machine, &record.machine)?)
+    let joins = "this Mac could not connect to its session list";
+    agent::join(&fleet, &code(Role::Machine, &machine)?)
         .await
         .context(joins)?;
-    view_client::join(&fleet, &code(Role::Admin, &record.view)?)
+    view_client::join(&fleet, &code(Role::Admin, &view)?)
         .await
         .context(joins)?;
     let at = place(dir, &env.home);
@@ -620,13 +721,13 @@ async fn turn_on(
         let told = || {
             let text = std::fs::read(&profile.claude_json).ok()?;
             let v: Value = serde_json::from_slice(&text).ok()?;
-            Some(v["mcpServers"][FLEET_MCP_NAME]["url"] == url)
+            Some(v[SERVERS][FLEET_MCP_NAME]["url"] == url)
         };
         (told() == Some(true) && tools_answer(&cfg, &url).await).then_some(())
     };
     until(UP_WITHIN, tools)
         .await
-        .context("Claude Code's sessions could not reach its tools")?;
+        .context("your Claude Code sessions could not reach the new tools")?;
     record.is = Is::On;
     record.save(&fleet)
 }
@@ -669,7 +770,6 @@ fn restart_pool(env: &Env) -> anyhow::Result<()> {
 fn switch_on(text: &str, port: u16) -> anyhow::Result<String> {
     use toml_edit::{value, Item, Table};
     let mut doc = crate::config::parse_to_edit(text)?;
-    let new = !doc.contains_key("fleet");
     let table = doc.entry("fleet").or_insert_with(|| {
         let mut t = Table::new();
         if !text.is_empty() {
@@ -679,11 +779,10 @@ fn switch_on(text: &str, port: u16) -> anyhow::Result<String> {
     });
     let table = table.as_table_like_mut().context("fleet is not a table")?;
     table.insert("enabled", value(true));
-    if new {
-        table.insert("bind", value("127.0.0.1"));
-        if port != FleetCfg::default().port {
-            table.insert("port", value(i64::from(port)));
-        }
+    table.insert("bind", value("127.0.0.1"));
+    table.remove("port");
+    if port != FleetCfg::default().port {
+        table.insert("port", value(i64::from(port)));
     }
     Ok(doc.to_string())
 }
@@ -706,13 +805,12 @@ fn switch_off(text: &str) -> anyhow::Result<String> {
     Ok(doc.to_string())
 }
 
-/// What `file` is now, so that it can be put back to the byte. Copied only when taking keys out again
-/// would leave it laid out otherwise.
-fn as_it_is(file: &Path, fleet: &Path, name: &str) -> anyhow::Result<(PathBuf, Before)> {
+/// What `file` is now, so that it can be put back to the byte: its bytes, and what they say.
+fn as_it_is(file: &Path) -> anyhow::Result<(Before, Vec<u8>, Option<Value>)> {
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((file.to_owned(), Before::Missing))
+            return Ok((Before::Missing, Vec::new(), None))
         }
         Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
     };
@@ -721,19 +819,23 @@ fn as_it_is(file: &Path, fleet: &Path, name: &str) -> anyhow::Result<(PathBuf, B
     ensure!(v.is_object(), "{} is not a JSON object", file.display());
     let mut usual = serde_json::to_vec_pretty(&v)?;
     usual.push(b'\n');
-    if usual == bytes {
-        return Ok((file.to_owned(), Before::Usual));
-    }
-    crate::fsutil::atomic_write(&fleet.join(name), &bytes, 0o600).context("keep a copy of it")?;
-    Ok((file.to_owned(), Before::Kept(name.to_owned())))
+    let before = match (usual == bytes, v.get(SERVERS).is_some()) {
+        (false, _) => Before::Kept,
+        (true, true) => Before::Usual,
+        (true, false) => Before::Bare,
+    };
+    Ok((before, bytes, Some(v)))
 }
 
-/// Put `file` back to the byte, if nobody else changed anything in it since.
-fn as_it_was(file: &Path, before: &Before, fleet: &Path) -> anyhow::Result<()> {
+const SERVERS: &str = "mcpServers";
+
+/// Put `file` back to the byte, if nobody else changed anything in it since; else take out only what
+/// pooltime's entry left. `copy`: where one was kept.
+fn as_it_was(file: &Path, before: Before, copy: &Path) -> anyhow::Result<()> {
     let kept = match before {
         Before::Usual => return Ok(()),
-        Before::Missing => None,
-        Before::Kept(name) => match std::fs::read(fleet.join(name)) {
+        Before::Missing | Before::Bare => None,
+        Before::Kept => match crate::fsutil::read_own_file(copy) {
             Ok(b) => Some(b),
             // Put back by an earlier try.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -741,33 +843,35 @@ fn as_it_was(file: &Path, before: &Before, fleet: &Path) -> anyhow::Result<()> {
         },
     };
     let was: Value = match &kept {
-        Some(b) => serde_json::from_slice(b)?,
+        Some(b) => serde_json::from_str(b)?,
         None => json!({}),
     };
-    match std::fs::read(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
-        Ok(now) => {
-            let is = serde_json::from_slice::<Value>(&now).ok();
-            if is.as_ref().is_some_and(|v| same(v, &was)) {
-                match &kept {
-                    Some(b) if *b != now => {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mode = std::fs::metadata(file)?.permissions().mode() & 0o777;
-                        // Through a link, as Claude Code's own files may be.
-                        let real = file.canonicalize()?;
-                        crate::fsutil::atomic_write(&real, b, mode)?;
-                    }
-                    Some(_) => {}
-                    None => std::fs::remove_file(file)?,
-                }
-            }
+    let like = |now: &[u8]| serde_json::from_slice::<Value>(now).is_ok_and(|v| same(&v, &was));
+    let changing = || anyhow::anyhow!("{} kept changing", file.display());
+    if let Some(b) = &kept {
+        // Claude Code may write it at the same moment.
+        let out = crate::fsutil::guarded_patch(file, 0o600, 5, |now| {
+            Ok(match now {
+                Some(now) if like(now) => Patch::Write(b.clone().into_bytes()),
+                _ => Patch::Unchanged,
+            })
+        })?;
+        ensure!(!matches!(out, WriteOutcome::GaveUp), changing());
+    }
+    if before == Before::Missing {
+        let look = || std::fs::read(file).ok().filter(|b| like(b));
+        if look().is_some_and(|b| look() == Some(b)) {
+            remove(file)?;
         }
     }
-    if let Before::Kept(name) = before {
-        remove(&fleet.join(name))?;
+    if was.get(SERVERS).is_none() && file.exists() {
+        let out = crate::claude_code::patch_json_keys(file, 0o600, &[SERVERS], |top| {
+            let empty = top.get(SERVERS).is_some_and(|m| *m == json!({}));
+            empty && top.shift_remove(SERVERS).is_some()
+        })?;
+        ensure!(!matches!(out, WriteOutcome::GaveUp), changing());
     }
-    Ok(())
+    remove(copy)
 }
 
 /// The same, but for an empty `mcpServers` that taking the last one out leaves.
@@ -775,8 +879,8 @@ fn same(a: &Value, b: &Value) -> bool {
     let bare = |v: &Value| {
         let mut v = v.clone();
         if let Some(o) = v.as_object_mut() {
-            if o.get("mcpServers").is_some_and(|m| *m == json!({})) {
-                o.shift_remove("mcpServers");
+            if o.get(SERVERS).is_some_and(|m| *m == json!({})) {
+                o.shift_remove(SERVERS);
             }
         }
         v
@@ -793,47 +897,29 @@ fn remove(file: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Take back what the record says was turned on; whether all of it is gone. What didn't go is said.
-async fn undone(paths: &Paths, said: &Said) -> bool {
-    match undo(paths).await {
-        Ok(()) => true,
-        Err(e) => {
-            said.grey(&format!("  ({e:#})"));
-            false
-        }
-    }
-}
-
-/// Each step can be done again, so what stopped halfway is finished by another try.
+/// Take back what the record says was turned on. Each step can be done again, so what stopped halfway is
+/// finished by another try; the tokens stop working also when a step before them fails.
 async fn undo(paths: &Paths) -> anyhow::Result<()> {
     let fleet = paths.fleet_dir();
-    let Some(mut record) = Record::load(&fleet)? else {
-        bail!("nothing was turned on here");
+    // It failed before anything was changed.
+    let Some(mut record) = Record::load(&fleet)?.filter(|r| r.is != Is::Off) else {
+        return Ok(());
     };
     record.is = Is::Between;
     record.save(&fleet)?;
     let env = Env::from_process(paths)?;
-    let profile = record.profile(&env.home);
-    if record.service {
-        // First: it writes into the profile while it runs.
-        let job = Job::new(service::Role::Agent);
-        service::uninstall(&job, paths, service::Options::default())
-            .context("its background service could not be removed")?;
-        let gone = async || (!service_loaded(&env, &SystemRunner)).then_some(());
-        until(UP_WITHIN, gone)
-            .await
-            .context("its background service still runs")?;
-        record.service = false;
-        record.save(&fleet)?;
+    let since = record.joined_since(&fleet);
+    let agent = match &since {
+        Ok(s) if s.agent => Ok(()),
+        // One that can't be read may be another fleet's.
+        Ok(_) => agent_gone(paths, &env, &mut record).await,
+        Err(_) => Ok(()),
+    };
+    if fleet.join("fleet.db").exists() {
+        FleetAuth::open(&fleet.join("fleet.db"))?.revoke_all()?;
     }
-    if AgentConfig::path(&fleet).exists() {
-        super::agent::unbroker_all(&fleet).context("the tools are still in Claude Code")?;
-    }
-    let state = fleet.join(format!("peer-settings-{}.json", profile.id));
-    peer_settings::apply(&profile.settings_json, &state, false)?;
-    for (file, before) in &record.files {
-        as_it_was(file, before, &fleet)?;
-    }
+    let since = since?;
+    agent?;
     if record.server {
         weights::rewrite(paths, switch_off).context("config.toml could not be changed")?;
         // One that doesn't run reads it when it starts.
@@ -843,22 +929,62 @@ async fn undo(paths: &Paths) -> anyhow::Result<()> {
         record.server = false;
         record.save(&fleet)?;
     }
-    if fleet.join("fleet.db").exists() {
-        let auth = FleetAuth::open(&fleet.join("fleet.db"))?;
-        auth.revoke_roles(&record.machine, Some(Role::Machine))?;
-        auth.revoke_roles(&record.view, Some(Role::Admin))?;
+    for copy in COPIES {
+        remove(&fleet.join(copy))?;
     }
-    for f in [
-        "agent.toml",
-        "agent-server.pem",
-        "view.toml",
-        "view-server.pem",
+    for (theirs, file) in [
+        (since.agent, "agent.toml"),
+        (since.agent, "agent-server.pem"),
+        (since.view, "view.toml"),
+        (since.view, "view-server.pem"),
     ] {
-        remove(&fleet.join(f))?;
+        if !theirs {
+            remove(&fleet.join(file))?;
+        }
     }
     record.is = Is::Off;
-    record.files.clear();
+    record.files = None;
     record.save(&fleet)
+}
+
+/// The agent's service, and then what it wrote into the profile while it ran.
+async fn agent_gone(paths: &Paths, env: &Env, record: &mut Record) -> anyhow::Result<()> {
+    let fleet = paths.fleet_dir();
+    let profile = record.profile(&env.home);
+    let job = Job::new(service::Role::Agent);
+    // Its label is there once for each user, and another pooltime home may have it by now.
+    if record.service && service::runs_from(&job, env) {
+        service::uninstall(&job, paths, service::Options::default())
+            .context("its background service could not be removed")?;
+        let gone = async || (!service_loaded(env, &SystemRunner)).then_some(());
+        until(UP_WITHIN, gone)
+            .await
+            .context("its background service still runs")?;
+    }
+    record.service = false;
+    record.save(&fleet)?;
+    if AgentConfig::path(&fleet).exists() {
+        let tools = "the tools are still in Claude Code";
+        let cfg = AgentConfig::load(&fleet)?;
+        super::agent::restore_held(&fleet, &cfg, false).await?;
+        agent::inference::restore_direct(&cfg, record.config_dir.clone(), Some(&paths.home));
+        super::agent::unbroker_all(&fleet).context(tools)?;
+        let left = agent::mcp::load_fleet(&fleet, &profile.id).written;
+        ensure!(left.is_none(), "{tools}");
+        // One that was removed by hand comes back with the next yes.
+        agent::mcp::forget_fleet(&fleet, &profile.id)?;
+    }
+    let state = fleet.join(format!("peer-settings-{}.json", profile.id));
+    peer_settings::apply(&profile.settings_json, &state, false)?;
+    let files = [&profile.settings_json, &profile.claude_json];
+    for ((file, before), copy) in files
+        .iter()
+        .zip(record.files.into_iter().flatten())
+        .zip(COPIES)
+    {
+        as_it_was(file, before, &fleet.join(copy))?;
+    }
+    Ok(())
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -905,8 +1031,16 @@ fn what_goes(profile: &str, assistants: &[String], others: &[String]) -> String 
 pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
     let fleet = paths.fleet_dir();
     let said = Said::new();
-    let record = Record::load(&fleet)?.filter(|r| r.is != Is::Off);
-    let Some(record) = record else {
+    let on_here = || Ok::<_, anyhow::Error>(Record::load(&fleet)?.filter(|r| r.is != Is::Off));
+    let _held = match on_here()? {
+        Some(_) => match hold(&fleet, &said, OFF)? {
+            None => return Ok(1),
+            held => held,
+        },
+        None => None,
+    };
+    // Read again: whoever held it may have changed it.
+    let Some(record) = on_here()? else {
         println!("Nothing to turn off: pooltime assistant didn't turn the session list on here.");
         if AgentConfig::path(&fleet).exists() || ViewConfig::path(&fleet).exists() {
             said.grey(
@@ -916,11 +1050,28 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
         return Ok(1);
     };
     let env = Env::from_process(paths)?;
-    let client = ViewConfig::load(&fleet).and_then(|c| Client::new(&c)).ok();
+    let since = record.joined_since(&fleet)?;
+    let view = ViewConfig::load(&fleet).ok().filter(|_| !since.view);
+    let its = match AgentConfig::load(&fleet).ok().filter(|_| !since.agent) {
+        Some(c) => vec![c.machine],
+        None => Vec::new(),
+    };
+    let its: Vec<String> = its
+        .into_iter()
+        .chain(view.iter().map(|v| v.name.clone()))
+        .collect();
+    let client = view.and_then(|c| Client::new(&c).ok());
     let mut on = Vec::new();
-    if let Some(c) = client.as_ref().filter(|_| record.is == Is::On) {
-        let lists = tokio::time::timeout(Duration::from_secs(10), c.lists()).await;
-        on = lists.ok().and_then(Result::ok).unwrap_or_default();
+    let mut unread = false;
+    if record.is == Is::On {
+        let lists = match &client {
+            Some(c) => tokio::time::timeout(Duration::from_secs(10), c.lists()).await,
+            None => Ok(Err(anyhow::anyhow!("no view"))),
+        };
+        match lists {
+            Ok(Ok(l)) => on = l,
+            _ => unread = true,
+        }
         on.retain(|h| h.running != Running::Off);
     }
     let names: Vec<String> = (on.iter())
@@ -939,7 +1090,7 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
         for role in [Role::Machine, Role::View, Role::Admin] {
             others.extend(auth.active_names(role)?);
         }
-        others.retain(|n| *n != record.machine && *n != record.view);
+        others.retain(|n| !its.contains(n));
         others.sort();
         others.dedup();
     }
@@ -954,6 +1105,16 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
         }
     }
     println!();
+    if since.agent || since.view {
+        println!("This Mac joined another fleet since. What belongs to that stays as it is.\n");
+    }
+    if unread {
+        said.heed(
+            "The session list doesn't answer, so an assistant's session may go on.",
+            "See them with: claude agents",
+        );
+        println!();
+    }
     if !yes {
         if !std::io::stdin().is_terminal() {
             println!("Nothing was changed: run it in a terminal to say yes, or with --yes.");
@@ -964,9 +1125,6 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
             return Ok(1);
         }
     }
-    let Some(_held) = hold(&fleet, &said)? else {
-        return Ok(1);
-    };
     // While the agent still runs: it stops each of them, so that none goes on with nobody to ask.
     for (h, name) in on.iter().zip(&names) {
         let c = client.as_ref().expect("the lists came from it");
@@ -986,8 +1144,8 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
     let gone = undo(paths).await;
     said.over();
     if let Err(e) = gone {
-        said.grey(&format!("  ({e:#})"));
         said.heed("Not all of it is off.", "Try again: pooltime fleet off");
+        said.grey(&format!("  ({e:#})"));
         return Ok(1);
     }
     said.done("off. Your pool runs as before.");

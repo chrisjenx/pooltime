@@ -26,52 +26,65 @@ fn the_pools_settings_come_back_as_they_were() {
             }
         }
     }
-    let more = switch_on("", 3470).unwrap() + "start_on = \"any\"\n";
-    let off: Config = toml::from_str(&switch_off(&more).unwrap()).unwrap();
+    let more = switch_on("", 4001).unwrap() + "start_on = \"any\"\n";
+    let text = switch_off(&more).unwrap();
+    let off: Config = toml::from_str(&text).unwrap();
     assert!(!off.fleet.enabled);
     assert_eq!(off.fleet.start_on.as_str(), "any");
+    // What a view set stays, and keeps nobody from turning it on again.
+    let d = tempfile::tempdir().unwrap();
+    let paths = Paths::under(d.path());
+    let ours = Record::default();
+    assert!(!in_a_fleet(&paths, &off.fleet, Some(&ours), false));
+    assert!(in_a_fleet(&paths, &off.fleet, None, false));
+    let on: Config = toml::from_str(&switch_on(&text, 3470).unwrap()).unwrap();
+    assert!(on.fleet.enabled && on.fleet.bind.is_loopback() && on.fleet.port == 3470);
+    assert!(in_a_fleet(&paths, &on.fleet, Some(&ours), false));
+    let open: Config = toml::from_str("[fleet]\nbind = \"0.0.0.0\"\n").unwrap();
+    assert!(in_a_fleet(&paths, &open.fleet, Some(&ours), false));
 }
 
 #[test]
 fn a_profiles_file_comes_back_to_the_byte_unless_it_was_changed_since() {
     let d = tempfile::tempdir().unwrap();
-    let (f, fleet) = (d.path().join("settings.json"), d.path().join("fleet"));
-    std::fs::create_dir_all(&fleet).unwrap();
+    let (f, copy) = (d.path().join("settings.json"), d.path().join("kept.json"));
     let odd = "{ \"a\":1 }";
+    let (one, two) = ("{\n  \"a\": 1\n}\n", "{\n  \"a\": 2\n}\n");
+    let empty = "{\n  \"a\": 1,\n  \"mcpServers\": {}\n}\n";
+    let empty_two = "{\n  \"a\": 2,\n  \"mcpServers\": {}\n}\n";
     for (was, left, is) in [
         (None, "{}\n", None),
-        (None, "{\"b\": 2}\n", Some("{\"b\": 2}\n")),
-        (
-            Some("{\n  \"a\": 1\n}\n"),
-            "{\n  \"a\": 1\n}\n",
-            Some("{\n  \"a\": 1\n}\n"),
-        ),
-        (
-            Some(odd),
-            "{\n  \"a\": 1,\n  \"mcpServers\": {}\n}\n",
-            Some(odd),
-        ),
-        (Some(odd), "{\n  \"a\": 2\n}\n", Some("{\n  \"a\": 2\n}\n")),
+        (None, "{\n  \"mcpServers\": {}\n}\n", None),
+        (None, empty, Some(one)),
+        (Some(one), one, Some(one)),
+        (Some(one), empty, Some(one)),
+        (Some(one), empty_two, Some(two)),
+        (Some(empty), empty_two, Some(empty_two)),
+        (Some(odd), empty, Some(odd)),
+        (Some(odd), two, Some(two)),
+        (Some(odd), empty_two, Some(two)),
     ] {
         match was {
             Some(t) => std::fs::write(&f, t).unwrap(),
             None => drop(std::fs::remove_file(&f)),
         }
-        let (_, before) = as_it_is(&f, &fleet, "kept.json").unwrap();
+        let (before, bytes, _) = as_it_is(&f).unwrap();
+        if before == Before::Kept {
+            std::fs::write(&copy, bytes).unwrap();
+        }
         std::fs::write(&f, left).unwrap();
         // Twice: a try that stopped after it is done again.
         for _ in 0..2 {
-            as_it_was(&f, &before, &fleet).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&f).ok().as_deref(),
-                is,
-                "{was:?} {left:?}"
-            );
+            as_it_was(&f, before, &copy).unwrap();
+            let now = std::fs::read_to_string(&f).ok();
+            assert_eq!(now.as_deref(), is, "{was:?} {left:?}");
         }
-        assert!(!fleet.join("kept.json").exists());
+        assert!(!copy.exists());
     }
-    std::fs::write(&f, "{half").unwrap();
-    assert!(as_it_is(&f, &fleet, "kept.json").is_err());
+    for bad in ["{half", "", "[]"] {
+        std::fs::write(&f, bad).unwrap();
+        assert!(as_it_is(&f).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -139,4 +152,39 @@ fn a_name_the_server_takes() {
     for odd in ["", "a b", "x.pooltime", &"a".repeat(64)] {
         assert_eq!(machine_name(odd), "this-mac");
     }
+}
+
+#[test]
+fn a_fleet_joined_since_is_told_from_what_was_made_here() {
+    let d = tempfile::tempdir().unwrap();
+    let ours = Record {
+        url: "https://127.0.0.1:3470".into(),
+        ..Record::default()
+    };
+    let since = || ours.joined_since(d.path());
+    let both = |agent, view| Since { agent, view };
+    assert_eq!(since().unwrap(), both(false, false));
+    let agent = |server: &str, alone| {
+        let cert = d.path().join("agent-server.pem");
+        let mut c = AgentConfig::new(server.into(), "t".into(), "mini-1".into(), cert);
+        c.alone = alone;
+        c.save(d.path()).unwrap();
+    };
+    for (server, alone, theirs) in [
+        ("https://127.0.0.1:3470", true, false),
+        // It stopped right after it joined.
+        ("https://127.0.0.1:3470", false, false),
+        ("https://fleet.example.com", true, true),
+    ] {
+        agent(server, alone);
+        assert_eq!(since().unwrap(), both(theirs, false), "{server} {alone}");
+    }
+    agent(&ours.url, true);
+    for (server, theirs) in [(&*ours.url, false), ("https://fleet.example.com", true)] {
+        let view = format!("server = \"{server}\"\ntoken = \"t\"\nname = \"v\"\ncert = \"c\"\n");
+        std::fs::write(d.path().join("view.toml"), view).unwrap();
+        assert_eq!(since().unwrap(), both(false, theirs), "{server}");
+    }
+    std::fs::write(d.path().join("agent.toml"), "half = ").unwrap();
+    assert!(since().is_err());
 }
