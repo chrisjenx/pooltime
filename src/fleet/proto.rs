@@ -3959,8 +3959,11 @@ pub struct Prepare {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SetupFound {
-    /// Claude Code there can call the fleet server: not where its certificate is pinned.
+    /// Claude Code there can call the fleet server's tools: not where its certificate is pinned.
     pub reaches: bool,
+    /// The machine is a fleet of its own (`pooltime assistant` made it one): the port its tools go through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alone: Option<u16>,
     /// The repository's folder, when Claude Code doesn't trust it yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub untrusted: Option<String>,

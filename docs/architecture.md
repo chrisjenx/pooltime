@@ -24,7 +24,7 @@ sign-in when no daemon runs).
 
 | Module | Responsibility |
 |---|---|
-| `main.rs`, `cli/` | clap entry point; one file per command (`setup`, `doctor`, `accounts`, ...); `cli/client.rs` finds the daemon (or the remote pool set up with `pool use-remote`) and talks to it; `cli/overview.rs` is bare `pooltime` |
+| `main.rs`, `cli/` | clap entry point; one file per command (`setup`, `doctor`, `accounts`, ...); `cli/client.rs` finds the daemon (or the remote pool set up with `pool use-remote`) and talks to it; `cli/overview.rs` is bare `pooltime`; `cli/alone.rs` turns the fleet on for one Mac alone (`pooltime assistant` with only the pool) and off again (`pooltime fleet off`) |
 | `config.rs` | `config.toml`, `POOLTIME_*` overlay, defaults, data-dir `Paths` |
 | `server/` | `daemon` (boot), `router` (routes + middleware), `auth`, `inference` (`/v1/messages` and the failover loop), `count_tokens`, `fallback` (cross-provider), `classifier`, `models_route`, `health`, `shutdown` (drain, handoff), `handoff` (a supervised worker's side), `mgmt` (management API), `journal_api`, `analytics_api`, `routing_preview`, `dashboard` |
 | `providers/` | the `Provider` trait; `anthropic/` (passthrough proxy, OAuth refresh, rate-limit headers, usage poll, catalog) and `openai/` (Codex: request/stream translation, OAuth, usage, catalog); `stream_guard` (shared stream pump) |
@@ -45,7 +45,7 @@ sign-in when no daemon runs).
 | `upstream.rs` | HTTP client with header-wait, per-read idle and per-attempt deadlines; no decompression |
 | `dnswatch.rs` | per-host DNS health of upstream sends: after a host's lookup fails, fail fast but let one real lookup through every 2 s (at most 5 s of skipping), one log line per host outage, lasting outages for `doctor` and the status API |
 | `sse.rs` | SSE parser (observer for Anthropic, parser for Codex translation) |
-| `fsutil.rs` | atomic writes, guarded read-modify-write, flock |
+| `fsutil.rs` | atomic writes, guarded read-modify-write (under Claude Code's own lock where it has one, `fsutil/claude_lock.rs`), flock |
 | `logging.rs` | tracing setup, log pruning, request ids, header redaction, debug mode |
 | `errors.rs` | classified failure kinds (never upstream text) |
 | `client_keys.rs`, `remote_admin.rs` | keys for Claude Code outside the fleet (`pooltime keys`); the key that manages this pool from another machine |

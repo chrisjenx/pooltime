@@ -4,8 +4,13 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use tempfile::NamedTempFile;
+
+mod claude_lock;
+pub use claude_lock::Busy;
+use claude_lock::Lock;
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
@@ -181,7 +186,8 @@ pub enum WriteOutcome {
     /// The closure asked for no change, or the new bytes equal the current ones.
     Unchanged,
     Written,
-    /// The file kept changing under us for every attempt; nothing was written.
+    /// The file kept changing under us for every attempt, or Claude Code's lock on it wasn't to
+    /// be had ([`Busy::LATER`]); nothing was written.
     GaveUp,
 }
 
@@ -239,18 +245,27 @@ fn current_stamp(path: &Path) -> io::Result<Option<Stamp>> {
 /// `retries + 1` calls to `f`), then `GaveUp`. An existing file keeps its mode;
 /// a new one is created with `mode`.
 ///
-/// A write landing in the few microseconds between the re-stat and the rename
-/// cannot be detected without a lock Claude Code does not take; that window is
-/// inherent to the approach. Symlinks are followed (see [`resolve_final`]) so
+/// A file Claude Code saves under a lock of its own is renamed under that lock:
+/// what it is saving at that moment would undo ours otherwise. The lock is taken
+/// last, once the new bytes are on disk, so Claude Code is kept waiting for the
+/// re-stat and the rename only. Of several tries only the last is made under it as a
+/// whole: nobody who takes the lock can spoil that one. `busy` says what happens when
+/// it can't be had; a file left as it is needs none.
+///
+/// A write by one who takes no lock, in the few microseconds between the re-stat
+/// and the rename, cannot be detected. Symlinks are followed (see [`resolve_final`]) so
 /// the link itself is never replaced.
 pub fn guarded_patch(
     path: &Path,
     mode: u32,
     retries: u8,
+    busy: Busy,
     mut f: impl FnMut(Option<&[u8]>) -> anyhow::Result<Patch>,
 ) -> anyhow::Result<WriteOutcome> {
-    for _ in 0..=retries {
-        let path = resolve_final(path)?;
+    let named = path;
+    let (mut lock, mut wait) = (None, busy.wait);
+    for n in 0..=retries {
+        let path = resolve_final(named)?;
         let path = path.as_path();
         let read = read_with_stamp(path)?;
         let (current, stamp, file_mode) = match &read {
@@ -265,10 +280,28 @@ pub fn guarded_patch(
             return Ok(WriteOutcome::Unchanged);
         }
         let tmp = staged_temp(path, &new, file_mode, Durability::Full)?;
+        let held = lock.get_or_insert_with(|| {
+            let began = Instant::now();
+            let got = claude_lock::take(named, wait);
+            wait = wait.saturating_sub(began.elapsed()); // For all tries together.
+            got
+        });
+        match held {
+            Lock::Held(l) if !l.good() => {
+                lock = None; // Another has it by now.
+                continue;
+            }
+            Lock::Busy if !busy.write => return Ok(WriteOutcome::GaveUp),
+            _ => {}
+        }
         if current_stamp(path)? != stamp {
+            if n + 1 < retries {
+                lock = None;
+            }
             continue; // `tmp` is dropped (deleted) here.
         }
         tmp.persist(path).map_err(|e| e.error)?;
+        drop(lock);
         fsync_dir(parent_of(path))?;
         return Ok(WriteOutcome::Written);
     }
@@ -535,7 +568,7 @@ mod tests {
             .unwrap();
         let before = fs::metadata(&p).unwrap();
 
-        let out = guarded_patch(&p, 0o600, 3, |cur| {
+        let out = guarded_patch(&p, 0o600, 3, Busy::WRITE, |cur| {
             assert_eq!(cur, Some(&b"{}"[..]));
             Ok(Patch::Unchanged)
         })
@@ -547,7 +580,7 @@ mod tests {
 
         // Absent file: closure sees None; Unchanged creates nothing.
         let q = dir.path().join("absent.json");
-        let out = guarded_patch(&q, 0o600, 3, |cur| {
+        let out = guarded_patch(&q, 0o600, 3, Busy::WRITE, |cur| {
             assert!(cur.is_none());
             Ok(Patch::Unchanged)
         })
@@ -556,11 +589,17 @@ mod tests {
         assert!(!q.exists());
 
         // Absent + Write creates with the requested mode; existing keeps its mode.
-        let out = guarded_patch(&q, 0o600, 3, |_| Ok(Patch::Write(b"new".to_vec()))).unwrap();
+        let out = guarded_patch(&q, 0o600, 3, Busy::WRITE, |_| {
+            Ok(Patch::Write(b"new".to_vec()))
+        })
+        .unwrap();
         assert_eq!(out, WriteOutcome::Written);
         assert_eq!(fs::read(&q).unwrap(), b"new");
         assert_eq!(mode_of(&q), 0o600);
-        let out = guarded_patch(&p, 0o600, 3, |_| Ok(Patch::Write(b"{\"a\":1}".to_vec()))).unwrap();
+        let out = guarded_patch(&p, 0o600, 3, Busy::WRITE, |_| {
+            Ok(Patch::Write(b"{\"a\":1}".to_vec()))
+        })
+        .unwrap();
         assert_eq!(out, WriteOutcome::Written);
         assert_eq!(fs::read(&p).unwrap(), b"{\"a\":1}");
         assert_eq!(mode_of(&p), 0o644);
@@ -572,7 +611,7 @@ mod tests {
         let p = dir.path().join("settings.json");
         fs::write(&p, b"a=1\n").unwrap();
         let mut calls = 0;
-        let out = guarded_patch(&p, 0o600, 3, |cur| {
+        let out = guarded_patch(&p, 0o600, 3, Busy::WRITE, |cur| {
             calls += 1;
             if calls == 1 {
                 // Simulate Claude Code writing between our read and our rename.
@@ -596,7 +635,7 @@ mod tests {
         let p = dir.path().join("settings.json");
         fs::write(&p, b"x").unwrap();
         let mut calls = 0u32;
-        let out = guarded_patch(&p, 0o600, 2, |_| {
+        let out = guarded_patch(&p, 0o600, 2, Busy::WRITE, |_| {
             calls += 1;
             // Always changes under us (size grows, so the stamp differs).
             fs::write(&p, "x".repeat(calls as usize + 1)).unwrap();
@@ -679,7 +718,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
         let link = home.join("settings.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let out = guarded_patch(&link, 0o600, 3, |cur| {
+        let out = guarded_patch(&link, 0o600, 3, Busy::WRITE, |cur| {
             assert_eq!(cur, Some(&b"old"[..]));
             Ok(Patch::Write(b"new".to_vec()))
         })
@@ -709,7 +748,10 @@ mod tests {
         std::os::unix::fs::symlink("b/mid", &link).unwrap();
         atomic_write(&link, b"w1", 0o600).unwrap();
         assert_eq!(fs::read(&real).unwrap(), b"w1");
-        guarded_patch(&link, 0o600, 3, |_| Ok(Patch::Write(b"w2".to_vec()))).unwrap();
+        guarded_patch(&link, 0o600, 3, Busy::WRITE, |_| {
+            Ok(Patch::Write(b"w2".to_vec()))
+        })
+        .unwrap();
         assert_eq!(fs::read(&real).unwrap(), b"w2");
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("b/mid"));
         assert_eq!(
@@ -733,7 +775,7 @@ mod tests {
         assert_eq!(mode_of(&target), 0o600);
 
         fs::remove_file(&target).unwrap();
-        let out = guarded_patch(&link, 0o640, 3, |cur| {
+        let out = guarded_patch(&link, 0o640, 3, Busy::WRITE, |cur| {
             assert!(cur.is_none());
             Ok(Patch::Write(b"patched".to_vec()))
         })
@@ -755,7 +797,12 @@ mod tests {
         std::os::unix::fs::symlink("b", &a).unwrap();
         std::os::unix::fs::symlink("a", &b).unwrap();
         assert!(atomic_write(&a, b"x", 0o600).is_err());
-        assert!(guarded_patch(&a, 0o600, 3, |_| Ok(Patch::Write(b"x".to_vec()))).is_err());
+        assert!(
+            guarded_patch(&a, 0o600, 3, Busy::WRITE, |_| Ok(Patch::Write(
+                b"x".to_vec()
+            )))
+            .is_err()
+        );
         assert!(fs::symlink_metadata(&a).unwrap().file_type().is_symlink());
     }
 }

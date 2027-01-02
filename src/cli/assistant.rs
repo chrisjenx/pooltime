@@ -1,9 +1,11 @@
 //! `pooltime assistant`: the session list, opened on the way to an assistant for this folder's repository.
+//! Somebody who has only the pool is asked first whether to turn that list on ([`super::alone`]).
 
 use std::io::IsTerminal;
 
 use clap::Args;
 
+use super::alone::{self, Next};
 use crate::config::Paths;
 use crate::fleet::view;
 use crate::fleet::view::client::{Client, ViewConfig};
@@ -13,6 +15,9 @@ pub struct AssistantArgs {
     /// The Claude Code profile it runs in (`claude-work`, `default`); by default as `pooltime view`.
     #[arg(long, value_name = "ID")]
     pub profile: Option<String>,
+    /// Other ports than 3470 and 3466 for the session list, when this turns it on.
+    #[arg(long, hide = true, value_name = "SERVER,RELAY")]
+    pub ports: Option<alone::Ports>,
     /// As of `pooltime view`.
     #[arg(long, hide = true)]
     pub start_check: bool,
@@ -34,9 +39,15 @@ pub async fn run(paths: &Paths, args: AssistantArgs) -> anyhow::Result<i32> {
     if args.start_check {
         return view::upgrade::start_check(|| Client::new(&ViewConfig::load(&dir)?).map(drop));
     }
-    if !ViewConfig::path(&dir).exists() {
-        println!("{OFF}");
-        return Ok(1);
+    let here = std::env::current_dir()?;
+    match alone::offer(paths, &here, args.ports).await? {
+        Next::Open { now: true } => alone::say_on(alone::repo_name(&here).as_deref()),
+        Next::Open { now: false } => {}
+        Next::NotHere => {
+            println!("{OFF}");
+            return Ok(1);
+        }
+        Next::Over(code) => return Ok(code),
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!("{NO_TERMINAL}");

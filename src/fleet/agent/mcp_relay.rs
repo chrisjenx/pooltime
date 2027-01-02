@@ -55,7 +55,7 @@ const WAIT_MAX: Duration = Duration::from_secs(2);
 const BODY_LIMIT: usize = 16 << 20;
 
 /// The file in the agent's fleet folder that holds the relay's key (0600).
-const KEY_FILE: &str = "mcp-relay.key";
+pub(crate) const KEY_FILE: &str = "mcp-relay.key";
 
 /// How long until a key that couldn't be written is tried again.
 pub(super) const KEY_RETRY: Duration = Duration::from_secs(5);

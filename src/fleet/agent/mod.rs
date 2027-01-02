@@ -183,6 +183,8 @@ fn joined_config(
     );
     let mut cfg = match old {
         Some(old) => AgentConfig {
+            // It says something of the server it was set for.
+            alone: old.alone && old.server == server,
             server,
             token,
             machine,
@@ -226,7 +228,8 @@ pub fn setup_claude_env(
     std::fs::create_dir_all(config_dir)
         .with_context(|| format!("create {}", config_dir.display()))?;
     let mut bad_env = false;
-    let outcome = crate::claude_code::patch_json_mode(&path, 0o600, |settings| {
+    let busy = crate::fsutil::Busy::WRITE;
+    let outcome = crate::claude_code::patch_json_mode(&path, 0o600, busy, |settings| {
         let env = settings
             .entry("env")
             .or_insert_with(|| Value::Object(Default::default()));

@@ -140,7 +140,13 @@ fn serves(m: &MachineInfo, profile: &str) -> bool {
 /// What a machine found that it lacks; the first that stops comes first.
 fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
     let mut out = Vec::new();
-    if !found.reaches {
+    if let (false, Some(port)) = (found.reaches, found.alone) {
+        out.push(missing(
+            "relay",
+            format!("{}.", crate::fleet::setup::relay_gone(port)),
+            "Close the program that uses it: this goes on by itself then.",
+        ));
+    } else if !found.reaches {
         out.push(missing(
             "address",
             "An assistant can't reach pooltime's server yet: that needs a public https address, as Claude Code \
@@ -148,6 +154,12 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
             "How to give it one: https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md",
         ));
     }
+    let terminal = |with: &str| match found.alone {
+        Some(_) => format!("In another terminal on this Mac{with}: gh auth login"),
+        None => {
+            format!("In a terminal{with}: pooltime ssh {m}, then gh auth login --insecure-storage")
+        }
+    };
     let github = match found.github {
         Github::Seen | Github::Unknown => None,
         Github::SignedOut => Some(Missing {
@@ -158,7 +170,7 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
                     "GitHub isn't signed in on {m}. Without it the assistant can't see your issues and \
                      pull requests, or whether something is merged."
                 ),
-                &format!("In a terminal: pooltime ssh {m}, then gh auth login --insecure-storage"),
+                &terminal(""),
             )
         }),
         Github::NotSeen => Some(Missing {
@@ -169,10 +181,7 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
                     "The GitHub account on {m} can't see this repository. Without that the assistant \
                      can't see your issues and pull requests, or whether something is merged."
                 ),
-                &format!(
-                    "In a terminal, with an account that can: pooltime ssh {m}, then gh auth login \
-                     --insecure-storage"
-                ),
+                &terminal(", with an account that can"),
             )
         }),
     };
@@ -200,6 +209,8 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
     out.sort_by_key(|m| !m.stops);
     out
 }
+
+const AWAKE: &str = "works only while this Mac is awake";
 
 fn says(has: bool) -> &'static str {
     match has {
@@ -285,6 +296,14 @@ pub(in super::super) async fn check(
     v["profile"] = json!(profile);
     v["machine"] = json!(machine);
     v["says"] = json!(says(there));
+    if found.alone.is_some() {
+        // It is the machine they work at, which sleeps when they close it.
+        v["says"] = json!(match there {
+            true => AWAKE,
+            false => "works only while this Mac is awake, gets the repository from GitHub first",
+        });
+        v["asleep"] = json!("asleep, nothing is lost: it goes on after");
+    }
     v["has"] = json!(there);
     v["missing"] = json!(all);
     if prepare != Prepare::default() {

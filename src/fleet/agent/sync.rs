@@ -24,7 +24,7 @@ use super::share::{
 };
 use crate::fleet::proto::{ShareStatus, SyncChange, SyncFile, SyncIndex, SyncOutcome};
 use crate::fleet::sync as rules;
-use crate::fsutil::{atomic_write, guarded_patch, Patch, WriteOutcome};
+use crate::fsutil::{atomic_write, guarded_patch, Busy, Patch, WriteOutcome};
 
 /// Stands for this machine's own `pooltime` in a shared pooltime `statusLine`.
 pub const BIN_MARK: &str = "@@POOLTIME_BIN@@";
@@ -2403,6 +2403,7 @@ impl Engine {
                     &self.ctx.claude_json,
                     0o600,
                     &["mcpServers"],
+                    Busy::LATER,
                     |top| {
                         let current = top
                             .get("mcpServers")
@@ -2476,6 +2477,7 @@ impl Engine {
                         &self.ctx.state_dir,
                         &self.ctx.profile,
                         &[self.main_of(repo)],
+                        Busy::LATER,
                     )?;
                 }
                 Ok(true)
@@ -2586,6 +2588,7 @@ impl Engine {
             &self.ctx.claude_json,
             0o600,
             &["projects"],
+            Busy::LATER,
             |top| {
                 let projects = top
                     .entry("projects")
@@ -2810,7 +2813,7 @@ fn guarded_write(
     mut f: impl FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>>,
 ) -> Result<bool> {
     let mut skipped = false;
-    let outcome = guarded_patch(path, 0o600, 2, |current| {
+    let outcome = guarded_patch(path, 0o600, 2, Busy::LATER, |current| {
         if current.map(rules::sha256_hex) != *expect {
             skipped = true;
             return Ok(Patch::Unchanged);
@@ -3661,7 +3664,7 @@ pub fn apply_secrets(
     if during != before {
         save_written(state_dir, profile, &during)?;
     }
-    let outcome = crate::claude_code::patch_json(settings, |top| {
+    let outcome = crate::claude_code::patch_json_later(settings, |top| {
         let mut changed = false;
         let env = top
             .entry("env".to_owned())

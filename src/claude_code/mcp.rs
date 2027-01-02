@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use super::snapshot::{self, SnapshotState};
 use super::{patch_json_keys, Profile};
 use crate::config::Paths;
-use crate::fsutil::WriteOutcome;
+use crate::fsutil::{Busy, WriteOutcome};
 
 /// Our key under `mcpServers`.
 pub const MCP_SERVER_NAME: &str = "pooltime";
@@ -95,7 +95,8 @@ pub fn register(
 ) -> anyhow::Result<WriteOutcome> {
     let entry = mcp_entry(url, token);
     let mut foreign = false;
-    let out = patch_json_keys(&p.claude_json, NEW_FILE_MODE, &[SERVERS_KEY], |obj| {
+    let (file, keys, busy) = (&p.claude_json, &[SERVERS_KEY], Busy::WRITE);
+    let out = patch_json_keys(file, NEW_FILE_MODE, keys, busy, |obj| {
         let r = put_entry(obj, &entry, false);
         foreign = r.is_none();
         r == Some(true)
@@ -115,7 +116,8 @@ pub fn register(
 /// Remove `mcpServers.pooltime` and nothing else (absent, or no file = `Unchanged`), and clear
 /// the snapshot mark.
 pub fn unregister(paths: &Paths, p: &Profile) -> anyhow::Result<WriteOutcome> {
-    let out = patch_json_keys(&p.claude_json, NEW_FILE_MODE, &[SERVERS_KEY], |obj| {
+    let (file, keys, busy) = (&p.claude_json, &[SERVERS_KEY], Busy::WRITE);
+    let out = patch_json_keys(file, NEW_FILE_MODE, keys, busy, |obj| {
         obj.get_mut(SERVERS_KEY)
             .and_then(Value::as_object_mut)
             .and_then(|s| s.shift_remove(MCP_SERVER_NAME))

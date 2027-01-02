@@ -154,7 +154,7 @@ fn patch(
     settings: &Path,
     f: impl FnMut(&mut serde_json::Map<String, Value>) -> bool,
 ) -> Result<WriteOutcome> {
-    let out = crate::claude_code::patch_json(settings, f)?;
+    let out = crate::claude_code::patch_json_later(settings, f)?;
     ensure!(
         out != WriteOutcome::GaveUp,
         "settings.json kept changing; {LOCAL_KEY} not updated"

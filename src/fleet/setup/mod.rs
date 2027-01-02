@@ -25,6 +25,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Why an assistant has no tools on a machine that is its own fleet.
+pub fn relay_gone(port: u16) -> String {
+    format!("The assistant can't reach its tools: another program on this Mac uses port {port}")
+}
+
 #[cfg(test)]
 mod tests;
 
