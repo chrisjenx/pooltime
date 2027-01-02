@@ -20,8 +20,24 @@ jobs:
     name: android (build + host tests)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      ios: ${{ steps.ios.outputs.ios }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A pull request's merge commit and its base.
+          fetch-depth: 2
+      # Here and not in a job of its own; before the tests, so that it says so when they fail too.
+      - name: whether the iPhone job is needed
+        id: ios
+        working-directory: .
+        run: |
+          ios=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            ios=$(sh scripts/ci-needs-macos.sh --ios HEAD^1 HEAD)
+          fi
+          echo "iPhone job needed: $ios"
+          echo "ios=$ios" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@v4
         with:
           distribution: zulu
@@ -45,6 +61,10 @@ jobs:
 
   ios:
     name: ios (simulator tests + app build)
+    # Macs are few: on a pull request only for iPhone code and the build (scripts/ci-needs-macos.sh),
+    # always on main. Runs unless that was a plain no, also when the Android job failed.
+    needs: android
+    if: ${{ !cancelled() && needs.android.outputs.ios != 'false' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
