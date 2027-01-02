@@ -6,12 +6,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use serde_json::{Map, Value};
 
 use super::config::AgentConfig;
 use crate::claude_code::{patch_json_keys, Profile};
-use crate::fsutil::WriteOutcome;
+use crate::fsutil::{Busy, WriteOutcome};
 
 const PROJECTS: &str = "projects";
 const ACCEPTED: &str = "hasTrustDialogAccepted";
@@ -53,7 +53,7 @@ pub fn trust(file: &Path, repo: &Path) -> anyhow::Result<bool> {
     }
     let key = repo.to_string_lossy().into_owned();
     let mut foreign = false;
-    let out = patch_json_keys(file, NEW_FILE_MODE, &[PROJECTS], |obj| {
+    let out = patch_json_keys(file, NEW_FILE_MODE, &[PROJECTS], Busy::WRITE, |obj| {
         let projects = obj
             .entry(PROJECTS)
             .or_insert_with(|| Value::Object(Map::new()));
@@ -92,7 +92,8 @@ pub fn trust(file: &Path, repo: &Path) -> anyhow::Result<bool> {
 
 /// Mark each of `repos` (absolute paths) trusted in the `.claude.json` at `file`, in one write,
 /// as [`trust`] does one: the repos newly trusted. Nothing is written when all already are.
-pub fn trust_all(file: &Path, repos: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+/// `busy`: what it does while Claude Code is saving the file.
+pub fn trust_all(file: &Path, repos: &[PathBuf], busy: Busy) -> anyhow::Result<Vec<PathBuf>> {
     let repos: Vec<&PathBuf> = repos.iter().filter(|r| r.is_absolute()).collect();
     if repos.is_empty() {
         return Ok(Vec::new());
@@ -102,7 +103,7 @@ pub fn trust_all(file: &Path, repos: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>>
     }
     let mut foreign = false;
     let mut added = Vec::new();
-    let out = patch_json_keys(file, NEW_FILE_MODE, &[PROJECTS], |obj| {
+    let out = patch_json_keys(file, NEW_FILE_MODE, &[PROJECTS], busy, |obj| {
         added.clear();
         let projects = obj
             .entry(PROJECTS)
@@ -201,6 +202,7 @@ pub fn seed_granted(
 /// Take `repos` out of the record of the agent's grants: the owner trusted them
 /// (`pooltime agent trust`), so config sync passes their trust on.
 pub fn disown(state_dir: &Path, profile: &str, repos: &[PathBuf]) -> anyhow::Result<()> {
+    let _one = record_lock();
     let mut record = granted(state_dir, profile);
     let before = record.len();
     for r in repos {
@@ -210,6 +212,14 @@ pub fn disown(state_dir: &Path, profile: &str, repos: &[PathBuf]) -> anyhow::Res
         write_granted(state_dir, profile, &record)?;
     }
     Ok(())
+}
+
+/// The record is read and written as one: grants run on threads of their own.
+fn record_lock() -> std::sync::MutexGuard<'static, ()> {
+    static RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn write_granted(state_dir: &Path, profile: &str, record: &BTreeSet<String>) -> anyhow::Result<()> {
@@ -231,6 +241,7 @@ pub fn grant(
     state_dir: &Path,
     profile: &str,
     repos: &[PathBuf],
+    busy: Busy,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let already = trusted_among(file, repos);
     let new: Vec<PathBuf> = repos
@@ -241,13 +252,31 @@ pub fn grant(
     if new.is_empty() {
         return Ok(Vec::new());
     }
-    let mut record = granted(state_dir, profile);
-    let before = record.len();
-    record.extend(new.iter().map(|r| r.to_string_lossy().into_owned()));
-    if record.len() != before {
-        write_granted(state_dir, profile, &record)?;
+    {
+        let _one = record_lock();
+        let mut record = granted(state_dir, profile);
+        let before = record.len();
+        record.extend(new.iter().map(|r| r.to_string_lossy().into_owned()));
+        if record.len() != before {
+            write_granted(state_dir, profile, &record)?;
+        }
     }
-    trust_all(file, &new)
+    trust_all(file, &new, busy)
+}
+
+/// [`grant`] one folder for a session that starts there now: nobody tries again, and Claude Code
+/// would refuse the folder. It may have to wait, so on a blocking thread.
+pub async fn grant_for_start(
+    file: PathBuf,
+    state_dir: &Path,
+    profile: &str,
+    folder: PathBuf,
+) -> anyhow::Result<()> {
+    let (state_dir, profile) = (state_dir.to_path_buf(), profile.to_owned());
+    tokio::task::spawn_blocking(move || grant(&file, &state_dir, &profile, &[folder], Busy::WRITE))
+        .await
+        .context("trusting a folder panicked")?
+        .map(drop)
 }
 
 /// Which of `repos` the owner trusted (accepted Claude Code's trust prompt, or ran
@@ -480,21 +509,23 @@ mod tests {
         assert_eq!(configured_repos(&cfg), vec![b.clone()]);
         let all = [a.clone(), b.clone(), c.clone()];
         assert_eq!(
-            grant(&file, &state, "p", &[a.clone(), b.clone()]).unwrap(),
+            grant(&file, &state, "p", &[a.clone(), b.clone()], Busy::WRITE).unwrap(),
             vec![b.clone()]
         );
         assert_eq!(trusted_among(&file, &all), [a.clone(), b.clone()]);
         // `a` stays the owner's; `b` is the agent's own.
         assert_eq!(human_trusted(&file, &state, "p", &all), vec![a.clone()]);
-        assert!(grant(&file, &state, "p", std::slice::from_ref(&b))
-            .unwrap()
-            .is_empty());
+        assert!(
+            grant(&file, &state, "p", std::slice::from_ref(&b), Busy::WRITE)
+                .unwrap()
+                .is_empty()
+        );
         let mode = std::fs::metadata(state.join("trust-granted-p.json")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(mode.permissions().mode() & 0o777, 0o600);
         // One write for many.
         let before = std::fs::read(&file).unwrap();
-        assert!(trust_all(&file, &[a.clone(), b.clone()])
+        assert!(trust_all(&file, &[a.clone(), b.clone()], Busy::WRITE)
             .unwrap()
             .is_empty());
         assert_eq!(std::fs::read(&file).unwrap(), before);

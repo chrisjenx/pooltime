@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 use crate::fleet::proto::MachineRole;
 use crate::fleet::proto::{FLEET_MCP_PREFIX, POOL_MCP_PATH};
 use crate::fleet::server::mcp::{repo_segment, valid_name, PROXY_PREFIX};
-use crate::fsutil::{atomic_write, WriteOutcome};
+use crate::fsutil::{atomic_write, Busy, WriteOutcome};
 
 /// The `settings.json` key Claude Code reads MCP denials from.
 pub const DENIED_KEY: &str = "deniedMcpServers";
@@ -820,7 +820,8 @@ pub fn apply_all(
     } else {
         &[SERVERS_KEY]
     };
-    let out = crate::claude_code::patch_json_keys(place.claude_json, 0o600, keys, |top| {
+    let (file, busy) = (place.claude_json, Busy::LATER);
+    let out = crate::claude_code::patch_json_keys(file, 0o600, keys, busy, |top| {
         let mut changed = false;
         {
             let servers = top
@@ -882,7 +883,7 @@ pub fn apply_all(
     // Deny entries: ours are the ones this agent added; an identical one the owner had is theirs.
     let mut ours_now: Vec<String> = Vec::new();
     if place.settings.exists() || !denied.is_empty() {
-        let out = crate::claude_code::patch_json(place.settings, |top| {
+        let out = crate::claude_code::patch_json_later(place.settings, |top| {
             ours_now.clear();
             let had_key = top.contains_key(DENIED_KEY);
             let list = top
@@ -1094,7 +1095,8 @@ fn hold_entries() -> std::sync::MutexGuard<'static, ()> {
 /// Point the agent's entries in `place`'s profile that name `from` at `to` instead (the fleet
 /// server and the loopback relay, either way), and its records of them, without asking the
 /// server: the relay stopped or started listening, or an older agent takes over.
-pub fn repoint(place: &Place, from: &str, to: &str) -> Result<()> {
+/// It may have to wait for another pass.
+pub fn repoint(place: &Place, from: &str, to: &str, busy: Busy) -> Result<()> {
     let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
     // `v` at `to`, when it is an entry at `from`.
     let moved = |v: &Value| {
@@ -1130,7 +1132,8 @@ pub fn repoint(place: &Place, from: &str, to: &str) -> Result<()> {
         if !record.projects.is_empty() {
             keys.push(PROJECTS_KEY);
         }
-        let out = crate::claude_code::patch_json_keys(place.claude_json, 0o600, &keys, |top| {
+        let file = place.claude_json;
+        let out = crate::claude_code::patch_json_keys(file, 0o600, &keys, busy, |top| {
             let mut changed = false;
             for (n, w) in &record.written {
                 changed |= change(top.get_mut(SERVERS_KEY), n, w);
@@ -1255,33 +1258,33 @@ fn apply_owned(
         // `written` is recorded only after the write: recorded before a write that then failed,
         // the missing entry would look like the owner's deletion next pass. A crash after the
         // write is still fine: an entry at the wanted URL counts as the agent's.
-        let out =
-            crate::claude_code::patch_json_keys(place.claude_json, 0o600, &[SERVERS_KEY], |top| {
-                let servers = top
-                    .entry(SERVERS_KEY.to_owned())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                let Some(servers) = servers.as_object_mut() else {
-                    return false;
-                };
-                match &change {
-                    Some(w) => match servers.get(name) {
-                        // Someone wrote one meanwhile.
-                        Some(c) if !ours(c) => false,
-                        Some(c) if c == w => false,
-                        _ => {
-                            servers.insert(name.to_owned(), w.clone());
-                            true
-                        }
-                    },
-                    None => match servers.get(name) {
-                        Some(c) if ours(c) => {
-                            servers.shift_remove(name);
-                            true
-                        }
-                        _ => false,
-                    },
-                }
-            })?;
+        let (file, keys, busy) = (place.claude_json, &[SERVERS_KEY], Busy::LATER);
+        let out = crate::claude_code::patch_json_keys(file, 0o600, keys, busy, |top| {
+            let servers = top
+                .entry(SERVERS_KEY.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Some(servers) = servers.as_object_mut() else {
+                return false;
+            };
+            match &change {
+                Some(w) => match servers.get(name) {
+                    // Someone wrote one meanwhile.
+                    Some(c) if !ours(c) => false,
+                    Some(c) if c == w => false,
+                    _ => {
+                        servers.insert(name.to_owned(), w.clone());
+                        true
+                    }
+                },
+                None => match servers.get(name) {
+                    Some(c) if ours(c) => {
+                        servers.shift_remove(name);
+                        true
+                    }
+                    _ => false,
+                },
+            }
+        })?;
         anyhow::ensure!(
             out != WriteOutcome::GaveUp,
             ".claude.json kept changing; {} not written",
@@ -2138,7 +2141,7 @@ mod tests {
         let read = || serde_json::from_slice::<Value>(&std::fs::read(&cj).unwrap()).unwrap();
         pass(RELAY);
         let at_relay = read();
-        repoint(&place, RELAY, server).unwrap();
+        repoint(&place, RELAY, server, Busy::LATER).unwrap();
         let v = read();
         let at = |v: &Value, n: &str| v["mcpServers"][n]["url"].as_str().unwrap().to_owned();
         assert!(at(&v, "linear").starts_with(server));
@@ -2156,14 +2159,14 @@ mod tests {
         // still its own once it can.
         let good = std::fs::read(&cj).unwrap();
         std::fs::write(&cj, "{half").unwrap();
-        assert!(repoint(&place, RELAY, server).is_err());
+        assert!(repoint(&place, RELAY, server, Busy::LATER).is_err());
         std::fs::write(&cj, good).unwrap();
         pass(server);
         // An entry the owner gave a helper of their own is theirs, at whatever address.
         let mut v = read();
         v["mcpServers"]["linear"]["headersHelper"] = json!("mine");
         std::fs::write(&cj, v.to_string()).unwrap();
-        repoint(&place, server, RELAY).unwrap();
+        repoint(&place, server, RELAY, Busy::LATER).unwrap();
         let after = read();
         assert_eq!(after["mcpServers"]["linear"], v["mcpServers"]["linear"]);
         assert!(at(&after, FLEET_MCP_NAME).starts_with(RELAY));

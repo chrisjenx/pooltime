@@ -45,7 +45,7 @@ sign-in when no daemon runs).
 | `upstream.rs` | HTTP client with header-wait, per-read idle and per-attempt deadlines; no decompression |
 | `dnswatch.rs` | per-host DNS health of upstream sends: after a host's lookup fails, fail fast but let one real lookup through every 2 s (at most 5 s of skipping), one log line per host outage, lasting outages for `doctor` and the status API |
 | `sse.rs` | SSE parser (observer for Anthropic, parser for Codex translation) |
-| `fsutil.rs` | atomic writes, guarded read-modify-write, flock |
+| `fsutil.rs` | atomic writes, guarded read-modify-write (under Claude Code's own lock where it has one, `fsutil/claude_lock.rs`), flock |
 | `logging.rs` | tracing setup, log pruning, request ids, header redaction, debug mode |
 | `errors.rs` | classified failure kinds (never upstream text) |
 | `client_keys.rs`, `remote_admin.rs` | keys for Claude Code outside the fleet (`pooltime keys`); the key that manages this pool from another machine |

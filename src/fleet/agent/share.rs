@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::fleet::proto::ShareStatus;
-use crate::fsutil::{atomic_write, guarded_patch, Patch, WriteOutcome};
+use crate::fsutil::{atomic_write, guarded_patch, Busy, Patch, WriteOutcome};
 use crate::util::now_ms;
 
 /// A rule for every Claude Code session on every machine (rules are shared): persisted paths
@@ -744,7 +744,7 @@ impl Sharer {
             std::fs::create_dir_all(p)?;
         }
         let mut skipped = false;
-        let outcome = guarded_patch(ctx.local, 0o600, 0, |current| {
+        let outcome = guarded_patch(ctx.local, 0o600, 0, Busy::LATER, |current| {
             let current = current
                 .map(std::str::from_utf8)
                 .transpose()

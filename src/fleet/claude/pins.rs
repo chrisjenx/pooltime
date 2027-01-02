@@ -3,11 +3,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
+use crate::fsutil::{guarded_patch, Busy, Patch, WriteOutcome};
 
 fn path(config_dir: &Path) -> PathBuf {
     config_dir.join("jobs").join("pins.json")
@@ -34,6 +35,12 @@ pub fn read_sure(config_dir: &Path) -> Option<Vec<String>> {
 /// each is a [`guarded_patch`] so a concurrent rewrite by Claude Code is re-read, not lost.
 static EDIT: Mutex<()> = Mutex::new(());
 const RETRIES: u8 = 5;
+/// A short wait: the session list waits for it in turn. Claude Code has this lock for under a
+/// millisecond.
+const BUSY: Busy = Busy {
+    wait: Duration::from_millis(100),
+    ..Busy::WRITE
+};
 
 /// Apply `edit` to the parsed pin list (`None` when the file is absent). `edit` returns the new
 /// list, or `None` to leave the file alone.
@@ -49,7 +56,7 @@ fn patch(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut created_dir = false;
-    let outcome = guarded_patch(&file, 0o600, RETRIES, |current| {
+    let outcome = guarded_patch(&file, 0o600, RETRIES, BUSY, |current| {
         let ids: Option<Vec<Value>> = match current {
             Some(bytes) => Some(
                 serde_json::from_slice(bytes)

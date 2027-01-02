@@ -548,7 +548,8 @@ async fn unpack_steps(
         restore_env(ctx, rec, checkout_env).await?;
     }
     let file = trust::claude_json(&prof.dir, &ctx.home);
-    trust::grant(&file, &ctx.state_dir, &prof.id, std::slice::from_ref(&wt))
+    trust::grant_for_start(file, &ctx.state_dir, &prof.id, wt.clone())
+        .await
         .context("trusting the new folder")?;
 
     // Files sent over rsync for a move that then fell back to the pack were never taken:

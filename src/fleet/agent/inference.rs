@@ -504,7 +504,9 @@ fn set_base_url(dir: &Path, from: &str, to: &str) -> bool {
     if !path.exists() {
         return false;
     }
-    let outcome = crate::claude_code::patch_json_mode(&path, 0o600, |settings| {
+    // On an async thread, and looked at again every minute.
+    let busy = crate::fsutil::Busy::NO_WAIT;
+    let outcome = crate::claude_code::patch_json_mode(&path, 0o600, busy, |settings| {
         let Some(serde_json::Value::Object(env)) = settings.get_mut("env") else {
             return false;
         };

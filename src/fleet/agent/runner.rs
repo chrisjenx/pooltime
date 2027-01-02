@@ -31,6 +31,7 @@ use crate::fleet::route::{Http, Req};
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
 use crate::fleet::tunnel::discover::PortWatch;
+use crate::fsutil::Busy;
 
 const POLL_WAIT_SECS: u64 = 25;
 /// The answer to a command an older server sends for `fleet_fetch` or `fleet_show_app`.
@@ -618,10 +619,14 @@ pub async fn run_launched(
         relay_listening.clone(),
         {
             let (s, listening) = (relay_switch.clone(), relay_listening.clone());
-            let repoint = repointer(&cfg, &profiles, &home);
+            let repoint = Arc::new(repointer(&cfg, &profiles, &home));
             move || {
                 apply_relay(&s, None);
-                repoint(listening.get() == Some(true));
+                let (listening, repoint) = (listening.clone(), repoint.clone());
+                async move {
+                    let all = move || repoint(listening.get() == Some(true), Busy::LATER);
+                    let _ = tokio::task::spawn_blocking(all).await;
+                }
             }
         },
         RELAY_START_GRACE,
@@ -654,7 +659,8 @@ pub async fn run_launched(
         );
         updates.on_downgrade(move || {
             super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
-            repoint(false);
+            // Nobody does it later: the agent restarts now.
+            repoint(false, Busy::NO_WAIT);
         });
     }
     let peers = match super::peers::ProcessSpawner::new() {
@@ -787,13 +793,17 @@ const RELAY_START_RETRY: Duration = Duration::from_millis(250);
 
 /// Points the default profile's tool entries at the relay (`true`) or at the server itself, at
 /// once and without asking the server.
-fn repointer(cfg: &AgentConfig, profiles: &ProfileSet, home: &Path) -> impl Fn(bool) + Send + Sync {
+fn repointer(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    home: &Path,
+) -> impl Fn(bool, Busy) + Send + Sync {
     let default = profiles.default();
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, home).claude_json;
     let settings = default.dir.join("settings.json");
     let (profile, state_dir) = (default.id.clone(), state_dir(cfg));
     let (server, relay) = (cfg.server.clone(), cfg.inference.relay_url());
-    move |to_relay| {
+    move |to_relay, busy| {
         let place = super::mcp::Place {
             claude_json: &claude_json,
             settings: &settings,
@@ -805,7 +815,7 @@ fn repointer(cfg: &AgentConfig, profiles: &ProfileSet, home: &Path) -> impl Fn(b
             true => (&server, &relay),
             false => (&relay, &server),
         };
-        if let Err(e) = super::mcp::repoint(&place, from, to) {
+        if let Err(e) = super::mcp::repoint(&place, from, to, busy) {
             tracing::warn!("mcp: the sessions' tools were not pointed at {to}: {e:#}");
         }
     }
@@ -826,11 +836,11 @@ fn apply_relay(
 /// failed listener): `listening` says when it does, and `changed` runs after each change so
 /// profiles follow at once. A relay that couldn't listen at start keeps trying for `grace`
 /// before it counts as not listening. Never ends.
-async fn run_relay(
+async fn run_relay<F: std::future::Future<Output = ()>>(
     relay: Option<(super::inference::Relay, Option<tokio::net::TcpListener>)>,
     port: u16,
     listening: super::inference::Listening,
-    changed: impl Fn(),
+    changed: impl Fn() -> F,
     grace: Duration,
     rebind: Duration,
 ) {
@@ -856,7 +866,7 @@ async fn run_relay(
                 last_err.map_or_else(|| "no attempt in time".to_owned(), |e| e.to_string())
             );
             listening.set(false);
-            changed();
+            changed().await;
         }
     }
     let mut warned = listener.is_none();
@@ -881,10 +891,10 @@ async fn run_relay(
             }
         };
         listening.set(true);
-        changed();
+        changed().await;
         let r = relay.clone().serve(l).await;
         listening.set(false);
-        changed();
+        changed().await;
         tracing::error!(
             "inference relay stopped listening ({}); trying again",
             r.err()
@@ -1911,7 +1921,13 @@ async fn share_loop(
                 fresh.clone(),
             );
             match tokio::task::spawn_blocking(move || {
-                super::trust::grant(&file, &state, &p, &super::trust::configured_repos(&c))
+                super::trust::grant(
+                    &file,
+                    &state,
+                    &p,
+                    &super::trust::configured_repos(&c),
+                    Busy::LATER,
+                )
             })
             .await
             {
@@ -4533,7 +4549,7 @@ async fn handle(
                 .await
                 .context("folder creation panicked")??;
                 let file = super::trust::claude_json(&p.dir, &home);
-                super::trust::grant(&file, &state, &p.id, std::slice::from_ref(&dir))?;
+                super::trust::grant_for_start(file, &state, &p.id, dir.clone()).await?;
                 let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
                 (dir, prompt)
             } else {
@@ -4574,7 +4590,7 @@ async fn handle(
                     let home = crate::config::home_dir().unwrap_or_default();
                     let file = super::trust::claude_json(&p.dir, &home);
                     let root = super::sync::main_root(Path::new(dir), None);
-                    super::trust::grant(&file, &state, &p.id, &[root])?;
+                    super::trust::grant_for_start(file, &state, &p.id, root).await?;
                 }
                 let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
                     anyhow!(
@@ -4612,7 +4628,13 @@ async fn handle(
             };
             if let Some(folder) = prepare.as_ref().and_then(|p| p.trust.as_deref()) {
                 let home = crate::config::home_dir().unwrap_or_default();
-                super::setup::trust(&dir, folder, &p.dir, &home, &state, &p.id)?;
+                let (dir, folder, profile) = (dir.clone(), folder.to_owned(), p.dir.clone());
+                let (state, id) = (state.clone(), p.id.clone());
+                tokio::task::spawn_blocking(move || {
+                    super::setup::trust(&dir, &folder, &profile, &home, &state, &id)
+                })
+                .await
+                .context("trusting the folder panicked")??;
             }
             let d = p
                 .cli
@@ -5720,7 +5742,7 @@ mod tests {
             Some((test_relay(), None)),
             port,
             listening.clone(),
-            || {},
+            || async {},
             Duration::from_millis(100),
             Duration::from_millis(50),
         ));
@@ -5782,6 +5804,7 @@ mod tests {
                 let s = switch.clone();
                 move || {
                     apply_relay(&s, None);
+                    std::future::ready(())
                 }
             },
             Duration::from_millis(100),
@@ -5808,7 +5831,7 @@ mod tests {
             Some((test_relay(), None)),
             port,
             listening.clone(),
-            || {},
+            || async {},
             Duration::from_secs(10),
             Duration::from_secs(30),
         ));

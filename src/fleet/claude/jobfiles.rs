@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
 use crate::fleet::proto::FOLDER_GONE;
-use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
+use crate::fsutil::{guarded_patch, Busy, Patch, WriteOutcome};
 
 const RETRIES: u8 = 5;
 /// Mode for a sidecar that does not exist yet; an existing file keeps its own.
@@ -71,7 +71,7 @@ fn patch_state_if(
     mut edit: impl FnMut(&mut Map<String, Value>) -> bool,
 ) -> Result<bool> {
     let file = job_dir(config_dir, job_id)?.join("state.json");
-    let outcome = guarded_patch(&file, NEW_FILE_MODE, RETRIES, |current| {
+    let outcome = guarded_patch(&file, NEW_FILE_MODE, RETRIES, Busy::WRITE, |current| {
         let Some(bytes) = current else {
             bail!("{} does not exist", file.display());
         };
@@ -337,7 +337,7 @@ pub fn noted_read_only(config_dir: &Path, job_id: &str) -> Result<Option<Vec<Str
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
 pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
     let file = job_dir(config_dir, job_id)?.join("stateOrder");
-    let outcome = guarded_patch(&file, NEW_FILE_MODE, RETRIES, |_| {
+    let outcome = guarded_patch(&file, NEW_FILE_MODE, RETRIES, Busy::WRITE, |_| {
         Ok(Patch::Write(order.to_string().into_bytes()))
     })?;
     finish(outcome, &file)

@@ -1198,7 +1198,7 @@ fn patch<T>(
     }
     let backed_up = backup(settings)?;
     let mut failed = None;
-    let out = crate::claude_code::patch_json(settings, |top| match f(top) {
+    let out = crate::claude_code::patch_json_later(settings, |top| match f(top) {
         Ok((changed, a)) => {
             answer = a;
             changed
