@@ -192,6 +192,36 @@ class SessionsRepositoryTest {
         assertEquals(Group.Working, stateGroup(repo.state.value.snapshot!!.sessions.single()))
     }
 
+    /** An id only ever goes from a stand-in to the real one, so this is another question, whatever it says. */
+    @Test
+    fun aStandInAfterAnAnsweredQuestionThatHadItsIdIsANewOne() = runTest {
+        var row = """{"session_id":"a","state":"blocked","dialog":"toolu_1","needs":"answer: Which one?"}"""
+        val repo = replied { row }
+        repo.reply("a", "The first")
+        row = """{"session_id":"a","state":"blocked","dialog":"unwritten:2","needs":"answer: Which one?"}"""
+        repo.refresh()
+        repo.stop()
+        assertEquals(Group.NeedsInput, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+    }
+
+    /** A dialog that isn't in the conversation has no id for a while: the list has only what it asks. */
+    @Test
+    fun aQuestionWithNoIdYetAfterAnAnsweredOneIsANewOne() = runTest {
+        var row = """{"session_id":"a","state":"blocked","dialog":"toolu_1","needs":"answer: Which one?"}"""
+        val repo = replied { row }
+        repo.reply("a", "The first")
+        // The answered one, which the agent no longer finds open.
+        row = """{"session_id":"a","state":"blocked","needs":"answer: Which one?"}"""
+        repo.refresh()
+        repo.stop()
+        fun shown() = repo.state.value.snapshot!!.sessions.single()
+        assertEquals(Group.Working, stateGroup(shown()))
+        row = """{"session_id":"a","state":"blocked","needs":"answer: Which one?","asked":{"text":"Which one?"}}"""
+        repo.refresh()
+        repo.stop()
+        assertEquals(Group.NeedsInput, stateGroup(shown()))
+    }
+
     @Test
     fun whatTheServerListedShowsOnceAReplyHasHadItsTime() = runTest {
         val (repo, list) = following()

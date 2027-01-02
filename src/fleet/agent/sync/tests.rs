@@ -3282,3 +3282,261 @@ fn a_machine_with_keys_of_its_own_leaves_the_guards_note_shared() {
         }
     }
 }
+
+const INDEX: &str = "- [n0](n0.md)\n- [n1](n1.md)\n";
+
+/// A session that finds no memory writes its first note and a new index.
+fn starts_anew(mem: &Path) {
+    write(&mem.join("new.md"), "new");
+    write(&mem.join("MEMORY.md"), "- [new](new.md)\n");
+}
+
+/// The index has every line, the notes are all there, on both machines; then all is quiet.
+fn nothing_lost(f: &Fx, a: &mut Engine, b: &mut Engine, mems: &[PathBuf; 2]) {
+    for _ in 0..3 {
+        pass_loose(f, a);
+    }
+    for _ in 0..2 {
+        pass_loose(f, b);
+    }
+    let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
+    for mem in mems {
+        assert_eq!(
+            read(&mem.join("MEMORY.md")),
+            format!("{INDEX}- [new](new.md)\n")
+        );
+        assert_eq!(read(&mem.join("n0.md")), "note 0");
+        assert_eq!(read(&mem.join("n1.md")), "note 1");
+        assert_eq!(read(&mem.join("new.md")), "new");
+    }
+    pass(f, a);
+    pass(f, b);
+    assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
+    assert_eq!(a.since(), seq, "no longer asks for everything");
+    // From here on a line taken out of the index stays out.
+    write(&mems[0].join("MEMORY.md"), "- [new](new.md)\n");
+    pass(f, a);
+    pass(f, b);
+    assert_eq!(read(&mems[1].join("MEMORY.md")), "- [new](new.md)\n");
+}
+
+/// Two machines in step on [`INDEX`] and its two notes.
+fn index_on_both(f: &Fx) -> (Engine, Engine, [PathBuf; 2]) {
+    let (mut a, mut b, mems) = notes_on_both(f, 2);
+    write(&mems[0].join("MEMORY.md"), INDEX);
+    pass(f, &mut a);
+    pass(f, &mut b);
+    assert_eq!(read(&mems[1].join("MEMORY.md")), INDEX);
+    (a, b, mems)
+}
+
+/// #829.
+#[test]
+fn a_memory_folder_that_was_gone_keeps_the_fleets_index_when_it_comes_back() {
+    let f = fx();
+    let (mut a, mut b, mems) = index_on_both(&f);
+    std::fs::remove_dir_all(&mems[0]).unwrap();
+    pass(&f, &mut a);
+    starts_anew(&mems[0]);
+    nothing_lost(&f, &mut a, &mut b, &mems);
+}
+
+#[test]
+fn the_index_survives_when_the_folder_comes_back_while_the_server_is_away() {
+    let f = fx();
+    let (mut a, mut b, mems) = index_on_both(&f);
+    let offline = |e: &mut Engine| {
+        e.collect();
+        e.finish(false, Some("the fleet server doesn't answer".into()));
+    };
+    std::fs::remove_dir_all(&mems[0]).unwrap();
+    offline(&mut a);
+    starts_anew(&mems[0]);
+    offline(&mut a);
+    offline(&mut a);
+    nothing_lost(&f, &mut a, &mut b, &mems);
+}
+
+#[test]
+fn the_index_survives_when_the_agent_starts_again_before_the_folder_is_back() {
+    let f = fx();
+    let (mut a, mut b, mems) = index_on_both(&f);
+    std::fs::remove_dir_all(&mems[0]).unwrap();
+    pass(&f, &mut a);
+    let repos = a.repos.clone();
+    let mut a = engine(&f, 0, true);
+    a.set_repo_places(repos);
+    starts_anew(&mems[0]);
+    nothing_lost(&f, &mut a, &mut b, &mems);
+}
+
+/// The note comes first and the index a pass later, with the server's already back or not.
+#[test]
+fn the_index_survives_when_it_is_written_after_the_first_note() {
+    let f = fx();
+    let (mut a, mut b, mems) = index_on_both(&f);
+    std::fs::remove_dir_all(&mems[0]).unwrap();
+    pass(&f, &mut a);
+    write(&mems[0].join("new.md"), "new");
+    pass(&f, &mut a);
+    starts_anew(&mems[0]);
+    nothing_lost(&f, &mut a, &mut b, &mems);
+}
+
+/// The clone moved, and a session wrote in its new place before the agent looked there.
+#[test]
+fn the_index_survives_a_moved_clone() {
+    let f = fx();
+    let (mut a, mut b, mut mems) = index_on_both(&f);
+    let h = &f.homes[0];
+    mems[0] = memory_dir(&h.join(".claude-personal"), &h.join("work/app"));
+    a.set_repo_places(vec![RepoPlace {
+        path: h.join("work/app"),
+        key: "git__github.com__acme__app".into(),
+    }]);
+    starts_anew(&mems[0]);
+    nothing_lost(&f, &mut a, &mut b, &mems);
+}
+
+/// Moved away and back unchanged: a line another machine took out meanwhile isn't brought back.
+#[test]
+fn a_memory_folder_that_comes_back_as_it_was_takes_the_fleets_newer_index() {
+    let f = fx();
+    let (mut a, mut b, mems) = index_on_both(&f);
+    let aside = f.homes[0].join("aside");
+    std::fs::rename(&mems[0], &aside).unwrap();
+    a.collect();
+    a.finish(false, None);
+    write(&mems[1].join("MEMORY.md"), "- [n1](n1.md)\n");
+    pass(&f, &mut b);
+    std::fs::rename(&aside, &mems[0]).unwrap();
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    for mem in &mems {
+        assert_eq!(read(&mem.join("MEMORY.md")), "- [n1](n1.md)\n");
+    }
+}
+
+/// One whose index can't be written, or isn't a plain file, is tried a few times. Then it is quiet again,
+/// the fleet keeps its index, and a deletion spreads as ever.
+#[test]
+fn an_index_that_cannot_meet_the_fleets_is_given_up_and_replaces_nothing() {
+    for linked in [true, false] {
+        let f = fx();
+        let (mut a, mut b, mems) = index_on_both(&f);
+        std::fs::remove_dir_all(&mems[0]).unwrap();
+        pass(&f, &mut a);
+        for n in ["n0", "n1"] {
+            write(
+                &mems[0].join(format!("{n}.md")),
+                &read(&mems[1].join(format!("{n}.md"))),
+            );
+        }
+        let index = mems[0].join("MEMORY.md");
+        let mode = |m: u32| {
+            let mode = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(&mems[0], mode).unwrap();
+        };
+        if linked {
+            let aside = f.homes[0].join("aside.md");
+            write(&aside, "- [new](new.md)\n");
+            std::os::unix::fs::symlink(&aside, &index).unwrap();
+        } else {
+            write(&index, "- [new](new.md)\n");
+            mode(0o555);
+        }
+        let mut said = 0;
+        for _ in 0..6 {
+            let problems = pass_loose(&f, &mut a);
+            said += (problems.iter().filter(|p| p.contains("in 3 tries"))).count();
+        }
+        // From the third try on, for as long as it is held back.
+        assert_eq!(said, 4, "linked: {linked}");
+        a.collect();
+        assert_ne!(
+            a.since(),
+            0,
+            "linked: {linked}: it asks for everything for good"
+        );
+        pass_loose(&f, &mut b);
+        assert_eq!(read(&mems[1].join("MEMORY.md")), INDEX);
+        mode(0o755);
+        std::fs::remove_file(mems[0].join("n1.md")).unwrap();
+        pass_loose(&f, &mut a);
+        pass_loose(&f, &mut b);
+        assert!(!mems[1].join("n1.md").exists(), "linked: {linked}");
+        // Once it can be written, and changes, it meets the fleet's after all.
+        std::fs::remove_file(&index).unwrap();
+        write(&index, "- [new](new.md)\n- [more](more.md)\n");
+        pass_loose(&f, &mut a);
+        pass_loose(&f, &mut b);
+        let all = format!("{INDEX}- [new](new.md)\n- [more](more.md)\n");
+        assert_eq!(read(&mems[1].join("MEMORY.md")), all);
+    }
+}
+
+#[test]
+fn the_index_survives_when_a_part_of_the_folder_cannot_be_read() {
+    // Whether the index is read before the folder that can't be goes by the directory's order.
+    for sub in ["a", "b", "c", "d", "e", "f"] {
+        let f = fx();
+        let (mut a, mut b, mems) = index_on_both(&f);
+        std::fs::remove_dir_all(&mems[0]).unwrap();
+        pass(&f, &mut a);
+        starts_anew(&mems[0]);
+        let sub = mems[0].join(sub);
+        std::fs::create_dir(&sub).unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        for _ in 0..5 {
+            pass_loose(&f, &mut a);
+            pass_loose(&f, &mut b);
+            assert!(read(&mems[1].join("MEMORY.md")).starts_with(INDEX));
+        }
+        mode(0o755).unwrap();
+        nothing_lost(&f, &mut a, &mut b, &mems);
+    }
+}
+
+/// The repo is found at a worktree of the same clone now, which has a memory folder of its own.
+#[test]
+fn the_index_survives_when_only_the_memory_folder_is_another() {
+    let f = fx();
+    let (mut a, mut b, mut mems) = index_on_both(&f);
+    let h = &f.homes[0];
+    let (key, main) = ("git__github.com__acme__app", a.main_of(&a.repos[0]));
+    let path = h.join("work/app");
+    mems[0] = memory_dir(&h.join(".claude-personal"), &path);
+    a.set_repo_places(vec![RepoPlace {
+        path: path.clone(),
+        key: key.into(),
+    }]);
+    a.mains.insert(path, (main, Instant::now()));
+    starts_anew(&mems[0]);
+    nothing_lost(&f, &mut a, &mut b, &mems);
+}
+
+/// Nor where this machine never had the fleet's index: another one wrote the first while the folder was away.
+#[test]
+fn an_index_that_cannot_meet_one_it_never_knew_is_held_too() {
+    let f = fx();
+    let (mut a, mut b, mems) = notes_on_both(&f, 2);
+    std::fs::remove_dir_all(&mems[0]).unwrap();
+    pass(&f, &mut a);
+    write(&mems[1].join("MEMORY.md"), INDEX);
+    pass(&f, &mut b);
+    starts_anew(&mems[0]);
+    let mode = |m: u32| {
+        let mode = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&mems[0], mode).unwrap();
+    };
+    mode(0o555);
+    for _ in 0..7 {
+        pass_loose(&f, &mut a);
+        pass_loose(&f, &mut b);
+        assert_eq!(read(&mems[1].join("MEMORY.md")), INDEX);
+    }
+    mode(0o755);
+}
