@@ -253,6 +253,9 @@ class NeedsPageTest {
         Thread.sleep(550)
         rule.onNodeWithText("Deny").performClick()
         until { server.sent.any { it.startsWith("/sessions/build/prompt ") && "\"decision\":\"deny\"" in it } }
+        // It was answered here: nothing says that somebody else settled it.
+        until { rule.onAllNodesWithTag(PROMPT_ALLOW).fetchSemanticsNodes().isEmpty() }
+        assertTrue(rule.onAllNodesWithText("No longer asked", substring = true).fetchSemanticsNodes().isEmpty())
     }
 
     @Test

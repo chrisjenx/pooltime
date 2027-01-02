@@ -376,7 +376,7 @@ class AssistantViewModel(
         val was = _ui.value.board
         // The open one went without an answer from here.
         open?.takeIf { id -> read.loaded && items.none { it.id == id } }?.let { id ->
-            was.items.firstOrNull { it.id == id }?.takeIf { it.waits }?.let { gone(it) }
+            was.items.firstOrNull { it.id == id }?.takeIf { it.waits && !answeredHere(it) }?.let { gone(it) }
             if (staying) {
                 page = id.substringBeforeLast('/')
                 open = null
@@ -419,6 +419,12 @@ class AssistantViewModel(
             put = put,
             turnBox = shown?.list?.let { turnBox(it, fleet.value.snapshot, turns.state.value.going[it.id]) },
         )
+    }
+
+    /** A prompt that left because it was allowed or denied from this phone. */
+    private fun answeredHere(item: BoardItem): Boolean {
+        val p = item.prompt ?: return false
+        return p.prompts.first?.step == PromptStep.Sending || prompts?.of(p.session.sessionId)?.value?.taken != null
     }
 
     /** [item] is no longer asked: what was typed for it isn't lost. */

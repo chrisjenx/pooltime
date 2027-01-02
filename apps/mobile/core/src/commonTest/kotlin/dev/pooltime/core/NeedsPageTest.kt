@@ -1,5 +1,6 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.board.standLine
 import dev.pooltime.core.board.BoardPictures
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.lists.ListAnswers
@@ -145,6 +146,9 @@ class NeedsPageTest {
         settled()
         assertTrue(vm.pick(vm.ui.value.board.current!!.question!!.options[1]))
         assertTrue(vm.ui.value.opens.isEmpty() && vm.ui.value.others.isEmpty())
+        // The bar names the session it goes to, not the assistant whose page this is.
+        val held = vm.ui.value.board.holding!!
+        assertTrue(standLine(held, "shop", 0).orEmpty().contains("goes to cart cards in"), standLine(held, "shop", 0))
         advanceTimeBy(NeedAnswers.HOLD_MS + 1)
         runCurrent()
         assertEquals(listOf("sessions/cards/reply"), f.replies)
