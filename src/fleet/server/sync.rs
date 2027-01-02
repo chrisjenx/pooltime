@@ -8,15 +8,14 @@
 //! `pooltime server sync restore` can bring one back. Secrets are environment values handed to
 //! machines; nothing here logs a body or a secret value.
 
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::db::open_private;
 use crate::fleet::proto::{SyncChange, SyncFile, SyncIndex, SyncOutcome};
 use crate::fleet::sync::{self as rules, MAX_FILE_BYTES};
 
@@ -94,17 +93,8 @@ pub struct ProfileSummary {
 impl SyncStore {
     /// Open (or make) `sync.db` in `fleet_dir`, 0600, conflict copies beside it.
     pub fn open(fleet_dir: &Path) -> anyhow::Result<SyncStore> {
-        crate::fsutil::create_private_dir(fleet_dir)
-            .with_context(|| format!("create {}", fleet_dir.display()))?;
         let db = fleet_dir.join(DB_FILE);
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&db)
-            .with_context(|| format!("create {}", db.display()))?;
-        let conn = Connection::open(&db).with_context(|| format!("open {}", db.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = open_private(&db)?;
         // Removed secrets and logins are overwritten, not left in the file's free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(

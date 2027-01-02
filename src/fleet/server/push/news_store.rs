@@ -2,13 +2,12 @@
 //! outlasts a restart of the server. The messages are never logged.
 
 use std::collections::HashMap;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
 use rusqlite::{params, Connection};
 
+use super::super::db::open_private;
 use super::gate::{Message, News, Queue, BEHIND_WAIT, NEWS_KEEP};
 
 /// How long what was kept waits after a start: by then the views have said whether the owner is at
@@ -21,18 +20,7 @@ pub struct NewsStore {
 
 impl NewsStore {
     pub fn open(db: &Path) -> anyhow::Result<NewsStore> {
-        if let Some(parent) = db.parent() {
-            crate::fsutil::create_private_dir(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(db)
-            .with_context(|| format!("create {}", db.display()))?;
-        let conn = Connection::open(db).with_context(|| format!("open {}", db.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = open_private(db)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS push_news (
                  session_id TEXT NOT NULL,

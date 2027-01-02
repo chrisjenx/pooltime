@@ -4,7 +4,6 @@
 //! never applied on its own.
 
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -13,6 +12,7 @@ use anyhow::Context;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use super::db::open_private;
 use super::placement::{self, Weights};
 use crate::config::{MachineCfg, ProjectWeight};
 use crate::fleet::proto::{MachineReport, StartOn};
@@ -414,18 +414,7 @@ pub struct WeightStore {
 
 impl WeightStore {
     pub fn open(db: &Path) -> anyhow::Result<WeightStore> {
-        if let Some(parent) = db.parent() {
-            crate::fsutil::create_private_dir(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(db)
-            .with_context(|| format!("create {}", db.display()))?;
-        let conn = Connection::open(db).with_context(|| format!("open {}", db.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = open_private(db)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS weight_samples (
                  project TEXT NOT NULL,
