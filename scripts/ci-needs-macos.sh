@@ -135,6 +135,8 @@ if [ "$mode" = ios ]; then
                 ! has "$IOS" "$f" || answer true
                 ;;
             apps/mobile/*.md) ;;
+            # What the app sends: only the Android tests and the server's read it.
+            apps/mobile/core/src/commonTest/fixtures/sent/*) ;;
             apps/mobile/*) answer true ;;
             # What isn't the app's is none of the iPhone job's business.
             *) ;;
