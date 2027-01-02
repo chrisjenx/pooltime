@@ -128,8 +128,8 @@ pooltime checks <PR URL>            # with no pull request (main, a deploy): OWN
 ```
 Exit 0: none failed (look for cancelled ones), or it was merged; 8: still pending; 1: read the output:
 one failed, none started (a merge conflict?), it was closed, or GitHub gave no answer. Looking back over many
-runs (their jobs, logs) costs a call each, and a script that did so used up most of an hour's limit: read them
-once, into a file, and ask that. For reviews, merges and pushes:
+runs (their jobs, logs) costs a call each, which soon uses up an hour's limit: read them once, into a file, and
+search the file. For reviews, merges and pushes:
 `gh event listen` (its `--help` lists them). Sessions that wait on the same pull request share a
 subscription, so leave it: when they run short, pooltime deletes those of closed ones, used or not.
 
@@ -1189,7 +1189,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "e02515490a98eb417950ebef5df76e144fbb0a42259d5abb938fe8503c6baa6b"
+            "dcd216ea4b8bf17d529d94fc7288a2f940b34fa2551059fe72626af18123ee37"
         );
     }
 
