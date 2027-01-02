@@ -99,9 +99,10 @@ def main():
     if os.environ.get("ISSUES") != "1":
         print(f"{title}\n\n{said}")
         return
-    # Only the workflow's own: anybody can open an issue with this title.
-    open_ones = gh("issue", "list", "--state", "open", "--author", "app/github-actions", "--limit", "500",
-                   "--json", "number,title", "--jq", '.[] | "\\(.number)\\t\\(.title)"')
+    # Only the workflow's own: anybody can open an issue with this title. Filtered here: with `--author`
+    # or `--search` gh asks GitHub's search, which did not find the workflow's own issues.
+    open_ones = gh("issue", "list", "--state", "open", "--limit", "1000", "--json", "number,title,author",
+                   "--jq", '.[] | select(.author.login == "app/github-actions") | "\\(.number)\\t\\(.title)"')
     numbers = [n for n, _, t in (line.partition("\t") for line in open_ones.splitlines()) if t == title]
     with tempfile.NamedTemporaryFile("w", suffix=".md") as file:
         file.write(said)
