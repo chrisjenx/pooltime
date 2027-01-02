@@ -930,10 +930,10 @@ class FleetApi(
 internal class PromptTaken(val ok: Boolean = false)
 
 @Serializable
-private data class JoinRequest(val code: String)
+internal data class JoinRequest(val code: String)
 
 @Serializable
-private data class DispatchRequest(
+internal data class DispatchRequest(
     val repo: String,
     val subdir: String?,
     val name: String,
@@ -952,7 +952,7 @@ private data class DispatchRequest(
 )
 
 @Serializable
-private data class ReplyRequest(
+internal data class ReplyRequest(
     val text: String,
     val images: List<PastedImage>,
     // Left out when null; older servers ignore them.

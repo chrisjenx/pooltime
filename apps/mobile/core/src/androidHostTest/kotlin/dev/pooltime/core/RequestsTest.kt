@@ -10,6 +10,15 @@ import dev.pooltime.core.lists.parseChecked
 import dev.pooltime.core.lists.parseList
 import dev.pooltime.core.lists.settingUp
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.net.DispatchRequest
+import dev.pooltime.core.net.JoinRequest
+import dev.pooltime.core.net.ReplyRequest
+import dev.pooltime.core.proto.ListAnswerRequest
+import dev.pooltime.core.proto.ListMessageRequest
+import dev.pooltime.core.proto.MoveRequest
+import dev.pooltime.core.proto.PromptAnswer
+import dev.pooltime.core.proto.TunnelRequest
+import dev.pooltime.core.proto.UploadCreate
 import dev.pooltime.core.outbox.After
 import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.ShownOption
@@ -41,6 +50,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -85,11 +95,31 @@ class RequestsTest {
             val api = FleetApi(engine, "https://fleet.example.lan:3470", "ptf_t")
             calls(api)
             lists(api, sent)
+            // A field that no call here sets is one the server is never given.
+            for ((route, type) in typed) {
+                val bodies = sent.filter { it["path"].toString().trim('"').endsWith(route) }.mapNotNull { it["body"] as? JsonObject }
+                val fields = (0 until type.descriptor.elementsCount).map(type.descriptor::getElementName)
+                assertEquals(emptyList(), fields - bodies.flatMap { it.keys }.toSet(), "no call sets these of $route")
+            }
             write(sent.sortedBy { "${it["path"]} ${it["method"]} ${it["body"]}" })
         } finally {
             Dispatchers.resetMain()
         }
     }
+
+    /** The requests that have a type, by the end of their route. */
+    private val typed: Map<String, KSerializer<*>> = mapOf(
+        "/join" to JoinRequest.serializer(),
+        "/dispatch" to DispatchRequest.serializer(),
+        "/reply" to ReplyRequest.serializer(),
+        "/prompt" to PromptAnswer.serializer(),
+        "/rewind" to RewindRequest.serializer(),
+        "/move" to MoveRequest.serializer(),
+        "/uploads" to UploadCreate.serializer(),
+        "/tunnels" to TunnelRequest.serializer(),
+        "/answer" to ListAnswerRequest.serializer(),
+        "/messages" to ListMessageRequest.serializer(),
+    )
 
     /** Each call of [FleetApi], with everything it can carry. */
     private suspend fun calls(api: FleetApi) {
@@ -180,6 +210,10 @@ class RequestsTest {
         ups.wrong("l1")
         runCurrent()
         ups.stop("l1")
+        runCurrent()
+        // Another assistant's, which failed to start.
+        val failed = File(fixtures, "list_setup.json").readText().replace("\"state\": \"ready\"", "\"state\": \"failed\"")
+        ups.again(settingUp(listOf(parseList(failed)), null).single())
         runCurrent()
         Turns(lists, backgroundScope) { api }.turn(TurnBox("l1", "shop", paused = false, sessions = 0, atWork = 0), Turn.Pause)
         runCurrent()

@@ -145,6 +145,30 @@ class ContractTest {
         "NeedsYou.ended", // https://github.com/chrisjenx/pooltime/issues/993
     )
 
+    /** What an answer must have. A new one here is read by no app against a server from before it. */
+    private val required = sortedSetOf(
+        "AndroidFirebase.api_key",
+        "AndroidFirebase.app_id",
+        "AndroidFirebase.project_id",
+        "AndroidFirebase.sender_id",
+        "AppRelease.code",
+        "AppRelease.signer",
+        "AppRelease.size",
+        "AppRelease.version",
+        "BurnWeek.week",
+        "Forecast.week",
+        "JoinCode.code",
+        "JoinCode.url",
+        "JoinResponse.name",
+        "JoinResponse.role",
+        "JoinResponse.token",
+        "ModelInfo.id",
+        "PoolAccount.id",
+        "UsageWindow.key",
+    )
+
+    private val needed = sortedSetOf<String>()
+
     private val strict = Json(FleetJson) {
         ignoreUnknownKeys = false
         coerceInputValues = false
@@ -174,6 +198,8 @@ class ContractTest {
         val decoded = Regex("""decode(?:Quietly)?\(.*?\b(\w+)\.serializer\(\)""")
             .findAll(source("net/FleetApi.kt")).map { it.groupValues[1] }.toSet()
         assertEquals(emptySet(), decoded - types.values.map { name(it.descriptor) }.toSet(), "decoded, without an example")
+        // A field without a default is one an older server's answer may not have: the app then reads none of it.
+        assertEquals(required, needed, "fields without a default")
         // The lists have no types: the names they are read by must be in their examples.
         val keys = mutableSetOf<String>()
         untyped.forEach { n -> examples[n]?.let { keys(FleetJson.parseToJsonElement(it), keys) } }
@@ -191,6 +217,7 @@ class ContractTest {
         if (d.kind == StructureKind.CLASS && done.add(d.serialName.removeSuffix("?"))) {
             for (i in 0 until d.elementsCount) {
                 out += "${name(d)}.${d.getElementName(i)}"
+                if (!d.isElementOptional(i)) needed += "${name(d)}.${d.getElementName(i)}"
                 fields(d.getElementDescriptor(i), done, out)
             }
         }

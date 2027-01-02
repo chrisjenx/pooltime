@@ -12,6 +12,15 @@
     "path": "/assistants",
     "body": {
       "profile": "claude",
+      "project": "acme/shop",
+      "again": true
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/assistants",
+    "body": {
+      "profile": "claude",
       "project": "example/app",
       "machine": "mini-1",
       "prepare": {

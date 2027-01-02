@@ -46,13 +46,27 @@ def fields(name, text):
     return out
 
 
+def newest():
+    """The newest release tag of origin, fetched if it isn't here."""
+    refs = git("ls-remote", "--tags", "--refs", "--sort=-v:refname", "origin", "v*").split()
+    if not refs:
+        return None
+    tag = refs[1].removeprefix("refs/tags/")
+    if subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True).returncode:
+        # Only a clone that is shallow already takes it shallow: this would cut a whole one short.
+        depth = ["--depth=1"] if git("rev-parse", "--is-shallow-repository").strip() == "true" else []
+        git("fetch", "--quiet", "--no-tags", *depth, "origin", f"refs/tags/{tag}:refs/tags/{tag}")
+    return tag
+
+
 def main():
     if len(sys.argv) > 1:
         tag = sys.argv[1]
     else:
-        refs = git("ls-remote", "--tags", "--refs", "--sort=-v:refname", "origin", "v*")
-        tag = refs.split()[1].removeprefix("refs/tags/")
-        git("fetch", "--quiet", "--no-tags", "--depth=1", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
+        tag = newest()
+        if not tag:
+            print("examples: origin has no release to compare with")
+            return 0
     root = pathlib.Path(git("rev-parse", "--show-toplevel").strip())
     removed = root / REMOVED
     meant = {
@@ -60,7 +74,11 @@ def main():
         for line in (removed.read_text().splitlines() if removed.exists() else [])
     }
     wrong = []
-    for path in git("ls-tree", "-r", "--name-only", "--full-tree", tag, "--", FIXTURES).splitlines():
+    released = git("ls-tree", "-r", "--name-only", "--full-tree", tag, "--", FIXTURES).splitlines()
+    if not released:
+        print(f"{tag} has no examples under {FIXTURES}: nothing was compared")
+        return 1
+    for path in released:
         name = path.removeprefix(FIXTURES + "/")
         if not name.endswith(".json"):
             continue

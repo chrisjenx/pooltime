@@ -14,8 +14,12 @@ use serde_json::{json, Value};
 
 use crate::fleet_server::{machine, start_in, Fleet};
 
-/// Fields that the server takes whatever they hold.
-const ANY: &[&str] = &["shown", "weight"];
+/// Fields that the server takes whatever they hold, by the end of their route.
+const ANY: &[(&str, &str)] = &[
+    ("/answer", "shown"),
+    ("/setup/approve", "shown"),
+    ("/weights", "weight"),
+];
 
 #[tokio::test]
 async fn the_server_takes_what_the_phone_app_sends() {
@@ -47,17 +51,30 @@ async fn the_server_takes_what_the_phone_app_sends() {
         assert_eq!(f.report(&token, &report).await.status(), 200);
     }
 
+    let number = regex::Regex::new(r"[?&][a-z_]+=([0-9]+)").unwrap();
     for r in &requests {
         let (method, path) = (r["method"].as_str().unwrap(), r["path"].as_str().unwrap());
         let body = r.get("body");
         // First with each field spoiled: a route that takes that doesn't read the field (or
         // never gets to the body, and then the check below would say nothing).
-        for (field, spoiled) in body.map(spoiled).unwrap_or_default() {
+        let any = |field: &str| {
+            ANY.iter()
+                .any(|(route, f)| path.ends_with(route) && *f == field)
+        };
+        for (field, spoiled) in body.map(|b| spoiled(b, &any)).unwrap_or_default() {
             let (status, said) = send(&f, &view, method, path, Some(&spoiled)).await;
             assert!(
                 matches!(status, 400 | 422),
                 "{method} {path}: the server doesn't read `{field}` ({status} {said})"
             );
+        }
+        // The same for the numbers in the query; a text takes anything.
+        for found in number.captures_iter(path) {
+            let value = found.get(1).unwrap().range();
+            let mut spoiled = path.to_owned();
+            spoiled.replace_range(value, "~");
+            let (status, said) = send(&f, &view, method, &spoiled, body).await;
+            assert_eq!(status, 400, "{method} {spoiled}: not read ({said})");
         }
         let (status, said) = send(&f, &view, method, path, body).await;
         let unknown = status == 404 && !said.contains("\"error\"");
@@ -122,7 +139,7 @@ async fn send(
 }
 
 /// `body` once for each of its fields, at any depth, with that field holding what it never would.
-fn spoiled(body: &Value) -> Vec<(String, Value)> {
+fn spoiled(body: &Value, any: &dyn Fn(&str) -> bool) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     match body {
         Value::Object(all) => {
@@ -132,7 +149,7 @@ fn spoiled(body: &Value) -> Vec<(String, Value)> {
                     all.insert(k.clone(), v);
                     Value::Object(all)
                 };
-                if ANY.contains(&k.as_str()) {
+                if any(k) {
                     continue;
                 }
                 let wrong = if v.is_object() {
@@ -142,7 +159,7 @@ fn spoiled(body: &Value) -> Vec<(String, Value)> {
                 };
                 out.push((k.clone(), with(wrong)));
                 out.extend(
-                    spoiled(v)
+                    spoiled(v, any)
                         .into_iter()
                         .map(|(f, v)| (format!("{k}.{f}"), with(v))),
                 );
@@ -150,7 +167,7 @@ fn spoiled(body: &Value) -> Vec<(String, Value)> {
         }
         // The first stands for all.
         Value::Array(all) if !all.is_empty() => {
-            for (f, v) in spoiled(&all[0]) {
+            for (f, v) in spoiled(&all[0], any) {
                 let mut all = all.clone();
                 all[0] = v;
                 out.push((f, Value::Array(all)));
