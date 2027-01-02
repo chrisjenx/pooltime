@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{Map, Value};
 
-use crate::fsutil::WriteOutcome;
+use crate::fsutil::{Busy, WriteOutcome};
 
 /// Splices auto mode's built-in rules in at its position; a list without it loses them.
 pub const DEFAULTS: &str = "$defaults";
@@ -1151,7 +1151,7 @@ pub fn install_with(settings: &Path, machines: &[String]) -> Result<Installed> {
 
 /// [`install`], the rules naming what `fleet` says (see [`add_fleet`]).
 pub fn install_fleet(settings: &Path, fleet: &Fleet) -> Result<Installed> {
-    patch(settings, |top| {
+    patch(settings, Busy::WRITE, |top| {
         let changed = add_fleet(top, fleet)?;
         // Noted at once: a rule removed before the agent's next pass stays removed.
         if changed && top.get(RECORD).is_none_or(Value::is_array) {
@@ -1172,7 +1172,8 @@ pub fn install_fleet(settings: &Path, fleet: &Fleet) -> Result<Installed> {
 /// [`refresh`] on the `settings.json` at `settings`, written and backed up as [`install`] does.
 /// A missing file is left missing.
 pub fn refresh_file(settings: &Path, fleet: &Fleet, by: &By) -> Result<Refreshed> {
-    patch(settings, |top| {
+    // Tried again at the agent's next pass.
+    patch(settings, Busy::LATER, |top| {
         let before = top.clone();
         let done = refresh(top, fleet, by)?;
         Ok((*top != before, done))
@@ -1184,6 +1185,7 @@ pub fn refresh_file(settings: &Path, fleet: &Fleet, by: &By) -> Result<Refreshed
 /// [`install`] says. `f` can run several times; the last answer counts.
 fn patch<T>(
     settings: &Path,
+    busy: Busy,
     f: impl Fn(&mut Map<String, Value>) -> Result<(bool, T)>,
 ) -> Result<(Installed, T)> {
     let mut probe = read(settings)?.unwrap_or_default();
@@ -1198,7 +1200,7 @@ fn patch<T>(
     }
     let backed_up = backup(settings)?;
     let mut failed = None;
-    let out = crate::claude_code::patch_json(settings, |top| match f(top) {
+    let out = crate::claude_code::patch_json_mode(settings, 0o644, busy, |top| match f(top) {
         Ok((changed, a)) => {
             answer = a;
             changed

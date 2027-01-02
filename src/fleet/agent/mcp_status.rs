@@ -375,6 +375,7 @@ mod tests {
             state_dir: &state,
             profile: "claude-personal",
             keep_denied: &[],
+            busy: crate::fsutil::Busy::LATER,
         };
         crate::fleet::agent::mcp::apply(
             &place,

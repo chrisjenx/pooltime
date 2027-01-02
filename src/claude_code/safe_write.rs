@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
+use crate::fsutil::{guarded_patch, Busy, Patch, WriteOutcome};
 
 /// Mode for a file we have to create: what Claude Code itself gets under the
 /// default umask. Existing files keep their mode.
@@ -28,12 +28,22 @@ const RETRIES: u8 = 5;
 /// overwritten. Key order and unknown fields are preserved; output is
 /// 2-space indented with a trailing newline like Claude Code writes. Nothing
 /// is written when the resulting bytes equal the current ones.
-/// `Ok(GaveUp)` means the file kept changing for every attempt.
+/// `Ok(GaveUp)` means the file kept changing for every attempt. While Claude Code is saving it, this
+/// waits a moment ([`Busy::WRITE`]): call it where that may block.
 pub fn patch_json(
     path: &Path,
     f: impl FnMut(&mut Map<String, Value>) -> bool,
 ) -> anyhow::Result<WriteOutcome> {
-    patch_json_mode(path, NEW_FILE_MODE, f)
+    patch_json_mode(path, NEW_FILE_MODE, Busy::WRITE, f)
+}
+
+/// [`patch_json`] for what the caller tries again by itself, and would take for the user's change if
+/// it got lost ([`Busy::LATER`]).
+pub fn patch_json_later(
+    path: &Path,
+    f: impl FnMut(&mut Map<String, Value>) -> bool,
+) -> anyhow::Result<WriteOutcome> {
+    patch_json_mode(path, NEW_FILE_MODE, Busy::LATER, f)
 }
 
 /// [`patch_json`], creating a missing file with `new_mode` (e.g. 0600 when what we write is a
@@ -41,9 +51,10 @@ pub fn patch_json(
 pub fn patch_json_mode(
     path: &Path,
     new_mode: u32,
+    busy: Busy,
     mut f: impl FnMut(&mut Map<String, Value>) -> bool,
 ) -> anyhow::Result<WriteOutcome> {
-    guarded_patch(path, new_mode, RETRIES, |current| {
+    guarded_patch(path, new_mode, RETRIES, busy, |current| {
         let mut obj = match current {
             None => Map::new(),
             Some(bytes) => match serde_json::from_slice::<Value>(bytes)
@@ -79,9 +90,10 @@ pub fn patch_json_keys(
     path: &Path,
     new_mode: u32,
     keys: &[&str],
+    busy: Busy,
     mut f: impl FnMut(&mut Map<String, Value>) -> bool,
 ) -> anyhow::Result<WriteOutcome> {
-    guarded_patch(path, new_mode, RETRIES, |current| {
+    guarded_patch(path, new_mode, RETRIES, busy, |current| {
         let top = match current {
             None => RawTop::default(),
             Some(bytes) => RawTop::parse(bytes, path)?,
@@ -299,7 +311,7 @@ mod tests {
         assert!(before.len() >= 5 << 20);
         let path = write(dir.path(), &before);
         // `f` sees only our keys.
-        let out = patch_json_keys(&path, 0o600, &KEYS, |obj| {
+        let out = patch_json_keys(&path, 0o600, &KEYS, Busy::WRITE, |obj| {
             assert_eq!(
                 obj.keys().collect::<Vec<_>>(),
                 ["mcpServers", "additionalModelOptionsCache"]
@@ -310,7 +322,7 @@ mod tests {
         assert_eq!(out, WriteOutcome::Unchanged);
         // Even a pass that claims a change but leaves the values alone re-serializes to the same
         // bytes, so nothing is written.
-        let out = patch_json_keys(&path, 0o600, &KEYS, |_| true).unwrap();
+        let out = patch_json_keys(&path, 0o600, &KEYS, Busy::WRITE, |_| true).unwrap();
         assert_eq!(out, WriteOutcome::Unchanged);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
@@ -320,7 +332,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let before = claude_json(5 << 20, "http://127.0.0.1:1/mcp");
         let path = write(dir.path(), &before);
-        let out = patch_json_keys(&path, 0o644, &KEYS, |obj| {
+        let out = patch_json_keys(&path, 0o644, &KEYS, Busy::WRITE, |obj| {
             set_url(obj, "http://127.0.0.1:2/mcp")
         })
         .unwrap();
@@ -358,9 +370,9 @@ mod tests {
         let b = dir.path().join("b.json");
         std::fs::write(&a, &src).unwrap();
         std::fs::write(&b, &src).unwrap();
-        patch_json_mode(&a, 0o600, edit).unwrap();
+        patch_json_mode(&a, 0o600, Busy::WRITE, edit).unwrap();
         let keys = ["mcpServers", "additionalModelOptionsCache", "newKey"];
-        patch_json_keys(&b, 0o600, &keys, edit).unwrap();
+        patch_json_keys(&b, 0o600, &keys, Busy::WRITE, edit).unwrap();
         assert_ne!(std::fs::read(&a).unwrap(), src);
         assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
     }
@@ -375,7 +387,7 @@ mod tests {
             "",
         ] {
             let path = write(dir.path(), bad.as_bytes());
-            let err = patch_json_keys(&path, 0o600, &KEYS, |_| true).unwrap_err();
+            let err = patch_json_keys(&path, 0o600, &KEYS, Busy::WRITE, |_| true).unwrap_err();
             assert!(format!("{err:#}").contains(".claude.json"), "{err:#}");
             assert_eq!(std::fs::read(&path).unwrap(), bad.as_bytes());
         }
@@ -386,11 +398,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".claude.json");
         assert_eq!(
-            patch_json_keys(&path, 0o600, &KEYS, |_| false).unwrap(),
+            patch_json_keys(&path, 0o600, &KEYS, Busy::WRITE, |_| false).unwrap(),
             WriteOutcome::Unchanged
         );
         assert!(!path.exists());
-        patch_json_keys(&path, 0o600, &KEYS, |obj| {
+        patch_json_keys(&path, 0o600, &KEYS, Busy::WRITE, |obj| {
             obj.insert("mcpServers".into(), json!({}));
             true
         })
@@ -407,7 +419,7 @@ mod tests {
     fn repeated_key_keeps_first_position_and_last_value() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), b"{\"a\": 1, \"mcpServers\": {}, \"a\": 2}");
-        patch_json_keys(&path, 0o600, &KEYS, |obj| {
+        patch_json_keys(&path, 0o600, &KEYS, Busy::WRITE, |obj| {
             obj.insert("mcpServers".into(), json!({"x": 1}));
             true
         })

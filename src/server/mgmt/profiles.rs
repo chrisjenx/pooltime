@@ -327,7 +327,8 @@ pub(super) async fn profiles_disconnect(
         Err(r) => return r,
     };
     let result = blocking(move || -> Result<Value, Response> {
-        // Held across the read and disconnect's load → save of config.toml (file I/O only).
+        // Held across the read and disconnect's load → save of config.toml (file I/O, and a
+        // second at most for each file Claude Code is saving).
         let _write = app.config_write.blocking_lock();
         let paths = &app.paths;
         let cfg = Config::load_file(paths).map_err(|e| {

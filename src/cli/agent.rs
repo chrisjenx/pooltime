@@ -1085,6 +1085,7 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
         state_dir: dir,
         profile: &p.id,
         keep_denied: &keep_denied,
+        busy: crate::fsutil::Busy::WRITE,
     };
     agent::mcp::apply(&place, &cfg.server, "", &[], agreed.as_ref())?;
     if agent::mcp::load_pool(dir, &p.id).written.is_some() {

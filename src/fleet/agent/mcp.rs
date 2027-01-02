@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 use crate::fleet::proto::MachineRole;
 use crate::fleet::proto::{FLEET_MCP_PREFIX, POOL_MCP_PATH};
 use crate::fleet::server::mcp::{repo_segment, valid_name, PROXY_PREFIX};
-use crate::fsutil::{atomic_write, WriteOutcome};
+use crate::fsutil::{atomic_write, Busy, WriteOutcome};
 
 /// The `settings.json` key Claude Code reads MCP denials from.
 pub const DENIED_KEY: &str = "deniedMcpServers";
@@ -369,6 +369,8 @@ pub struct Place<'a> {
     /// Upstream URLs whose deny entries stay even with nothing brokered for them (a used-up
     /// sign-in Claude Code still holds: [`crate::fleet::agent::adopt::still_held_copies`]).
     pub keep_denied: &'a [String],
+    /// What its writes do while Claude Code is saving the same file.
+    pub busy: Busy,
 }
 
 /// What [`apply`] left: the names pointed at the broker, and those let go after an edit here
@@ -820,7 +822,8 @@ pub fn apply_all(
     } else {
         &[SERVERS_KEY]
     };
-    let out = crate::claude_code::patch_json_keys(place.claude_json, 0o600, keys, |top| {
+    let (file, busy) = (place.claude_json, place.busy);
+    let out = crate::claude_code::patch_json_keys(file, 0o600, keys, busy, |top| {
         let mut changed = false;
         {
             let servers = top
@@ -882,7 +885,7 @@ pub fn apply_all(
     // Deny entries: ours are the ones this agent added; an identical one the owner had is theirs.
     let mut ours_now: Vec<String> = Vec::new();
     if place.settings.exists() || !denied.is_empty() {
-        let out = crate::claude_code::patch_json(place.settings, |top| {
+        let out = crate::claude_code::patch_json_mode(place.settings, 0o644, place.busy, |top| {
             ours_now.clear();
             let had_key = top.contains_key(DENIED_KEY);
             let list = top
@@ -1094,6 +1097,7 @@ fn hold_entries() -> std::sync::MutexGuard<'static, ()> {
 /// Point the agent's entries in `place`'s profile that name `from` at `to` instead (the fleet
 /// server and the loopback relay, either way), and its records of them, without asking the
 /// server: the relay stopped or started listening, or an older agent takes over.
+/// It may have to wait for another pass.
 pub fn repoint(place: &Place, from: &str, to: &str) -> Result<()> {
     let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
     // `v` at `to`, when it is an entry at `from`.
@@ -1130,7 +1134,8 @@ pub fn repoint(place: &Place, from: &str, to: &str) -> Result<()> {
         if !record.projects.is_empty() {
             keys.push(PROJECTS_KEY);
         }
-        let out = crate::claude_code::patch_json_keys(place.claude_json, 0o600, &keys, |top| {
+        let file = place.claude_json;
+        let out = crate::claude_code::patch_json_keys(file, 0o600, &keys, place.busy, |top| {
             let mut changed = false;
             for (n, w) in &record.written {
                 changed |= change(top.get_mut(SERVERS_KEY), n, w);
@@ -1255,33 +1260,33 @@ fn apply_owned(
         // `written` is recorded only after the write: recorded before a write that then failed,
         // the missing entry would look like the owner's deletion next pass. A crash after the
         // write is still fine: an entry at the wanted URL counts as the agent's.
-        let out =
-            crate::claude_code::patch_json_keys(place.claude_json, 0o600, &[SERVERS_KEY], |top| {
-                let servers = top
-                    .entry(SERVERS_KEY.to_owned())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                let Some(servers) = servers.as_object_mut() else {
-                    return false;
-                };
-                match &change {
-                    Some(w) => match servers.get(name) {
-                        // Someone wrote one meanwhile.
-                        Some(c) if !ours(c) => false,
-                        Some(c) if c == w => false,
-                        _ => {
-                            servers.insert(name.to_owned(), w.clone());
-                            true
-                        }
-                    },
-                    None => match servers.get(name) {
-                        Some(c) if ours(c) => {
-                            servers.shift_remove(name);
-                            true
-                        }
-                        _ => false,
-                    },
-                }
-            })?;
+        let (file, keys, busy) = (place.claude_json, &[SERVERS_KEY], place.busy);
+        let out = crate::claude_code::patch_json_keys(file, 0o600, keys, busy, |top| {
+            let servers = top
+                .entry(SERVERS_KEY.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Some(servers) = servers.as_object_mut() else {
+                return false;
+            };
+            match &change {
+                Some(w) => match servers.get(name) {
+                    // Someone wrote one meanwhile.
+                    Some(c) if !ours(c) => false,
+                    Some(c) if c == w => false,
+                    _ => {
+                        servers.insert(name.to_owned(), w.clone());
+                        true
+                    }
+                },
+                None => match servers.get(name) {
+                    Some(c) if ours(c) => {
+                        servers.shift_remove(name);
+                        true
+                    }
+                    _ => false,
+                },
+            }
+        })?;
         anyhow::ensure!(
             out != WriteOutcome::GaveUp,
             ".claude.json kept changing; {} not written",
@@ -1758,6 +1763,7 @@ mod tests {
             state_dir: d,
             profile: "claude-personal",
             keep_denied: &[],
+            busy: crate::fsutil::Busy::LATER,
         }
     }
 
@@ -1797,6 +1803,7 @@ mod tests {
         let keep = vec!["https://tracker.example.com/mcp".to_owned()];
         let kept = Place {
             keep_denied: &keep,
+            busy: crate::fsutil::Busy::LATER,
             ..place(&state, &cj, &st)
         };
         apply(&kept, SERVER, "", &[], None).unwrap();
@@ -2060,6 +2067,7 @@ mod tests {
             state_dir: d.path(),
             profile: "claude",
             keep_denied: &[],
+            busy: crate::fsutil::Busy::LATER,
         };
         let linear = [Wanted {
             name: "linear".into(),
@@ -2113,6 +2121,7 @@ mod tests {
             state_dir: d.path(),
             profile: "claude",
             keep_denied: &[],
+            busy: crate::fsutil::Busy::LATER,
         };
         let server = "https://fleet.example.com";
         let wanted = [Wanted {

@@ -218,7 +218,10 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - Every persisted file is written atomically (temp + fsync + rename, parent dir fsync).
 - Claude Code profile file rule: `~/.claude` ↔ `~/.claude.json`; any other dir `D` ↔
   `D/.claude.json`. Profile writes: only when bytes differ, key order and unknown fields kept,
-  re-check before rename and retry if Claude Code changed the file.
+  re-check before rename and retry if Claude Code changed the file. `.claude.json`, `settings.json` and
+  `pins.json` are renamed under Claude Code's own lock (`src/fsutil/claude_lock.rs`): held for the re-check and the
+  rename (and a last try), taken over only by Claude Code's rule, never waited for without a limit, and never waited for on an async
+  thread (but right before the agent restarts onto an older version). Each caller says with `Busy` what happens when it can't be had.
 - One token refresh in flight per account, plus a cross-process `flock`; re-read credentials after
   a refresh timeout before retrying.
 - Stored refresh-token expiry = `min(old, new)`; with no server value and no old one it is
