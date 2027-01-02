@@ -42,7 +42,7 @@ answer() {
 mode=main
 case ${1:-} in
 --pull-request)
-    mode=pr
+    mode="pr"
     shift
     ;;
 --ios)

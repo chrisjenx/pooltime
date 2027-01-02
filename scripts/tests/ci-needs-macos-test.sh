@@ -68,6 +68,7 @@ write() {
     mkdir -p "$(dirname "$1")"
     printf '%s\n' "$2" >>"$1"
 }
+# shellcheck disable=SC2329 # called through try
 writes() {
     for f in "$@"; do write "$f" "more"; done
 }
