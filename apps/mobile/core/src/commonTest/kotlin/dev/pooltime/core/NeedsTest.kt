@@ -8,6 +8,7 @@ import dev.pooltime.core.needs.YES
 import dev.pooltime.core.needs.needOf
 import dev.pooltime.core.needs.opens
 import dev.pooltime.core.needs.readNeed
+import dev.pooltime.core.needs.stillNeeds
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.AskedOption
@@ -58,6 +59,9 @@ class NeedsTest {
         assertEquals(Need.Dialog("d1"), needOf(s.copy(dialog = "d1", needsYou = flag)))
         // A flag that is over is none, and what it asks in its text is next.
         assertTrue(needOf(s.copy(needs = "Which card?", needsYou = flag.copy(ended = true))) is Need.Text)
+        // Its script may be started again in a moment: an answer held for it still goes.
+        assertTrue(stillNeeds(s.copy(needsYou = flag.copy(ended = true)), Need.Flag(50)))
+        assertFalse(stillNeeds(s.copy(needsYou = flag.copy(since = 51, ended = true)), Need.Flag(50)))
         // Several dialogs, or one that isn't known yet, are only in the session.
         assertNull(needOf(s.copy(dialogs = true)))
         assertNull(needOf(s.copy(needs = "Which card?", status = SessionStatus.Waiting)))

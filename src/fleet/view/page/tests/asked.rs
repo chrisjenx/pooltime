@@ -214,6 +214,9 @@ fn a_flag_whose_script_ended_is_not_asked_for() {
         !matches!(need, Some(crate::fleet::view::page::need::Need::Flag(_))),
         "{need:?}"
     );
+    // A script may be started again in a moment: what is open for it, or on its way to it, stands.
+    let flag = crate::fleet::view::page::need::Need::Flag(5);
+    assert!(flag.stands(&read.sessions[0].info));
 }
 
 #[test]

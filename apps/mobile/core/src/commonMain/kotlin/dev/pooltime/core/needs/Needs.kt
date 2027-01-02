@@ -64,9 +64,10 @@ fun needOf(s: FleetSession): Need? {
     return Need.Text.takeIf { asks(s) && s.status != SessionStatus.Waiting }
 }
 
-/** Whether [s] still waits with [need]. */
+/** Whether [s] still waits with [need]. A flag also while its script has ended: that may be started again in a moment. */
 fun stillNeeds(s: FleetSession, need: Need): Boolean = when (need) {
     Need.Text -> needOf(s.copy(needsYou = null)) == need
+    is Need.Flag -> needOf(s.copy(needsYou = s.needsYou?.copy(ended = false))) == need
     else -> needOf(s) == need
 }
 

@@ -911,7 +911,8 @@ impl Client {
                     let snap = self.snapshot().await.map_err(|_| Lost::NotNow)?;
                     let its = snap.sessions.iter().find(|s| s.info.is(&r.session));
                     let flag = its.ok_or(Lost::NotNow)?.info.needs_you.as_ref();
-                    if flag.filter(|f| !f.ended).map(|f| f.since) != Some(*since) {
+                    // Also one whose script has ended: that may be started again in a moment.
+                    if flag.map(|f| f.since) != Some(*since) {
                         return Err(Lost::gone(tried).into());
                     }
                     self.reply_as(r, text, tried).await?;
@@ -1799,7 +1800,8 @@ pub(super) mod tests {
                 let (status, body) = match what.as_str() {
                     // The flag that is up there.
                     "sessions" => (200, json!({"machines": [], "sessions": [{"machine": "m", "session_id": "s",
-                        "needs_you": {"what": "Look at it", "since": says["flag"].as_u64().unwrap_or(7)}}]})),
+                        "needs_you": {"what": "Look at it", "since": says["flag"].as_u64().unwrap_or(7),
+                        "ended": says["ended"] == true}}]})),
                     "peek" if says.is_null() => (502, json!({"error": "it can't be read"})),
                     "peek" => (200, well),
                     _ if then.is_empty() => (200, well),
@@ -1829,6 +1831,20 @@ pub(super) mod tests {
     fn whats(seen: &std::sync::Mutex<Vec<(String, Value)>>) -> Vec<String> {
         let all = seen.lock().unwrap();
         all.iter().map(|(what, _)| what.clone()).collect()
+    }
+
+    /// Its script may be started again in a moment, so an answer held for it still goes.
+    #[tokio::test]
+    async fn an_answer_to_a_flag_whose_script_ended_still_goes() {
+        use super::super::page::Way;
+        let (c, seen) = with_session(json!({"ended": true}), Vec::new()).await;
+        let way = Way::Flag {
+            text: "Done".into(),
+            since: 7,
+            done: false,
+        };
+        c.answer_session(&reply_by(way, ""), None).await.unwrap();
+        assert_eq!(whats(&seen), ["sessions", "reply"]);
     }
 
     /// Only while nothing came after what the owner saw. Where it may be there already, nobody says it isn't.

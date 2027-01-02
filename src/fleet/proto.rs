@@ -1363,7 +1363,8 @@ pub struct NeedsYou {
     pub shell_id: Option<String>,
     /// Unix milliseconds.
     pub since: u64,
-    /// Its shell has ended ([`ShellWait::ended`]): nothing counts it as a wait any more.
+    /// Its shell has ended ([`ShellWait::ended`]), and no other that waits runs: "For you" asks for it
+    /// no more. It may be started again, so what is open or on its way for it stands.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
     /// The owner was told of it, also before this server started, or needs no telling. Not sent.
