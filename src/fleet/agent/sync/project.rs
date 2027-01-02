@@ -443,24 +443,10 @@ pub fn adopt_memory(
             Ok(mine) if mine == theirs => {}
             Ok(mine) if name == "MEMORY.md" => {
                 let mine = String::from_utf8_lossy(&mine).into_owned();
-                let have: BTreeSet<&str> = mine.lines().map(str::trim_end).collect();
-                let extra: Vec<String> = String::from_utf8_lossy(&theirs)
-                    .lines()
-                    .map(str::trim_end)
-                    .filter(|l| !l.trim().is_empty() && !have.contains(l))
-                    .map(str::to_owned)
-                    .collect();
-                if !extra.is_empty() {
-                    let mut out = mine.clone();
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    for l in &extra {
-                        out.push_str(l);
-                        out.push('\n');
-                    }
-                    crate::fsutil::atomic_write(&to, out.as_bytes(), 0o644)?;
-                    lines.push(format!("added {} lines to MEMORY.md", extra.len()));
+                let (all, added) = add_lines(&mine, &String::from_utf8_lossy(&theirs));
+                if added > 0 {
+                    crate::fsutil::atomic_write(&to, all.as_bytes(), 0o644)?;
+                    lines.push(format!("added {added} lines to MEMORY.md"));
                 }
             }
             Ok(_) => lines.push(format!(
@@ -483,6 +469,25 @@ pub fn adopt_memory(
     }
     lines.push(format!("moved the orphan folder to {}", to.display()));
     Ok(lines)
+}
+
+/// A `MEMORY.md` index with the lines of another one it lacks added below, and how many.
+pub fn add_lines(to: &str, from: &str) -> (String, usize) {
+    let have: BTreeSet<&str> = to.lines().map(str::trim_end).collect();
+    let mut out = to.to_owned();
+    let mut added = 0;
+    for l in from.lines().map(str::trim_end) {
+        if l.trim().is_empty() || have.contains(l) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(l);
+        out.push('\n');
+        added += 1;
+    }
+    (out, added)
 }
 
 /// The orphan's memory folder for `from` (always `<config>/projects/<slug>/memory`, its project
