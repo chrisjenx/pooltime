@@ -32,7 +32,7 @@ def run(files, open_issues=""):
         gh = tmp / "gh"
         gh.write_text(
             "#!/bin/sh\n"
-            # With these, gh asks GitHub's search, which misses the workflow's own issues.
+            # With these, gh asks GitHub's search, which did not find the workflow's own issue by its author.
             'case "$*" in *--author*|*--search*) [ "$2" = list ] && exit ;; esac\n'
             f'if [ "$2" = list ]; then cat "{tmp}/open"; exit; fi\n'
             f'echo "$*" > "{tmp}/asked"\n'

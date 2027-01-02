@@ -185,7 +185,7 @@ fun waitsForQuestion(m: OutMessage, session: FleetSession, guards: Boolean, open
  * the answer. What answers its last message goes: the machine takes it for nothing else. One just written to a session that asked is meant for that, where no card says what.
  */
 fun heldByQuestion(m: OutMessage, session: FleetSession, now: Long): Boolean =
-    false && m.follows == null && (session.dialogHook != null || (asksOwner(session) && !(m.asked && now - m.createdAt in 0 until JUST_MS)))
+    m.follows == null && (session.dialogHook != null || (asksOwner(session) && !(m.asked && now - m.createdAt in 0 until JUST_MS)))
 
 private const val JUST_MS = 10_000L
 

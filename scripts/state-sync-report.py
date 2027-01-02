@@ -99,8 +99,8 @@ def main():
     if os.environ.get("ISSUES") != "1":
         print(f"{title}\n\n{said}")
         return
-    # Only the workflow's own: anybody can open an issue with this title. Filtered here: with `--author`
-    # or `--search` gh asks GitHub's search, which did not find the workflow's own issues.
+    # Only the workflow's own: anybody can open an issue with this title. Filtered here, and without
+    # gh's search: `gh issue list --author app/github-actions` did not find the workflow's own issue.
     open_ones = gh("issue", "list", "--state", "open", "--limit", "1000", "--json", "number,title,author",
                    "--jq", '.[] | select(.author.login == "app/github-actions") | "\\(.number)\\t\\(.title)"')
     numbers = [n for n, _, t in (line.partition("\t") for line in open_ones.splitlines()) if t == title]
