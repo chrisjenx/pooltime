@@ -424,7 +424,8 @@ class AssistantViewModel(
     /** A prompt that left because it was allowed or denied from this phone. */
     private fun answeredHere(item: BoardItem): Boolean {
         val p = item.prompt ?: return false
-        return p.prompts.first?.step == PromptStep.Sending || prompts?.of(p.session.sessionId)?.value?.taken != null
+        val first = p.prompts.first ?: return false
+        return first.step == PromptStep.Sending || prompts?.of(p.session.sessionId)?.value?.taken?.id == first.prompt.id
     }
 
     /** [item] is no longer asked: what was typed for it isn't lost. */
