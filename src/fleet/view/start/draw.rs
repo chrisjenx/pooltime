@@ -126,6 +126,38 @@ impl Text {
         );
     }
 
+    /// [`Text::field`], of a machine that sleeps: `is` and what that means for it, then the rest in grey.
+    fn sleeper(&mut self, name: &str, is: &str, awake: &str, asleep: &str) {
+        let used = 15 + is.width() + 3 + awake.width();
+        let tail = (used + 3 + asleep.width() <= self.width).then(|| asleep.to_owned());
+        let mut spans = vec![
+            Span::styled(format!("  {name:<13}"), grey()),
+            Span::styled(is.to_owned(), Style::new().fg(Color::White)),
+            Span::raw("   "),
+        ];
+        let room = self.width.saturating_sub(15 + is.width() + 3);
+        if awake.width() > room {
+            // On a row of its own, never cut: a yes covers it.
+            self.push(Line::from(spans), Weight::Must);
+            for l in wrap(awake, self.width.saturating_sub(15)) {
+                let line = vec![Span::raw(" ".repeat(15)), Span::styled(l, amber())];
+                self.push(Line::from(line), Weight::Must);
+            }
+        } else {
+            spans.push(Span::styled(awake.to_owned(), amber()));
+            if let Some(t) = &tail {
+                spans.push(Span::styled(format!("   {t}"), grey()));
+            }
+            self.push(Line::from(spans), Weight::Must);
+        }
+        if tail.is_none() {
+            for l in wrap(asleep, self.width.saturating_sub(15)) {
+                let line = vec![Span::raw(" ".repeat(15)), Span::styled(l, grey())];
+                self.push(Line::from(line), Weight::What);
+            }
+        }
+    }
+
     fn choice(&mut self, n: usize, r: &Row, at: bool, numbered: bool) {
         let note = match r.at {
             Some(t) => format!("{} ago", age(self.now_ms, Some(t))),
@@ -383,7 +415,10 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
                 Some(m) if stop.is_some_and(|m| about_github(&m)) => {
                     t.field("Runs on", m, "online, but without GitHub", true);
                 }
-                Some(m) => t.field("Runs on", m, says, false),
+                Some(m) => match c.and_then(|c| c.asleep.as_deref()) {
+                    Some(asleep) => t.sleeper("Runs on", m, says, asleep),
+                    None => t.field("Runs on", m, says, false),
+                },
                 None if !app.can_check() => {}
                 None if c.is_some() => t.field("Runs on", "no machine for it", "", true),
                 None if s.trouble.is_some() => t.field("Runs on", "not known", "", true),

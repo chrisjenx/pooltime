@@ -26,8 +26,9 @@
 //!
 //! The same rig tries replies to a session ([`replies`]), and sessions that go on after a power cut
 //! ([`resume`]), an assistant that is started for its news ([`news`]), one that is set up ([`setup`])
-//! and one for a list that was taken over ([`take_over`]). And a session that forgot its flag ([`flags`]).
+//! one for a list that was taken over ([`take_over`]) and one from the pool alone ([`alone`]). And a session that forgot its flag ([`flags`]).
 
+mod alone;
 mod flags;
 mod news;
 mod replies;

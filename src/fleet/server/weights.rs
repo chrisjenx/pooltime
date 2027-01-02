@@ -217,7 +217,7 @@ fn edit_rename(text: &str, old: &str, new: &str) -> anyhow::Result<Option<String
 }
 
 /// Replace `paths`' `config.toml` with `edit` of its text, when the result is a valid config.
-pub(super) fn rewrite(
+pub(crate) fn rewrite(
     paths: &crate::config::Paths,
     edit: impl FnOnce(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<()> {

@@ -52,6 +52,8 @@ pub(super) struct Checked {
     profile: Option<String>,
     machine: Option<String>,
     says: String,
+    /// What becomes of it while the machine they work at sleeps, where it runs there.
+    asleep: Option<String>,
     missing: Vec<Missing>,
     /// What a start does first on the machine: it goes with the yes just as it came.
     prepare: Option<Value>,
@@ -114,6 +116,7 @@ impl Checked {
             profile: text(&v["profile"]),
             machine: text(&v["machine"]),
             says: text(&v["says"]).unwrap_or_default(),
+            asleep: text(&v["asleep"]),
             missing: each("missing").iter().map(missing).collect(),
             prepare: v.get("prepare").filter(|p| p.is_object()).cloned(),
             machines: each("machines").iter().filter_map(machine).collect(),

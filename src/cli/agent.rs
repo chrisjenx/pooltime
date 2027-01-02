@@ -1022,11 +1022,11 @@ async fn notify_hook(dir: &std::path::Path) -> Option<String> {
     Some(out.to_string())
 }
 
-/// Give back every brokered MCP entry and deny entry the agent wrote in its default profile (as
+/// Give back, and say, every brokered MCP entry and deny entry the agent wrote in its default profile (as
 /// when the broker is turned off). Nothing to do for an agent that never joined.
-fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
+pub(super) fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
     let Ok(cfg) = AgentConfig::load(dir) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let home = crate::config::home_dir().unwrap_or_default();
     let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
@@ -1053,7 +1053,7 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
                 "warning: {e:#}: brokered MCP servers and their denies left as they are (fix or \
                  remove the file, then run this again)"
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
     };
     let handed: Vec<&agent::adopt::AdoptedName> = adopted
@@ -1069,13 +1069,15 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
         )
         .0
     };
-    for a in &kept {
-        println!("{}", agent::adopt::kept_deny_line(a));
-    }
+    let mut lines: Vec<String> = kept
+        .iter()
+        .map(|a| agent::adopt::kept_deny_line(a))
+        .collect();
     if !kept.is_empty() {
-        println!(
+        lines.push(
             "those deny entries stay after the agent is gone; to lift one, run pooltime agent mcp \
              forget NAME --force first (then uninstall again)"
+                .to_owned(),
         );
     }
     let keep_denied: Vec<String> = kept.iter().map(|a| a.url.clone()).collect();
@@ -1097,16 +1099,19 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
         had.push(agent::mcp::FLEET_MCP_NAME.to_owned());
     }
     if !had.is_empty() {
-        println!("brokered MCP servers given back: {}", had.join(", "));
+        lines.push(format!(
+            "brokered MCP servers given back: {}",
+            had.join(", ")
+        ));
     }
-    Ok(())
+    Ok(lines)
 }
 
 /// Put back every MCP sign-in a move left held out of Claude Code's store (`agent mcp adopt
 /// --restore`, `--auto off`, and `agent service uninstall`): its lines, and whether all went.
 /// `force` (the explicit `--restore`): also put back a sign-in the fleet server can't be asked
 /// about.
-async fn restore_held(
+pub(super) async fn restore_held(
     dir: &std::path::Path,
     cfg: &AgentConfig,
     force: bool,
@@ -2950,8 +2955,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
             }
             // Without the agent nothing keeps the broker's entries working: give them back.
-            if let Err(e) = unbroker_all(&dir) {
-                eprintln!("warning: brokered MCP servers not given back: {e:#}");
+            match unbroker_all(&dir) {
+                Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+                Err(e) => eprintln!("warning: brokered MCP servers not given back: {e:#}"),
             }
             if !pending.is_empty() {
                 println!("to finish removing the headless service, run as an administrator:");

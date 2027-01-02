@@ -1055,6 +1055,14 @@ pub fn load_fleet(state_dir: &Path, profile: &str) -> PoolState {
     load_state(&fleet_file(state_dir, profile))
 }
 
+/// Forget what [`apply_fleet`] left in `profile`, once its entry is out: also that the owner took it out.
+pub fn forget_fleet(state_dir: &Path, profile: &str) -> Result<()> {
+    match std::fs::remove_file(fleet_file(state_dir, profile)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Write the fleet server's own MCP entry ([`FLEET_MCP_NAME`], `want`) or take the agent's out
 /// again (`None`: peers off here, or the server pinned), like [`apply_pool`]: an entry of the
 /// owner's under the name is never touched, and one they changed or deleted after the agent

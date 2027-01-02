@@ -2244,11 +2244,11 @@ async fn share_loop(
             }
         }
         // The fleet server's own MCP (`fleet_start`) while peers are on here, in the default
-        // profile only; never for a pinned server (Claude Code wants a publicly trusted URL).
+        // profile only; never where Claude Code can't reach them ([`claude_reaches_server`]).
         if let (Some(link), false) = (link.filter(|l| l.mcp_base_known()), gate_pending) {
             let on = peers_on_here(&fresh.peers, &profile, std::env::consts::OS)
                 && peers.is_some_and(|m| m.gate_passed(&profile))
-                && claude_reaches_server(cfg);
+                && claude_reaches_server(cfg, link.mcp_base());
             if fleet_mcp_on != Some(on) {
                 fleet_mcp_on = Some(on);
                 next_fleet_mcp = Instant::now();
@@ -4417,10 +4417,13 @@ async fn run_move_step(
     })
 }
 
-/// Whether Claude Code can call the fleet server: it checks its certificate against the system's
-/// authorities. An end-to-end test hands it the certificate itself.
-fn claude_reaches_server(cfg: &AgentConfig) -> bool {
-    !cfg.trust.is_pinned() || crate::config::thread_home_is_set()
+/// Whether Claude Code can call the fleet server's tools at `mcp_base` ([`Link::mcp_base`]). The server
+/// itself only where its certificate is one that the system trusts (an end-to-end test hands Claude Code
+/// the certificate). A machine that is its own fleet has no such server: there only through the relay.
+fn claude_reaches_server(cfg: &AgentConfig, mcp_base: &str) -> bool {
+    !cfg.trust.is_pinned()
+        || crate::config::thread_home_is_set()
+        || cfg.alone && cfg.inference.relay && mcp_base == cfg.inference.relay_url()
 }
 
 /// The flags of a session of `profile` that can only read, and has the fleet's own tools.
@@ -4654,7 +4657,10 @@ async fn handle(
                 bail!("only an assistant that can only read starts with something prepared");
             }
             let only = match read_only {
-                true if !claude_reaches_server(cfg) => bail!(
+                true if !claude_reaches_server(cfg, mcp_base) && cfg.alone => bail!(
+                    "{}", crate::fleet::setup::relay_gone(cfg.inference.port)
+                ),
+                true if !claude_reaches_server(cfg, mcp_base) => bail!(
                     "an assistant can't be set up here: Claude Code reaches the fleet server only at a public \
                      https URL, and this machine has it pinned (pooltime server join-url URL --trust \
                      system, then join again)"
@@ -4954,7 +4960,8 @@ async fn handle(
                 bail!("repo {repo} is not on {}", cfg.machine);
             }
             let (profile, project) = (p.dir.clone(), project.clone());
-            let (state, reaches) = (state_dir(cfg), claude_reaches_server(cfg));
+            let (state, reaches) = (state_dir(cfg), claude_reaches_server(cfg, mcp_base));
+            let alone = cfg.alone.then_some(cfg.inference.port);
             let look = move || {
                 let home = crate::config::home_dir().unwrap_or_default();
                 let gh = Path::new("gh");
@@ -4963,7 +4970,11 @@ async fn handle(
             let found = tokio::task::spawn_blocking(look).await?;
             Ok(CommandResult {
                 ok: true,
-                setup: Some(crate::fleet::proto::SetupFound { reaches, ..found }),
+                setup: Some(crate::fleet::proto::SetupFound {
+                    reaches,
+                    alone,
+                    ..found
+                }),
                 ..Default::default()
             })
         }
@@ -7402,6 +7413,29 @@ esac
             assert_eq!(link.mcp_base(), server);
             listening.set(true);
             assert_eq!(link.mcp_base(), relay);
+        }
+
+        /// Claude Code is never sent to a server whose certificate it doesn't take: on a machine that is its
+        /// own fleet only the relay will do, and on any other pinned one nothing does, as before.
+        #[test]
+        fn only_a_machine_of_its_own_gives_its_sessions_the_relay_of_a_pinned_server() {
+            use crate::fleet::tls::Trust;
+            let server = "https://127.0.0.1:3470";
+            let mut cfg = crate::fleet::agent::AgentConfig::new(
+                server.into(),
+                "t".into(),
+                "m".into(),
+                "/c".into(),
+            );
+            let relay = cfg.inference.relay_url();
+            let reaches = |cfg: &_, at: &str| super::super::claude_reaches_server(cfg, at);
+            assert!(!reaches(&cfg, server) && !reaches(&cfg, &relay));
+            cfg.alone = true;
+            assert!(reaches(&cfg, &relay) && !reaches(&cfg, server));
+            cfg.inference.relay = false;
+            assert!(!reaches(&cfg, &relay));
+            (cfg.alone, cfg.trust) = (false, Trust::System);
+            assert!(reaches(&cfg, server));
         }
 
         /// A session that can only read keeps the address it starts with, so it waits for it.
