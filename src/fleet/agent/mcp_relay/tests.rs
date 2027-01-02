@@ -83,12 +83,17 @@ const OK: (u16, &str) = (200, "application/json");
 const LIMITED: (u16, &str) = (429, "text/plain");
 const NO_BACKEND: (u16, &str) = (502, "text/plain");
 
+/// The key of every relay here but in the tests about keys.
+const KEY: &str = "ptl_test";
+
 async fn relay_to(server: &str, hold: Duration, in_flight: InFlight) -> String {
     let mut relay = Relay::with_client(reqwest::Client::new(), server, TOKEN).counted_in(in_flight);
     relay.mcp_hold = hold;
     let l = bind(0).await.unwrap();
     let url = relay_url(l.local_addr().unwrap().port());
-    tokio::spawn(relay.serve(l));
+    let key = relay.mcp_key.now.clone();
+    *key.lock().unwrap() = KEY.into();
+    tokio::spawn(async move { axum::serve(l, relay.router()).await });
     url
 }
 
@@ -98,7 +103,7 @@ const LONG: Duration = Duration::from_secs(60);
 fn post(relay: &str, path: &str, method: &str) -> reqwest::RequestBuilder {
     reqwest::Client::new()
         .post(format!("{relay}{path}"))
-        .bearer_auth(local_key(TOKEN))
+        .bearer_auth(KEY)
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method}))
 }
 
@@ -119,7 +124,7 @@ async fn a_429_while_connecting_is_waited_out_and_never_seen() {
         assert_eq!(uri, FLEET);
         assert_eq!(h[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
         assert_eq!(h["mcp-session-id"], "s-1");
-        assert!(!format!("{h:?}").contains(&local_key(TOKEN)));
+        assert!(!format!("{h:?}").contains(KEY));
     }
 }
 
@@ -199,14 +204,52 @@ async fn only_this_machines_sessions_get_through() {
         of("wrong"),
         // The relay has no use for the token itself: nobody should send it here.
         of(TOKEN),
-        of(&local_key("another")),
+        of("ptl_another"),
     ] {
         assert_eq!(r.send().await.unwrap().status(), 401);
     }
     // A web page.
-    let page = of(&local_key(TOKEN)).header(header::ORIGIN, "https://example.com");
+    let page = of(KEY).header(header::ORIGIN, "https://example.com");
     assert_eq!(page.send().await.unwrap().status(), 403);
     assert_eq!(server.count(), 0);
+}
+
+/// Whoever was shown the key while the agent was away has nothing once it listens again; a session
+/// reads the new one.
+#[tokio::test]
+async fn the_key_is_a_new_one_each_time_the_relay_listens() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    assert!(local_key(d.path()).is_err(), "none before it listens");
+    let server = Server::answering(&[OK]);
+    let mut relay = Relay::with_client(reqwest::Client::new(), &server.start().await, TOKEN);
+    relay.mcp_key = Key::new(Some(d.path()));
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let l = bind(0).await.unwrap();
+        let url = relay_url(l.local_addr().unwrap().port());
+        let task = tokio::spawn(relay.clone().serve(l));
+        let ask = |key: String| {
+            reqwest::Client::new()
+                .post(format!("{url}{FLEET}"))
+                .bearer_auth(key)
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+                .send()
+        };
+        // Answered once it serves, so the key is there.
+        assert_eq!(ask("wrong".into()).await.unwrap().status(), 401);
+        let key = local_key(d.path()).unwrap();
+        assert!(!key.contains(TOKEN));
+        assert_eq!(ask(key.clone()).await.unwrap().status(), 200);
+        for old in &seen {
+            assert_eq!(ask(String::clone(old)).await.unwrap().status(), 401);
+        }
+        seen.push(key);
+        task.abort();
+    }
+    assert_ne!(seen[0], seen[1]);
+    let mode = std::fs::metadata(d.path().join(KEY_FILE)).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
 }
 
 /// An agent about to restart waits for calls under way, not for the streams sessions keep open.
@@ -217,7 +260,7 @@ async fn an_open_stream_does_not_hold_a_restart_up_but_a_call_does() {
     let relay = relay_to(&server.start().await, LONG, in_flight.clone()).await;
     let stream = reqwest::Client::new()
         .get(format!("{relay}{FLEET}"))
-        .bearer_auth(local_key(TOKEN))
+        .bearer_auth(KEY)
         .send()
         .await
         .unwrap();

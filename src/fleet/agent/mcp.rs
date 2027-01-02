@@ -1381,6 +1381,7 @@ pub fn denied_project_servers(
 pub fn header_json(
     server: &str,
     relay: &str,
+    relay_key: impl FnOnce() -> Result<String>,
     token: &str,
     server_url: Option<&str>,
     session: Option<&str>,
@@ -1389,7 +1390,7 @@ pub fn header_json(
         .and_then(|u| u.strip_prefix(relay))
         .is_some_and(|rest| rest.starts_with('/'));
     let (base, key) = match at_relay {
-        true => (relay, super::mcp_relay::local_key(token)),
+        true => (relay, relay_key()?),
         false => (server.trim_end_matches('/'), token.to_owned()),
     };
     let prefix = format!("{base}{PROXY_PREFIX}");
@@ -2011,6 +2012,10 @@ mod tests {
 
     const RELAY: &str = "http://127.0.0.1:3466";
 
+    fn key() -> Result<String> {
+        Ok("key-1".into())
+    }
+
     /// At the relay a session shows a key of no use anywhere else, never the token.
     #[test]
     fn the_relay_gets_its_own_key_and_only_its_mcp_endpoints_do() {
@@ -2018,6 +2023,7 @@ mod tests {
             header_json(
                 "https://fleet.example.com",
                 RELAY,
+                key,
                 "tok-1",
                 Some(u),
                 Some("s1"),
@@ -2027,8 +2033,7 @@ mod tests {
             let h = at(&format!("{RELAY}/fleet/v1/{path}")).unwrap();
             assert!(!h.contains("tok-1"));
             let v: Value = serde_json::from_str(&h).unwrap();
-            let key = crate::fleet::agent::mcp_relay::local_key("tok-1");
-            assert_eq!(v["Authorization"], format!("Bearer {key}"));
+            assert_eq!(v["Authorization"], "Bearer key-1");
             let session = (path == "fleet-mcp/claude").then(|| json!("s1"));
             assert_eq!(v.get(crate::fleet::proto::SESSION_HEADER).cloned(), session);
         }
@@ -2169,6 +2174,7 @@ mod tests {
         let ok = header_json(
             "https://fleet.example.com/",
             RELAY,
+            key,
             "tok-1",
             Some("https://fleet.example.com/fleet/v1/mcp/claude-personal/slack"),
             Some("s1"),
@@ -2181,13 +2187,14 @@ mod tests {
         let e = header_json(
             "https://fleet.example.com",
             RELAY,
+            key,
             "tok-1",
             Some("https://evil.example/fleet/v1/mcp/x/y"),
             None,
         )
         .unwrap_err();
         assert!(!format!("{e:#}").contains("tok-1"));
-        assert!(header_json("https://fleet.example.com", RELAY, "tok-1", None, None).is_err());
+        assert!(header_json("https://fleet.example.com", RELAY, key, "tok-1", None, None).is_err());
     }
 
     /// The state saved before the write names a new server; if that write then fails, the next
@@ -3032,6 +3039,7 @@ mod tests {
         assert!(header_json(
             "https://fleet.example.com",
             RELAY,
+            key,
             "tok-1",
             Some("https://fleet.example.com/fleet/v1/pool-mcp"),
             None
@@ -3040,6 +3048,7 @@ mod tests {
         assert!(header_json(
             "https://fleet.example.com",
             RELAY,
+            key,
             "tok-1",
             Some("https://fleet.example.com/fleet/v1/pool-mcp-evil"),
             None
@@ -3050,7 +3059,15 @@ mod tests {
     #[test]
     fn header_helper_allows_the_fleet_mcp_path() {
         let ok = |u: &str| {
-            header_json("https://fleet.example.com", RELAY, "tok-1", Some(u), None).is_ok()
+            header_json(
+                "https://fleet.example.com",
+                RELAY,
+                key,
+                "tok-1",
+                Some(u),
+                None,
+            )
+            .is_ok()
         };
         assert!(ok(
             "https://fleet.example.com/fleet/v1/fleet-mcp/claude-personal"
@@ -3070,6 +3087,7 @@ mod tests {
             let h = header_json(
                 "https://fleet.example.com",
                 RELAY,
+                key,
                 "t",
                 Some(&url),
                 Some(session),

@@ -14,19 +14,24 @@
 //! Claude Code tries again, never a 429. A tool call is sent again only when it can't have run: no
 //! connection was made, or the answer was a 429.
 //!
-//! A caller shows [`local_key`], made from the machine's token, and the relay sends the token
-//! itself. Claude Code therefore never holds the token, and a program that took the relay's port
-//! while the agent was away is handed nothing the fleet server would take.
+//! A caller shows the relay's [`Key`] and the relay sends the machine's token itself, so Claude
+//! Code never holds the token. The key is a new one each time the relay starts listening: another
+//! user of the machine who took the port while the agent was away, and was shown the key, has
+//! nothing once the agent is back. Claude Code answers the 401 its old key then gets by asking
+//! its `headersHelper` again and repeating the request (seen with 2.1.358). What such a program
+//! answers meanwhile can't be told from the relay's own answers.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt;
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::inference::{hop_by_hop, read_body, Relay};
@@ -46,12 +51,56 @@ const WAIT_MAX: Duration = Duration::from_secs(2);
 /// The largest request relayed (the server's own limit).
 const BODY_LIMIT: usize = 16 << 20;
 
-/// What a session shows the relay instead of the machine's token: of no use anywhere else.
-pub fn local_key(token: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(b"pooltime mcp relay\n");
-    h.update(token.as_bytes());
-    format!("ptl_{}", hex::encode(h.finalize()))
+/// The file in the agent's fleet folder that holds the relay's key (0600).
+const KEY_FILE: &str = "mcp-relay.key";
+
+/// What a session shows the relay instead of the machine's token: of no use anywhere else, nor
+/// after the relay listens anew.
+#[derive(Clone)]
+pub(super) struct Key {
+    /// Where sessions' `headersHelper` reads it; `None`: nowhere (a relay without a fleet folder).
+    file: Option<PathBuf>,
+    now: Arc<Mutex<String>>,
+}
+
+impl Key {
+    pub(super) fn new(fleet_dir: Option<&Path>) -> Key {
+        Key {
+            file: fleet_dir.map(|d| d.join(KEY_FILE)),
+            now: Arc::new(Mutex::new(random())),
+        }
+    }
+
+    /// Take a new one: the relay has its port and is about to answer.
+    pub(super) fn renew(&self) {
+        let new = random();
+        if let Some(f) = &self.file {
+            if let Err(e) = crate::fsutil::atomic_write(f, new.as_bytes(), 0o600) {
+                tracing::error!("mcp relay: sessions can't be given its key: {e:#}");
+            }
+        }
+        *self.now.lock().unwrap_or_else(|e| e.into_inner()) = new;
+    }
+
+    fn is(&self, shown: &str) -> bool {
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        shown.as_bytes().ct_eq(now.as_bytes()).into()
+    }
+}
+
+fn random() -> String {
+    format!("ptl_{}", hex::encode(rand::random::<[u8; 32]>()))
+}
+
+/// The key the relay of the agent with this fleet folder takes now.
+pub fn local_key(fleet_dir: &Path) -> anyhow::Result<String> {
+    let file = fleet_dir.join(KEY_FILE);
+    std::fs::read_to_string(&file).with_context(|| {
+        format!(
+            "{}: the agent's relay has not listened here yet",
+            file.display()
+        )
+    })
 }
 
 /// Whether `path` is one of the fleet server's MCP endpoints, with nothing in it that a URL
@@ -138,7 +187,7 @@ pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default();
-    if !bool::from(shown.as_bytes().ct_eq(local_key(&relay.token).as_bytes())) {
+    if !relay.mcp_key.is(shown) {
         return refuse(StatusCode::UNAUTHORIZED, "missing or invalid key");
     }
     let path = req.uri().path().to_owned();

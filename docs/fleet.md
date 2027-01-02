@@ -5784,6 +5784,11 @@ one.
   errors. The agent waits instead: it tries a request again for up to 12 seconds when nothing answers,
   a proxy answers 429 (after its `Retry-After`) or a proxy has lost the server (502, 503, 504), and then
   says 503, which Claude Code tries again. That covers a server away for about a minute. A tool call is sent again only when it can't have run: no connection was made, or the answer was a 429.
+- **The key** is a new random one each time the agent starts listening, kept in
+  `~/.pooltime/fleet/mcp-relay.key` (readable by you only). On a machine with other users, one of them
+  can take the port while the agent is away and is then shown the key by a running session: it is worth
+  nothing once the agent is back. Until then that program can answer the session's tool calls with
+  anything, and the session can't tell.
 - **When the relay is off** (`[inference] relay = false`) or its port is taken, the entries name the
   fleet server itself and the helper prints the machine's token, as before.
 - A session keeps the address it started with until it restarts. One that can only read (an assistant

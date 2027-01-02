@@ -1064,11 +1064,16 @@ fn outbound_headers_carry_the_fleet_token_and_set_the_callers_key_aside() {
 async fn the_fleets_tools_answer_through_the_relay() {
     let rig = Rig::start(Router::new()).await;
     let token = rig.token(Role::Machine, "mini");
-    let (url, _relay) = rig.relay(&token).await;
+    let mut relay = Relay::with_client(rig.client(), &rig.url, &token);
+    relay.mcp_key = crate::fleet::agent::mcp_relay::Key::new(Some(rig.dir.path()));
+    let (url, _relay) = serve_relay(relay).await;
+    // Any answer: it serves, so its key is there.
+    let _ = reqwest::get(format!("{url}/health")).await.unwrap();
+    let key = crate::fleet::agent::mcp_relay::local_key(rig.dir.path()).unwrap();
     let ask = |method: &str| {
         reqwest::Client::new()
             .post(format!("{url}/fleet/v1/fleet-mcp/claude"))
-            .bearer_auth(crate::fleet::agent::mcp_relay::local_key(&token))
+            .bearer_auth(&key)
             .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}))
             .send()
     };
