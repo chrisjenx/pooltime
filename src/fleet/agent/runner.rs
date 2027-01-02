@@ -6922,7 +6922,7 @@ esac
             // A name alone may be of a picture that is still to be made.
             let named = ask.replace("Which picture is right?", "Shall I save it as logo.png?");
             std::fs::write(&file, rows.concat() + &named).unwrap();
-            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &cmd).await.unwrap();
             let got = r.peek.unwrap().belongs;
             let its: Vec<_> = got.iter().flat_map(|b| &b.shown).collect();
             assert!(
@@ -6933,7 +6933,7 @@ esac
             // One that the question links and that is gone is missed, not passed over.
             let named = ask.replace("Which picture is right?", "Is [this](gone.png) right?");
             std::fs::write(&file, rows.concat() + &named).unwrap();
-            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &cmd).await.unwrap();
             let got = r.peek.unwrap().belongs;
             let its = &got[0].shown;
             assert_eq!(its.len(), 1, "{its:?}");
@@ -6950,7 +6950,7 @@ esac
             let first = text.lines().next().unwrap().to_owned() + "\n";
             assert!(!first.contains("cart.png"), "{first}");
             std::fs::write(&file, first + &drew + &ask).unwrap();
-            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &cmd).await.unwrap();
             let got = r.peek.unwrap().belongs;
             let its = &got[0].shown;
             assert_eq!(its.len(), 1, "{its:?}");
