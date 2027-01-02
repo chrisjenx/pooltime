@@ -258,10 +258,11 @@ class SessionsRepository(
             p?.let {
                 lock.withLock { it.until = clock() + settleMs }
                 // A list that came meanwhile may be the last for long: it shows once the change is over.
-                // Without one the change stays, as what came before it says nothing of it.
+                // Without one the change stays, and where the stream is gone too: the list there is may be
+                // from before the command took effect.
                 scope.launch {
                     delay(settleMs + 1)
-                    if (lock.withLock { lists } > before) republish()
+                    if (_state.value.link == Link.Live && lock.withLock { lists } > before) republish()
                 }
             }
             return out

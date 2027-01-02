@@ -12,6 +12,7 @@ import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.transcript.standsIn
 import dev.pooltime.core.util.clockTime
 import dev.pooltime.core.util.localOffsetMs
 
@@ -48,13 +49,13 @@ fun asks(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
 
 /**
- * Whether [now] asks something that [then], the same session before, did not: another dialog, or
- * without one to tell them apart another text.
+ * Whether [now] asks something that [then], the same session before, did not: told apart as
+ * notifications tell one question from the next.
  */
 fun asksAnew(now: FleetSession, then: FleetSession?): Boolean = when {
     !asks(now) -> false
     then == null || !asks(then) -> true
-    now.dialog != null && then.dialog != null -> now.dialog != then.dialog
+    now.dialog != null && then.dialog != null && standsIn(now.dialog) == standsIn(then.dialog) -> now.dialog != then.dialog
     else -> now.needs != then.needs
 }
 
