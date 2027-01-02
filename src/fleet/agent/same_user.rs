@@ -7,7 +7,7 @@
 //!
 //! Both name a connection by its two ends, which another program can have once the connection is
 //! gone. So [`Caller::is`] looks only after a connection this side accepted, and then makes sure
-//! that one is still there: as long as it is, nobody else can have had its two ends.
+//! that one is still there: as long as it is, nobody else can have been connected with them.
 
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -313,7 +313,7 @@ mod tests {
             SocketAddrV4::new([127, 0, 0, 2].into(), server.port())
         ));
         drop(c);
-        assert!(!ours(client, server));
+        until(|| !ours(client, server));
     }
 
     /// A reset connection's ends can be another program's by the time they are looked up.
@@ -336,7 +336,7 @@ mod tests {
         let gone = gone.into_std().unwrap();
         reset(&gone);
         drop(gone);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        until(|| !caller.connected());
         assert!(!caller.is(|_, _| true).await);
 
         // Closed on this side.
@@ -359,9 +359,18 @@ mod tests {
         assert!(ours(client, server));
         reset(&s);
         drop(s);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!ours(client, server));
+        until(|| !ours(client, server));
         drop(c);
+    }
+
+    /// Wait for `done`: a child process another test starts has a copy of every open connection
+    /// for a moment, which closes only with that one.
+    fn until(done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed().as_secs() < 10, "still not");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// Closing `s` will reset its connection.

@@ -222,6 +222,16 @@ impl Link {
         self.relay.as_ref().is_none_or(|(_, l)| l.get().is_some())
     }
 
+    /// [`Link::mcp_base`] once it is known, for a session that keeps for good the address it
+    /// starts with. A starting relay says so within its grace; waited for a little longer at most.
+    async fn mcp_base_settled(&self) -> &str {
+        let until = Instant::now() + RELAY_START_GRACE + Duration::from_secs(5);
+        while !self.mcp_base_known() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.mcp_base()
+    }
+
     /// A server with plain HTTP and no tunnels (tests).
     #[cfg(test)]
     pub(crate) fn plain(server: &str, token: &str) -> Link {
@@ -3954,6 +3964,13 @@ async fn run_command(
             )
             .await
         }
+        // These put the address into the session's flags, where nothing moves it later.
+        command @ (Command::Dispatch {
+            read_only: true, ..
+        }
+        | Command::ReadOnly { on: true, .. }) => {
+            handle(cfg, profiles, link.mcp_base_settled().await, command).await
+        }
         command => handle(cfg, profiles, link.mcp_base(), command).await,
     };
     let mut result = match result {
@@ -7196,6 +7213,23 @@ esac
             assert!(!reaches(&cfg, &relay));
             (cfg.alone, cfg.trust) = (false, Trust::System);
             assert!(reaches(&cfg, server));
+        }
+
+        /// A session that can only read keeps the address it starts with, so it waits for it.
+        #[tokio::test]
+        async fn a_read_only_session_waits_until_it_is_known_where_its_tools_are() {
+            let listening = crate::fleet::agent::inference::Listening::starting();
+            let server = "https://fleet.example.com";
+            let link = link_to(server.into())
+                .with_relay("http://127.0.0.1:3466".into(), listening.clone());
+            let wait = Duration::from_millis(200);
+            let early = tokio::time::timeout(wait, link.mcp_base_settled()).await;
+            assert!(early.is_err(), "not known yet");
+            let (base, ()) = tokio::join!(link.mcp_base_settled(), async {
+                tokio::time::sleep(wait).await;
+                listening.set(false);
+            });
+            assert_eq!(base, server);
         }
 
         fn link_to(server: String) -> Link {
