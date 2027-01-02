@@ -92,25 +92,29 @@ fn is_one(bytes: &[u8]) -> bool {
     is_svg(&String::from_utf8_lossy(bytes))
 }
 
+/// What follows the type of a document, which `text` starts with: its own declarations in brackets end where a
+/// `>` follows the closing one.
+fn after_type(text: &str) -> Option<&str> {
+    let end = text.find('>')?;
+    if !text[..end].contains('[') {
+        return Some(&text[end + 1..]);
+    }
+    let mut closes = text.match_indices(']').map(|(at, _)| &text[at + 1..]);
+    closes.find_map(|after| after.trim_start().strip_prefix('>'))
+}
+
 /// Whether the first element of `text` is an `svg`, with a prefix or without.
 fn is_svg(text: &str) -> bool {
     let mut rest = text.trim_start_matches('\u{feff}').trim_start();
     loop {
         // What may stand before it: declarations, comments and the type of the document.
-        let end = match () {
-            () if rest.starts_with("<?") => "?>",
-            () if rest.starts_with("<!--") => "-->",
-            () if rest.starts_with("<!") => {
-                let open = rest.find('>').is_some_and(|to| rest[..to].contains('['));
-                if open {
-                    "]>"
-                } else {
-                    ">"
-                }
-            }
+        let after = match () {
+            () if rest.starts_with("<?") => rest.split_once("?>").map(|(_, after)| after),
+            () if rest.starts_with("<!--") => rest.split_once("-->").map(|(_, after)| after),
+            () if rest.starts_with("<!") => after_type(rest),
             () => break,
         };
-        let Some((_, after)) = rest.split_once(end) else {
+        let Some(after) = after else {
             return false;
         };
         rest = after.trim_start();
@@ -352,6 +356,8 @@ mod tests {
             "\u{feff}<?xml version=\"1.0\"?>\n<!-- drawn -->\n<!DOCTYPE svg [ <!ENTITY a \"b\"> ]>\n<svg/>",
             r#"<ns0:svg xmlns:ns0="http://www.w3.org/2000/svg"/>"#,
             svg,
+            // Space may stand before the end of the document type, and a bracket inside it.
+            "<!DOCTYPE svg [ <!ENTITY a \"]\"> ]\n>\n<svg/>",
             "GIF89a",
             "RIFF\0\0\0\0WEBPVP8 ",
         ];
