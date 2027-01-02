@@ -587,7 +587,7 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
             val folded = ASSISTANTS_KEY in ui.collapsed
             item(key = ASSISTANTS_KEY) { AssistantsHeader(folded) { vm.toggle(ASSISTANTS_KEY) } }
             if (!folded) {
-                val waiting = if (ui.query.isEmpty()) ui.assistants.sumOf { it.asks.size } else 0
+                val waiting = if (ui.query.isEmpty()) ui.assistants.sumOf { it.asks.size + it.opening } else 0
                 if (waiting > 0) item(key = "answer") { AnswerButton(waiting, onAnswer) }
                 items(ui.assistants, key = { "a:${it.list.id}" }) { a -> AssistantRow(a, ui.offline[a.id], now, a.id == selectedId, kept[a.id], clear) { onOpen(a.session ?: FleetSession(sessionId = a.id, name = a.list.title)) } }
                 items(ui.settingUp, key = { "u:${it.list.id}" }) { u -> SettingUpRow(u, u.id.isNotEmpty() && u.id == selectedId) { if (u.id.isEmpty() || u.setUp.state == SetUpState.Failed) onSetUp(u.list.project, u.list.profile) else onOpen(u.session ?: FleetSession(sessionId = u.id, name = u.list.title)) } }
@@ -717,10 +717,15 @@ private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selecte
 @Composable
 private fun HeldAnswer(vm: SessionsViewModel, all: List<Assistant>) {
     val given by vm.held.collectAsStateWithLifecycle()
-    val held = given ?: return
+    val sent by vm.heldNeed.collectAsStateWithLifecycle()
+    val held = given
+    val need = sent
+    if (held == null && need == null) return
     val now = rememberNow(counting = true)
     dev.pooltime.ui.components.ActionBar(MaterialTheme.colorScheme.primary, Modifier.testTag(HELD_ANSWER), content = MaterialTheme.colorScheme.onSurface, actions = { TextButton(onClick = vm::undoAnswer) { Text("Undo", maxLines = 1) } }) {
-        Text("${quoted(held.label)} goes to ${all.firstOrNull { it.list.id == held.list }?.list?.title ?: "the assistant"} in ${secondsLeft(held.goes, now, ListAnswers.HOLD_FOR_GOOD_MS)} s", style = MaterialTheme.typography.bodyMedium)
+        val label = held?.label ?: need!!.label
+        val to = if (held == null) need!!.name.ifEmpty { "its session" } else all.firstOrNull { it.list.id == held.list }?.list?.title ?: "the assistant"
+        Text("${quoted(label)} goes to $to in ${secondsLeft(held?.goes ?: need!!.goes, now, ListAnswers.HOLD_FOR_GOOD_MS)} s", style = MaterialTheme.typography.bodyMedium)
     }
 }
 

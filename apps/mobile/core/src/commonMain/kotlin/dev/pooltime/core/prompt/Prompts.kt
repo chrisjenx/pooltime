@@ -131,7 +131,7 @@ class PromptItem internal constructor(
 }
 
 /** An answer that the session took. */
-data class Taken(val allowed: Boolean, val withWords: Boolean, val at: Long)
+data class Taken(val allowed: Boolean, val withWords: Boolean, val at: Long, val id: String = "")
 
 /** Words typed for a Deny whose prompt is gone since the app was stopped; [sent]: they may have arrived. */
 data class LeftWords(val words: String, val sent: Boolean)
@@ -510,7 +510,7 @@ class Prompts(
                 failed(p, id, allow, e)
                 return@launch
             }
-            taken(p, id, Taken(allow, words.isNotEmpty(), ticks()))
+            taken(p, id, Taken(allow, words.isNotEmpty(), ticks(), id))
         }
         return true
     }

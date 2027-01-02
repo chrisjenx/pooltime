@@ -440,8 +440,19 @@ listed again below, and the counts take one with questions as waiting for you.
   on the phone and goes out when the connection is back. An answer goes only to the question as you saw it: when that has changed
   meanwhile, it comes back and says so. Words typed for a question that is no longer asked move into the field for its assistant.
 
-Under its questions stands what the sessions it looks after wait for that only you can settle: *Wants to run a command*, a question dialog, a
-flag. A tap opens that session. The phone [alerts once](push.md#one-alert-for-an-assistant) for all of it, and the alert opens this page.
+Under its questions stands what the sessions it looks after wait for that only you can settle, and you answer it there: a tap opens
+the question on the assistant's page, with what the session wrote (under its name, never as your words) and the pictures it named.
+
+- A question in a session's text: tap one of the choices it listed, or reply in your own words. The session gets it with its
+  question quoted before it.
+- Something only you can do (*Needs you: …*): **Done** tells the session and takes the flag down; a reply in words leaves the flag up.
+- A plan: **Yes, do it like this** when all of it is there to read, else you say yes in the session. Words keep it planning.
+- A question dialog: its card, as in the session. It goes at once; the other answers can be taken back for 5 seconds.
+- A permission prompt: the same buttons as [in the session](#allow-and-deny).
+
+An answer goes only while that session still waits with what you saw; otherwise it comes back and says so. While its machine is
+away or the session is moving, the question says why it can't be answered. With a server or a machine older than this, a tap opens
+the session instead. The phone [alerts once](push.md#one-alert-for-an-assistant) for all of it, and the alert opens this page.
 
 What other sessions ask by themselves, and their approvals, stay under **Needs input**. What an assistant came across by
 itself, how much it decides later on, and its scripts are in `pooltime view` only. On a wide window the page stands beside the open question or the chat.

@@ -487,6 +487,7 @@ impl Registry {
                 server_capability::REPLY_ONCE,
                 server_capability::REPLY_AS_SHOWN,
                 server_capability::REPLY_AFTER,
+                server_capability::PEEK_WROTE,
                 server_capability::REMOVE_AWAY,
             ]
             .map(String::from)
@@ -2770,6 +2771,7 @@ mod tests {
                 "reply_once",
                 "reply_as_shown",
                 "reply_after",
+                "peek_wrote",
                 "remove_away",
             ]
         );
@@ -2792,6 +2794,7 @@ mod tests {
                 "reply_once",
                 "reply_as_shown",
                 "reply_after",
+                "peek_wrote",
                 "remove_away"
             ])
         );
