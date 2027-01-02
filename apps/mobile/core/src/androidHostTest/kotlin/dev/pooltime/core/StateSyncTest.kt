@@ -295,6 +295,9 @@ class StateSyncTest {
      */
     private class Sent(val id: String, val text: String, val session: String, val card: String?, val at: Long, val shown: String?, var unaware: Boolean)
 
+    /** A question of [questions] parts that a session opened, as the dialog [call]. */
+    private class Question(val session: String, val call: String, val questions: Int)
+
     /** One phone and the fleet it follows. */
     private class Phone(port: Int, private val seed: Long) : AutoCloseable {
         val machines = listOf("one", "two")
@@ -311,6 +314,9 @@ class StateSyncTest {
         private val shade = Shade()
         private val foreground = MutableStateFlow(true)
         private val sent = mutableListOf<Sent>()
+
+        /** The questions that did open, in order: a step for a session that wasn't free opens none. */
+        private val questions = mutableListOf<Question>()
 
         /** The phone's connection hangs, the machines that say nothing, and when the last of that ended. */
         private var hangs = false
@@ -363,10 +369,14 @@ class StateSyncTest {
             if (what == "ask" || what == "plan") asked += with.first().second.toString() to began.elapsedNow().inWholeMilliseconds
             hears(what, with.toMap())
             if (what != "truth") note("$what ${with.joinToString(" ") { "${it.first}=${it.second}" }}")
-            tell(buildJsonObject {
+            val said = tell(buildJsonObject {
                 put("do", what)
                 for ((k, v) in with) put(k, when (v) { is Boolean -> JsonPrimitive(v); is Number -> JsonPrimitive(v); else -> JsonPrimitive(v.toString()) })
             })
+            if (what == "ask") with.toMap().let { w ->
+                said["call"]?.jsonPrimitive?.contentOrNull?.let { questions += Question(w["s"].toString(), it, w["n"] as Int) }
+            }
+            said
         }
 
         suspend fun truth() = rig("truth")
@@ -646,10 +656,13 @@ class StateSyncTest {
 
         /**
          * A known fault, #998: an answer that arrived, to a question not yet written down, is taken for refused when a
-         * later question reads the same, as all made-up ones do. Take this out with the mend.
+         * later question reads the same, as made-up ones of as many questions do. Take this out with the mend.
          */
-        private fun knownOver(s: Sent, m: OutMessage) = s.card?.startsWith("unwritten:") == true && m.state == OutState.Refused &&
-            m.why == Outbox.OVER && asked.any { (session, at) -> session == s.session && at > s.at }
+        private fun knownOver(s: Sent, m: OutMessage): Boolean {
+            if (s.card?.startsWith("unwritten:") != true || m.state != OutState.Refused || m.why != Outbox.OVER) return false
+            val mine = questions.indexOfFirst { it.call == s.card }.takeIf { it >= 0 } ?: return false
+            return questions.drop(mine + 1).any { it.session == s.session && it.questions == questions[mine].questions }
+        }
 
         /** Whether words [s], no answer to a card, may have become the answer to [question]. */
         private fun mayHaveMet(s: Sent, question: String) =
