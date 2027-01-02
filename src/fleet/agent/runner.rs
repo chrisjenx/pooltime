@@ -181,6 +181,8 @@ pub struct Link {
     attaches: TunnelLimit,
     /// The SSH server's connections.
     shells: crate::fleet::ssh::host::Shells,
+    /// The loopback relay and whether it listens, when it is on.
+    relay: Option<(String, super::inference::Listening)>,
 }
 
 /// How long connecting to the server by its name may take.
@@ -205,6 +207,7 @@ impl Link {
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
             shells: Default::default(),
+            relay: None,
         })
     }
 
@@ -212,6 +215,36 @@ impl Link {
     fn with_shells(mut self, shells: crate::fleet::ssh::host::Shells) -> Link {
         self.shells = shells;
         self
+    }
+
+    /// Sessions' tool connections go through the relay at `url` while it is `listening`.
+    fn with_relay(mut self, url: String, listening: super::inference::Listening) -> Link {
+        self.relay = Some((url, listening));
+        self
+    }
+
+    /// Where Claude Code reaches the fleet server's MCP endpoints: the loopback relay, or the
+    /// server itself while the relay is off or can't listen.
+    fn mcp_base(&self) -> &str {
+        match &self.relay {
+            Some((url, listening)) if listening.get() != Some(false) => url,
+            _ => &self.server,
+        }
+    }
+
+    /// Whether it is known yet if the relay listens: until then the entries stay as they are.
+    fn mcp_base_known(&self) -> bool {
+        self.relay.as_ref().is_none_or(|(_, l)| l.get().is_some())
+    }
+
+    /// [`Link::mcp_base`] once it is known, for a session that keeps for good the address it
+    /// starts with. A starting relay says so within its grace; waited for a little longer at most.
+    async fn mcp_base_settled(&self) -> &str {
+        let until = Instant::now() + RELAY_START_GRACE + Duration::from_secs(5);
+        while !self.mcp_base_known() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.mcp_base()
     }
 
     /// A server with plain HTTP and no tunnels (tests).
@@ -225,6 +258,7 @@ impl Link {
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
             shells: Default::default(),
+            relay: None,
         }
     }
 
@@ -531,7 +565,12 @@ pub async fn run_launched(
 ) -> anyhow::Result<Ended> {
     let updates = Arc::new(super::update::Shared::launched_by(launched));
     // An update waits for the SSH connections in use.
-    let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
+    let relay_listening = super::inference::Listening::starting();
+    let mut link = Link::new(&cfg)?.with_shells(updates.shells().clone());
+    if cfg.inference.relay {
+        link = link.with_relay(cfg.inference.relay_url(), relay_listening.clone());
+    }
+    let link = Arc::new(link);
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
     // Before anything starts Claude Code's service, which clears what its files say of the sessions
@@ -556,12 +595,12 @@ pub async fn run_launched(
     // tried again, and profiles move to the relay once it listens.
     // An update lets the answers it relays finish before the agent restarts.
     let relay = start_relay(&cfg, updates.relayed().clone()).await;
-    let relay_listening = match &relay {
-        Some((_, Some(_))) => super::inference::Listening::fixed(true),
+    match &relay {
+        Some((_, Some(_))) => relay_listening.set(true),
         // Its port may be held a moment longer by the agent this one replaces.
-        Some((_, None)) => super::inference::Listening::starting(),
-        None => super::inference::Listening::fixed(false),
-    };
+        Some((_, None)) => {}
+        None => relay_listening.set(false),
+    }
     // Applied by the report loop (with what the server says) and by the relay's task (when it
     // starts or stops listening: profiles follow at once, server reachable or not).
     let relay_switch = Arc::new(std::sync::Mutex::new(
@@ -576,11 +615,13 @@ pub async fn run_launched(
     let relay_task = run_relay(
         relay,
         cfg.inference.port,
-        relay_listening,
+        relay_listening.clone(),
         {
-            let s = relay_switch.clone();
+            let (s, listening) = (relay_switch.clone(), relay_listening.clone());
+            let repoint = repointer(&cfg, &profiles, &home);
             move || {
                 apply_relay(&s, None);
+                repoint(listening.get() == Some(true));
             }
         },
         RELAY_START_GRACE,
@@ -599,7 +640,9 @@ pub async fn run_launched(
     }
     {
         // An older pooltime knows nothing of the inference relay: before the agent restarts onto
-        // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
+        // one (a fleet pinned to an older version), profiles go back to the pool's own URL, and the
+        // sessions' tools to the server's.
+        let repoint = repointer(&cfg, &profiles, &home);
         let (cfg, dirs, home) = (
             cfg.clone(),
             profiles
@@ -611,6 +654,7 @@ pub async fn run_launched(
         );
         updates.on_downgrade(move || {
             super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
+            repoint(false);
         });
     }
     let peers = match super::peers::ProcessSpawner::new() {
@@ -740,6 +784,32 @@ const RELAY_REBIND: Duration = Duration::from_secs(30);
 const RELAY_START_GRACE: Duration = Duration::from_secs(10);
 /// How often a starting relay tries its port during [`RELAY_START_GRACE`].
 const RELAY_START_RETRY: Duration = Duration::from_millis(250);
+
+/// Points the default profile's tool entries at the relay (`true`) or at the server itself, at
+/// once and without asking the server.
+fn repointer(cfg: &AgentConfig, profiles: &ProfileSet, home: &Path) -> impl Fn(bool) + Send + Sync {
+    let default = profiles.default();
+    let claude_json = crate::claude_code::Profile::from_dir(&default.dir, home).claude_json;
+    let settings = default.dir.join("settings.json");
+    let (profile, state_dir) = (default.id.clone(), state_dir(cfg));
+    let (server, relay) = (cfg.server.clone(), cfg.inference.relay_url());
+    move |to_relay| {
+        let place = super::mcp::Place {
+            claude_json: &claude_json,
+            settings: &settings,
+            state_dir: &state_dir,
+            profile: &profile,
+            keep_denied: &[],
+        };
+        let (from, to) = match to_relay {
+            true => (&server, &relay),
+            false => (&relay, &server),
+        };
+        if let Err(e) = super::mcp::repoint(&place, from, to) {
+            tracing::warn!("mcp: the sessions' tools were not pointed at {to}: {e:#}");
+        }
+    }
+}
 
 /// Apply what the server said (`None`: as last heard) to the relay's profiles.
 fn apply_relay(
@@ -2050,7 +2120,7 @@ async fn share_loop(
             }));
         }
         // Brokered MCP servers (the fleet server's sign-ins), in the default profile.
-        if let Some(link) = link {
+        if let Some(link) = link.filter(|l| l.mcp_base_known()) {
             if Instant::now() >= next_broker {
                 next_broker = Instant::now() + SECRETS_EVERY;
                 let place = BrokerPlace {
@@ -2125,7 +2195,7 @@ async fn share_loop(
         }
         // The fleet server's own MCP (`fleet_start`) while peers are on here, in the default
         // profile only; never for a pinned server (Claude Code wants a publicly trusted URL).
-        if let (Some(link), false) = (link, gate_pending) {
+        if let (Some(link), false) = (link.filter(|l| l.mcp_base_known()), gate_pending) {
             let on = peers_on_here(&fresh.peers, &profile, std::env::consts::OS)
                 && peers.is_some_and(|m| m.gate_passed(&profile))
                 && claude_reaches_server(cfg);
@@ -2715,7 +2785,7 @@ async fn deliver_broker(
         place.claude_json.to_path_buf(),
         place.settings.to_path_buf(),
         place.profile.to_owned(),
-        link.server.clone(),
+        link.mcp_base().to_owned(),
         place.home.to_path_buf(),
         place.config_dir.to_path_buf(),
         place.sync_on,
@@ -2897,7 +2967,7 @@ async fn deliver_fleet_mcp(
             return;
         };
         let helper = super::mcp::header_command(&bin, state_dir);
-        Some(super::mcp::fleet_entry(&link.server, profile, &helper))
+        Some(super::mcp::fleet_entry(link.mcp_base(), profile, &helper))
     } else {
         None
     };
@@ -3923,11 +3993,18 @@ async fn run_command(
                 &HEAVY_READS,
                 HEAVY_READ_WAIT,
                 &cfg.machine,
-                handle(cfg, profiles, command),
+                handle(cfg, profiles, link.mcp_base(), command),
             )
             .await
         }
-        command => handle(cfg, profiles, command).await,
+        // These put the address into the session's flags, where nothing moves it later.
+        command @ (Command::Dispatch {
+            read_only: true, ..
+        }
+        | Command::ReadOnly { on: true, .. }) => {
+            handle(cfg, profiles, link.mcp_base_settled().await, command).await
+        }
+        command => handle(cfg, profiles, link.mcp_base(), command).await,
     };
     // These restart it, but not one that stands at a prompt: its hooks go only once it is sure that
     // the process ended. A move lets them go where it stops the session.
@@ -4295,12 +4372,12 @@ fn claude_reaches_server(cfg: &AgentConfig) -> bool {
 }
 
 /// The flags of a session of `profile` that can only read, and has the fleet's own tools.
-fn read_only_flags(cfg: &AgentConfig, profile: &str) -> anyhow::Result<Vec<String>> {
+fn read_only_flags(cfg: &AgentConfig, server: &str, profile: &str) -> anyhow::Result<Vec<String>> {
     let home = crate::config::home_dir().unwrap_or_default();
     let bin = super::sync::find_pooltime(&home)
         .context("no pooltime binary found for Claude Code's headersHelper")?;
     let helper = super::mcp::header_command(&bin, &state_dir(cfg));
-    let entry = super::mcp::fleet_entry(&cfg.server, profile, &helper);
+    let entry = super::mcp::fleet_entry(server, profile, &helper);
     Ok(crate::fleet::claude::read_only::flags(
         super::mcp::FLEET_MCP_NAME,
         entry,
@@ -4394,10 +4471,12 @@ async fn watch_transcript(
 
 /// Run `command`. Every command naming a session acts in that session's profile, found by
 /// [`ProfileSet::route`] (an unknown session is an error, never the default profile); a
-/// dispatch starts in the profile it names, else the default.
+/// dispatch starts in the profile it names, else the default. A session that can only read reaches
+/// the fleet's own tools at `mcp_base`.
 async fn handle(
     cfg: &AgentConfig,
     profiles: &ProfileSet,
+    mcp_base: &str,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
     let routed = match session_of(command) {
@@ -4528,7 +4607,7 @@ async fn handle(
                      https URL, and this machine has it pinned (pooltime server join-url URL --trust \
                      system, then join again)"
                 ),
-                true => Some(read_only_flags(cfg, &p.id)?),
+                true => Some(read_only_flags(cfg, mcp_base, &p.id)?),
                 false => None,
             };
             if let Some(folder) = prepare.as_ref().and_then(|p| p.trust.as_deref()) {
@@ -4799,7 +4878,7 @@ async fn handle(
         } => {
             let p = routed.unwrap_or(default);
             let only = match on {
-                true => Some(read_only_flags(cfg, &p.id)?),
+                true => Some(read_only_flags(cfg, mcp_base, &p.id)?),
                 false => None,
             };
             cli.set_read_only(session_id, only, say.as_deref()).await?;
@@ -5959,6 +6038,7 @@ esac
                 tunnels: TunnelLimit::default(),
                 attaches: TunnelLimit::new(MAX_ATTACHES),
                 shells: Default::default(),
+                relay: None,
             };
             let profiles = Arc::new(ProfileSet::new(&cfg, &cli, dir.path()).unwrap());
             let moves = Arc::new(super::super::moves::Moves::load(
@@ -6028,6 +6108,7 @@ esac
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
             shells: Default::default(),
+            relay: None,
         };
         let queued = QueuedCommand {
             id: "cmd-1".into(),
@@ -6282,7 +6363,10 @@ esac
                     plugin: true,
                 });
             }
-            let why = handle(&t.cfg, &t.set, &c).await.err().unwrap();
+            let why = handle(&t.cfg, &t.set, &t.cfg.server, &c)
+                .await
+                .err()
+                .unwrap();
             assert!(why.to_string().contains("can only read"), "{why}");
             assert!(t.f.calls().is_empty(), "nothing started, nothing added");
         }
@@ -6312,7 +6396,7 @@ esac
             assert_eq!(fixed, reply(SB));
             assert_eq!(canonical_command(&t.set, &reply(SB)).await, None);
             assert_eq!(canonical_command(&t.set, &dispatch(None)).await, None);
-            let r = handle(&t.cfg, &t.set, &fixed).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &fixed).await.unwrap();
             assert!(r.ok, "{:?}", r.error);
             assert!(t
                 .requests(1)
@@ -6324,7 +6408,9 @@ esac
         #[tokio::test]
         async fn reply_reaches_only_the_sessions_profile_daemon() {
             let t = two();
-            let r = handle(&t.cfg, &t.set, &reply(SA)).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &reply(SA))
+                .await
+                .unwrap();
             assert!(r.ok);
             let a = t.requests(0);
             assert!(
@@ -6333,7 +6419,9 @@ esac
                 "{a:?}"
             );
             assert!(t.requests(1).is_empty(), "B's service heard nothing");
-            handle(&t.cfg, &t.set, &reply(SB)).await.unwrap();
+            handle(&t.cfg, &t.set, &t.cfg.server, &reply(SB))
+                .await
+                .unwrap();
             assert!(t
                 .requests(1)
                 .iter()
@@ -6347,7 +6435,7 @@ esac
             let old = serde_json::json!({"kind": "show_app", "action_id": "a1",
                 "upload_id": "u1", "size": 1, "sha256": "ab"});
             let c: Command = serde_json::from_value(old).unwrap();
-            let r = handle(&t.cfg, &t.set, &c).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &c).await.unwrap();
             assert!(!r.ok);
             assert_eq!(r.error.as_deref(), Some(RETIRED_ANSWER));
             assert!(t.f.calls().is_empty(), "nothing ran");
@@ -6360,6 +6448,7 @@ esac
             handle(
                 &t.cfg,
                 &t.set,
+                &t.cfg.server,
                 &Command::Stop {
                     session_id: SA.into(),
                 },
@@ -6382,7 +6471,12 @@ esac
                     order: 42,
                 },
             ] {
-                assert!(handle(&t.cfg, &t.set, &cmd).await.unwrap().ok);
+                assert!(
+                    handle(&t.cfg, &t.set, &t.cfg.server, &cmd)
+                        .await
+                        .unwrap()
+                        .ok
+                );
             }
             let a = t.f.dir(0).join("jobs");
             assert!(std::fs::read_to_string(a.join("pins.json"))
@@ -6401,6 +6495,7 @@ esac
             handle(
                 &t.cfg,
                 &t.set,
+                &t.cfg.server,
                 &Command::Rename {
                     session_id: SB.into(),
                     name: "b-renamed".into(),
@@ -6512,7 +6607,7 @@ esac
                 Some(crate::fleet::proto::MoveStep::Aborted)
             );
             // The command loop never runs them through `handle`.
-            assert!(handle(&t.cfg, &t.set, &abort).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &t.cfg.server, &abort).await.is_err());
         }
 
         #[tokio::test]
@@ -6574,7 +6669,10 @@ esac
                     len: None,
                 },
             ] {
-                let err = handle(&t.cfg, &t.set, &cmd).await.err().unwrap();
+                let err = handle(&t.cfg, &t.set, &t.cfg.server, &cmd)
+                    .await
+                    .err()
+                    .unwrap();
                 assert_eq!(err.to_string(), format!("unknown session {unknown}"));
             }
             assert!(t.requests(0).is_empty() && t.requests(1).is_empty());
@@ -6597,7 +6695,7 @@ esac
                 "dddd4444-0000-0000-0000-00000000000d",
             )
             .unwrap();
-            let r = handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &dispatch(Some("claude-b")))
                 .await
                 .unwrap();
             assert_eq!(
@@ -6624,7 +6722,9 @@ esac
                 "eeee5555-0000-0000-0000-00000000000e",
             )
             .unwrap();
-            let r = handle(&t.cfg, &t.set, &dispatch(None)).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &dispatch(None))
+                .await
+                .unwrap();
             assert_eq!(r.session.unwrap().profile.as_deref(), Some("claude-a"));
             assert!(t.calls_in(0).iter().any(|c| c.starts_with("--bg")));
         }
@@ -6634,14 +6734,16 @@ esac
             // Several profiles: one whose folder is gone is refused, default or not.
             let t = two();
             std::fs::remove_dir_all(t.f.dir(1)).unwrap();
-            let err = handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+            let err = handle(&t.cfg, &t.set, &t.cfg.server, &dispatch(Some("claude-b")))
                 .await
                 .err()
                 .unwrap();
             assert!(err.to_string().contains("missing"), "{err}");
             assert!(!t.f.dir(1).exists(), "never made");
             std::fs::remove_dir_all(t.f.dir(0)).unwrap();
-            assert!(handle(&t.cfg, &t.set, &dispatch(None)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &t.cfg.server, &dispatch(None))
+                .await
+                .is_err());
             assert!(!t.f.dir(0).exists());
             // One profile, as before profiles: Claude Code makes its folder.
             let f = FakeProfiles::new(&[".claude-a"]);
@@ -6652,7 +6754,9 @@ esac
                 .insert("app".into(), repo.to_string_lossy().into_owned());
             let set = ProfileSet::new(&cfg, &f.base(), &f.home()).unwrap();
             std::fs::remove_dir_all(f.dir(0)).unwrap();
-            let r = handle(&cfg, &set, &dispatch(None)).await.unwrap();
+            let r = handle(&cfg, &set, &cfg.server, &dispatch(None))
+                .await
+                .unwrap();
             assert!(r.ok);
             assert!(f.dir(0).is_dir());
         }
@@ -6660,7 +6764,7 @@ esac
         #[tokio::test]
         async fn dispatch_unknown_profile_errors() {
             let t = two();
-            let err = handle(&t.cfg, &t.set, &dispatch(Some("claude-x")))
+            let err = handle(&t.cfg, &t.set, &t.cfg.server, &dispatch(Some("claude-x")))
                 .await
                 .err()
                 .unwrap();
@@ -6701,15 +6805,22 @@ esac
                 limit: None,
                 agent_id: None,
             };
-            let a = handle(&t.cfg, &t.set, &cmd(SA)).await.unwrap();
+            let a = handle(&t.cfg, &t.set, &t.cfg.server, &cmd(SA))
+                .await
+                .unwrap();
             assert!(page_text(&a).contains("from-profile-a"));
-            let err = handle(&t.cfg, &t.set, &cmd(SB)).await.err().unwrap();
+            let err = handle(&t.cfg, &t.set, &t.cfg.server, &cmd(SB))
+                .await
+                .err()
+                .unwrap();
             assert!(err.to_string().contains("no transcript"), "{err}");
             let b = t.set.get("claude-b").unwrap();
             assert_eq!(transcript_for_files(&b.cli, SB).await, None);
             // Its own transcript in B is found.
             transcript(&t, 1, SB, "from-profile-b");
-            let b_page = handle(&t.cfg, &t.set, &cmd(SB)).await.unwrap();
+            let b_page = handle(&t.cfg, &t.set, &t.cfg.server, &cmd(SB))
+                .await
+                .unwrap();
             let text = page_text(&b_page);
             assert!(text.contains("from-profile-b") && !text.contains("stray-in-a"));
         }
@@ -6758,7 +6869,7 @@ esac
                     tools: None,
                     shown,
                 };
-                let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+                let r = handle(&t.cfg, &t.set, &t.cfg.server, &cmd).await.unwrap();
                 let peek = r.peek.unwrap();
                 let plan = peek
                     .plan
@@ -6800,7 +6911,7 @@ esac
                 tools: None,
                 shown: false,
             };
-            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let r = handle(&t.cfg, &t.set, &t.cfg.server, &cmd).await.unwrap();
             let got = r.peek.unwrap().belongs;
             assert_eq!(got.len(), 1);
             let targets: Vec<_> = got[0].shown.iter().map(|s| s.target.as_str()).collect();
@@ -6891,7 +7002,12 @@ esac
                 offset: None,
                 len: None,
             };
-            assert!(handle(&t.cfg, &t.set, &read).await.unwrap().ok);
+            assert!(
+                handle(&t.cfg, &t.set, &t.cfg.server, &read)
+                    .await
+                    .unwrap()
+                    .ok
+            );
         }
 
         #[tokio::test]
@@ -6910,17 +7026,35 @@ esac
                 offset: None,
                 len: None,
             };
-            assert!(handle(&t.cfg, &t.set, &read(&in_a, SA)).await.unwrap().ok);
-            assert!(handle(&t.cfg, &t.set, &read(&in_b, SB)).await.unwrap().ok);
+            assert!(
+                handle(&t.cfg, &t.set, &t.cfg.server, &read(&in_a, SA))
+                    .await
+                    .unwrap()
+                    .ok
+            );
+            assert!(
+                handle(&t.cfg, &t.set, &t.cfg.server, &read(&in_b, SB))
+                    .await
+                    .unwrap()
+                    .ok
+            );
             // B's job file through A's session, and the other way round: refused.
-            assert!(handle(&t.cfg, &t.set, &read(&in_b, SA)).await.is_err());
-            assert!(handle(&t.cfg, &t.set, &read(&in_a, SB)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &t.cfg.server, &read(&in_b, SA))
+                .await
+                .is_err());
+            assert!(handle(&t.cfg, &t.set, &t.cfg.server, &read(&in_a, SB))
+                .await
+                .is_err());
             // A profile's settings, through either session: refused.
             let settings = t.f.dir(1).join("settings.json");
             std::fs::write(&settings, "{}").unwrap();
             let settings = settings.to_string_lossy().into_owned();
-            assert!(handle(&t.cfg, &t.set, &read(&settings, SA)).await.is_err());
-            assert!(handle(&t.cfg, &t.set, &read(&settings, SB)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &t.cfg.server, &read(&settings, SA))
+                .await
+                .is_err());
+            assert!(handle(&t.cfg, &t.set, &t.cfg.server, &read(&settings, SB))
+                .await
+                .is_err());
         }
 
         #[tokio::test]
@@ -6968,15 +7102,19 @@ esac
                 offset: None,
                 len: None,
             };
-            let got = handle(&t.cfg, &t.set, &read(&file, SA)).await.unwrap();
+            let got = handle(&t.cfg, &t.set, &t.cfg.server, &read(&file, SA))
+                .await
+                .unwrap();
             use base64::Engine;
             let data = base64::engine::general_purpose::STANDARD.decode(got.data.unwrap());
             assert_eq!(data.unwrap(), text.as_bytes());
             // The session of another profile has no part in it.
-            assert!(handle(&t.cfg, &t.set, &read(&file, SB)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &t.cfg.server, &read(&file, SB))
+                .await
+                .is_err());
             // A picture in the repo the session works in, hidden folder and all.
             assert!(
-                handle(&t.cfg, &t.set, &read(&picture, SA))
+                handle(&t.cfg, &t.set, &t.cfg.server, &read(&picture, SA))
                     .await
                     .unwrap()
                     .ok
@@ -6986,7 +7124,7 @@ esac
             let named = |path: PathBuf, sid: &'static str| {
                 let t = &t;
                 async move {
-                    match handle(&t.cfg, &t.set, &read(&path, sid)).await {
+                    match handle(&t.cfg, &t.set, &t.cfg.server, &read(&path, sid)).await {
                         Ok(r) => r.ok,
                         Err(e) => !format!("{e:#}").contains("is not referenced by this session"),
                     }
@@ -7118,11 +7256,16 @@ esac
             let new = "dddd4444-0000-0000-0000-00000000000d";
             std::fs::write(t.f.dir(1).join("bg-job"), "dddd4444").unwrap();
             std::fs::write(t.f.dir(1).join("bg-session"), new).unwrap();
-            handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+            handle(&t.cfg, &t.set, &t.cfg.server, &dispatch(Some("claude-b")))
                 .await
                 .unwrap();
             // Before any listing shows it, a reply goes to B's service.
-            assert!(handle(&t.cfg, &t.set, &reply(new)).await.unwrap().ok);
+            assert!(
+                handle(&t.cfg, &t.set, &t.cfg.server, &reply(new))
+                    .await
+                    .unwrap()
+                    .ok
+            );
             assert!(t
                 .requests(1)
                 .iter()
@@ -7156,6 +7299,39 @@ esac
             }
         }
 
+        #[test]
+        fn sessions_tools_go_to_the_server_only_while_the_relay_cannot_listen() {
+            let listening = crate::fleet::agent::inference::Listening::starting();
+            let relay = "http://127.0.0.1:3466".to_owned();
+            let server = "https://fleet.example.com";
+            assert_eq!(link_to(server.into()).mcp_base(), server);
+            let link = link_to(server.into()).with_relay(relay.clone(), listening.clone());
+            assert_eq!(link.mcp_base(), relay);
+            assert!(!link.mcp_base_known(), "entries wait until it is");
+            listening.set(false);
+            assert!(link.mcp_base_known());
+            assert_eq!(link.mcp_base(), server);
+            listening.set(true);
+            assert_eq!(link.mcp_base(), relay);
+        }
+
+        /// A session that can only read keeps the address it starts with, so it waits for it.
+        #[tokio::test]
+        async fn a_read_only_session_waits_until_it_is_known_where_its_tools_are() {
+            let listening = crate::fleet::agent::inference::Listening::starting();
+            let server = "https://fleet.example.com";
+            let link = link_to(server.into())
+                .with_relay("http://127.0.0.1:3466".into(), listening.clone());
+            let wait = Duration::from_millis(200);
+            let early = tokio::time::timeout(wait, link.mcp_base_settled()).await;
+            assert!(early.is_err(), "not known yet");
+            let (base, ()) = tokio::join!(link.mcp_base_settled(), async {
+                tokio::time::sleep(wait).await;
+                listening.set(false);
+            });
+            assert_eq!(base, server);
+        }
+
         fn link_to(server: String) -> Link {
             Link {
                 http: reqwest::Client::new().into(),
@@ -7165,6 +7341,7 @@ esac
                 tunnels: TunnelLimit::default(),
                 attaches: TunnelLimit::new(MAX_ATTACHES),
                 shells: Default::default(),
+                relay: None,
             }
         }
 

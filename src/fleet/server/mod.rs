@@ -419,8 +419,6 @@ pub struct FleetState {
     owned: Mutex<std::collections::HashSet<String>>,
     /// When each machine was last sampled for it.
     sampled: Mutex<std::collections::HashMap<String, Instant>>,
-    /// Machine join codes each admin made lately ([`JOIN_CODE_LIMIT`]).
-    join_codes: Mutex<std::collections::HashMap<String, Vec<Instant>>>,
     /// Config bundles and secrets for agents; `None` when off or `sync.db` can't be opened.
     pub sync: Option<sync::SyncStore>,
     /// The assistants' lists; `None` without a `fleet.db`.
@@ -433,11 +431,6 @@ pub struct FleetState {
     update_policy: Mutex<update::PolicyFile>,
     /// Each machine's versions and last update, as reported.
     versions: Mutex<update::VersionBook>,
-    /// Peer messages each machine sent lately ([`peers::RateLimit`]).
-    peer_sends: Mutex<peers::RateLimit>,
-    /// A test holds the limiter's clock still, so no token refills however slow the machine is.
-    #[cfg(test)]
-    peer_clock: Mutex<Option<Instant>>,
     /// Each machine's `fleet_start` calls lately ([`peers::Starts`]).
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
@@ -451,12 +444,6 @@ pub struct FleetState {
     /// Sessions being moved between machines ([`moves`]).
     moves: Mutex<moves::MoveStore>,
 }
-
-/// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
-/// Onboarding makes one per machine (and one again after a failed join); more means something
-/// is looping, or a token is being misused.
-pub const JOIN_CODE_LIMIT: usize = 10;
-pub const JOIN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// A snapshot's JSON with `owner_active` and the failed update: the registry's JSON it was made
 /// from, those two, and the result.
@@ -670,7 +657,6 @@ impl FleetState {
             registry: Mutex::new(registry),
             removals: Mutex::new(removals),
             whole_json: Mutex::new(None),
-            join_codes: Mutex::default(),
             settings,
             changed: watch::channel(0).0,
             transcripts: Default::default(),
@@ -686,22 +672,10 @@ impl FleetState {
             lists,
             asking: Default::default(),
             mcp,
-            peer_sends: Mutex::default(),
-            #[cfg(test)]
-            peer_clock: Mutex::new(None),
             fleet_starts: Mutex::default(),
         });
         state.finish_renames();
         state
-    }
-
-    /// The time the peer-send limiter reads: `now`, but in a test that holds the clock, that one.
-    fn peer_clock(&self, now: Instant) -> Instant {
-        #[cfg(test)]
-        if let Some(held) = *self.peer_clock.lock().unwrap_or_else(|e| e.into_inner()) {
-            return held;
-        }
-        now
     }
 
     /// Sample what `machine`'s working sessions cost now (at most once per
@@ -1013,23 +987,6 @@ impl FleetState {
                 state.registry().sweep_peers(Instant::now());
             }
         });
-    }
-
-    /// Count a machine join code `admin` makes at `now`: `Err(wait)` when it is over
-    /// [`JOIN_CODE_LIMIT`] in the last [`JOIN_CODE_WINDOW`] (then nothing is counted).
-    pub(crate) fn take_join_code(&self, admin: &str, now: Instant) -> Result<(), Duration> {
-        let mut all = self.join_codes.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|_, times| {
-            times.retain(|t| now.saturating_duration_since(*t) < JOIN_CODE_WINDOW);
-            !times.is_empty()
-        });
-        let times = all.entry(admin.to_owned()).or_default();
-        if times.len() >= JOIN_CODE_LIMIT {
-            let oldest = times.iter().min().copied().unwrap_or(now);
-            return Err(JOIN_CODE_WINDOW.saturating_sub(now.saturating_duration_since(oldest)));
-        }
-        times.push(now);
-        Ok(())
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {

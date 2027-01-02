@@ -165,12 +165,12 @@ pool's host).
   while it listened keep its URL, and if another program takes the port meanwhile, they send it
   their pool key: give one of the agents another `port`.
 - **The agent is now on the inference path.** Before it restarts for an update, it lets the
-  answers it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
+  answers and tool calls it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
   new requests wait in the relay meanwhile. While it restarts (a few seconds)
   Claude Code's requests fail to connect and Claude Code retries them. `pooltime agent service
   uninstall` points the profiles on the relay back at the pool's own URL, and so does an agent
   about to restart onto an older pooltime (a fleet pinned to an older version), which may not
-  know the relay: such machines need the pool's own port reachable again. Sessions already
+  know the relay (the sessions' tools go back to the fleet server's URL with them): such machines need the pool's own port reachable again. Sessions already
   running on the relay keep its URL, so their requests fail once the downgraded agent no longer
   serves it, until they restart.
 - **Across versions.** The inference route and its headers are outside the fleet's protocol
@@ -220,8 +220,8 @@ this path; tokens do.
   doesn't; a laptop that changes networks is noticed by its own address. What is under way stays where
   it is. A request on a connection that breaks fails as it always did, and Claude Code tries it again.
 - **What takes it.** Inference, the agent's reports and commands, moves and other file copies, shells,
-  opened sessions, tunnels, and `pooltime view`. Not the phone app, nor brokered MCP servers (Claude Code
-  opens the server's URL itself), nor a machine handing over a sign-in or the Bitwarden login.
+  opened sessions, tunnels, the sessions' [tool connections](#tool-connections-through-the-agent), and
+  `pooltime view`. Not the phone app, nor a machine handing over a sign-in or the Bitwarden login.
 - **Seeing it.** `pooltime agent doctor` says which way is used. The agent's log has a line for each
   change, and names the address dialed when a connection fails.
 
@@ -273,7 +273,7 @@ unexpired machine code opens that URL; fetching does not use it up, and anything
 that when its machine has joined already under that name).
 [Fleet rollout](fleet-rollout.md#one-command) lists what the script does. From a laptop with an
 `--admin` view, `pooltime fleet onboard [user@]host` asks the server for such a code
-(`POST /fleet/v1/machines/join-code`, admins only, at most 10 per admin per 10 minutes, logged
+(`POST /fleet/v1/machines/join-code`, admins only, logged
 without the code) and runs the same script over SSH. `pooltime server promote NAME` makes an
 existing view an admin.
 
@@ -5779,16 +5779,42 @@ and, for each, writes an entry into that profile's `.claude.json`:
 ```json
 "linear": {
   "type": "http",
-  "url": "https://fleet.example.com/fleet/v1/mcp/claude-personal/linear",
+  "url": "http://127.0.0.1:3466/fleet/v1/mcp/claude-personal/linear",
   "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '<home>/.pooltime/fleet'"
 }
 ```
 
 Claude Code runs the `headersHelper` on each connection and sends the `Authorization` header it
-prints: the machine's own fleet token, which never lands in `.claude.json`. (The helper answers
-only for its own fleet server's proxy URL, from `CLAUDE_CODE_MCP_SERVER_URL`, and never on a
-terminal.) An `Authorization` header from a helper also keeps Claude Code from starting its own
+prints: a key that only this machine's agent takes, which never lands in `.claude.json`. (The helper
+answers only for the agent's own address and its own fleet server's, from `CLAUDE_CODE_MCP_SERVER_URL`,
+and never on a terminal.) An `Authorization` header from a helper also keeps Claude Code from starting its own
 OAuth for the server.
+
+<a id="tool-connections-through-the-agent"></a>
+**Through the agent.** The address in these entries, and in those of the fleet's own tools and the
+pool's, is the agent's relay on `127.0.0.1` (the one that carries [inference](#inference-over-the-fleet-servers-tls)). It
+sends each request on to the fleet server with the machine's token, by the direct path where there is
+one.
+
+- **A refused or lost connection comes back.** Claude Code opens all of a session's tools in its first
+  second and gives one up for the rest of the session after a single 429, or after about six seconds of
+  errors. The agent waits instead: it tries a request again for up to 12 seconds when nothing answers,
+  a proxy answers 429 (after its `Retry-After`) or a proxy has lost the server (502, 503, 504), and then
+  says 503, which Claude Code tries again. That covers a server away for about a minute. A tool call is sent again only when it can't have run: no connection was made, or the answer was a 429.
+- **The key** is a new random one each time the agent starts listening, kept in
+  `~/.pooltime/fleet/mcp-relay.key` (readable by you only). The agent also takes tool requests only from
+  programs of its own user, which it asks the kernel, so another user of the machine who got hold of the
+  key can't use it. A program of yours that passes other users' connections on (a local proxy, an SSH
+  port forward to the relay's port) would let them in.
+- **Other users of the machine:** while the agent is away, one of them can take its port. Sessions then
+  send that program their tool calls, and it can answer them with anything; the session can't tell. The
+  same is true of inference through the relay, conversations and pool key included, and the pool key
+  stays good afterwards.
+- **When the relay is off** (`[inference] relay = false`) or its port is taken, the entries name the
+  fleet server itself and the helper prints the machine's token, as before.
+- A session keeps the address it started with until it restarts. One that can only read (an assistant
+  being set up) keeps it through restarts too: after `relay` or `port` changed, or a downgrade, it has
+  the fleet's tools again once it is switched to read-only anew.
 
 - **Giving a name back** (signed out on the server, `use off`, `--skip`, a revoked token,
   `pooltime agent service uninstall`): with config sync through the fleet server on, the name
@@ -6107,7 +6133,7 @@ entry pointing there, with the same `headersHelper` as brokered servers:
 ```json
 "pooltime": {
   "type": "http",
-  "url": "https://fleet.example.com/fleet/v1/pool-mcp",
+  "url": "http://127.0.0.1:3466/fleet/v1/pool-mcp",
   "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '<home>/.pooltime/fleet'"
 }
 ```
@@ -6380,9 +6406,8 @@ took the line but didn't confirm it, the line may have been written: the machine
 message id as delivered, the server answers 504, and like any timeout it is never retried. An
 unknown sender gets one retry, 3 seconds after the agent sends a fresh report.
 
-A machine may send 30 messages in a burst, then 2 a second (429 with `Retry-After`). The server
-waits up to 75 seconds for the target machine's answer; a timeout says the message may still
-arrive, so don't resend.
+The server waits up to 75 seconds for the target machine's answer; a timeout says the message may
+still arrive, so don't resend.
 
 **Notices.** A message that isn't delivered in the end always gets the sender a short automatic
 notice, from the stand-in it wrote to. It names the target session and its machine and says why.
@@ -7236,7 +7261,9 @@ the server (agents and view recover); stop the worker's agent (after 15 s its se
   isn't there counts under its folder's name, so a session in a subfolder of a repo shows as a
   project of its own.
 - **Brokered MCP needs the server.** While the fleet server is down, MCP servers brokered through
-  it are down on the machines that use them, and so is relayed inference. Inside the pool's
+  it are down on the machines that use them, and so is relayed inference. A session started more than
+  about a minute before the server is back stays without those tools until it restarts
+  (`pooltime fleet respawn SESSION`). Inside the pool's
   daemon the server hands off with the pool; a standalone one is down while it restarts.
 - **One active server.** There is no high availability. To move the server, stop it and start it
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
