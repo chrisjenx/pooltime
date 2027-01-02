@@ -1416,15 +1416,19 @@ is removed on its machine once that is back ([below](#removing-a-session-that-ca
 its agent is away: the top of the list says `this machine's agent is not connected · run pooltime agent
 doctor`, its rows `agent not connected for 12m`, and refusals name the agent. The phone app lists them the same way and marks the session's own screen.
 
+A machine is back with its first full report, not its first poll for commands: what the server last
+heard from it may be out of date, and a session may have asked a question since. Nothing new is sent to
+it before then. This usually takes a few seconds; an agent that was retrying after an outage can take
+half a minute. One that can't list its sessions at all sends no report, and stays offline until it can.
+
 When the machine is back, the sessions it lists again are live under their own ids. Those it
 does not list yet show `mini-1 is back: reconnecting…` for up to 2 minutes while its agent
 restores them, then go. The server keeps a machine's last known sessions for 7 days and saves
 them in `sessions.json` beside `fleet.db`, so a machine still offline after the fleet server
 restarts is listed with them too. Only what those rows need is saved (sessions, profiles,
 capabilities, when it was last heard from), when a machine's sessions change or it goes offline or
-comes back, and at least every 10 minutes. After a restart such a machine stays offline, with its
-saved sessions, until its agent sends a full report (within about 10 seconds of reconnecting),
-and nothing is sent to it before then. In the snapshot they are `offline_sessions`, each with
+comes back, and at least every 10 minutes. After a restart such a machine stays offline in the same
+way, with its saved sessions, until its agent reports. In the snapshot they are `offline_sessions`, each with
 `offline_since` (Unix ms), apart from `sessions`, so older views and apps simply don't show them.
 
 #### Removing a session that can't be reached
