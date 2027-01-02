@@ -1977,22 +1977,12 @@ async fn only_admins_make_machine_join_codes_and_each_works_once() {
         .iter()
         .all(|c| c.name != "mini-7"));
 
-    // Each admin makes only so many in a while; `check` doesn't count.
-    let made = 5; // mini-1, mini-2, mini-3 and mini-6 twice (mini-4 was laptop's)
-    for i in made..server::JOIN_CODE_LIMIT {
+    // A signed-in admin meets no limit: a whole fleet can be set up at once.
+    for i in 0..30 {
         let r = ask(&f, &admin, json!({"name": format!("x-{i}")})).await;
         assert_eq!(r.status(), 200, "code {i}");
     }
-    let r = ask(&f, &admin, json!({"name": "one-too-many"})).await;
-    assert_eq!(r.status(), 429);
-    assert!(r.headers().get("retry-after").is_some());
-    assert_eq!(
-        ask(&f, &admin, json!({"name": "x", "check": true}))
-            .await
-            .status(),
-        200
-    );
-    // Another admin has its own allowance.
+    // Another admin makes them too.
     assert_eq!(
         ask(&f, &view, json!({"name": "mini-5"})).await.status(),
         200

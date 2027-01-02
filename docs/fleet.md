@@ -273,7 +273,7 @@ unexpired machine code opens that URL; fetching does not use it up, and anything
 that when its machine has joined already under that name).
 [Fleet rollout](fleet-rollout.md#one-command) lists what the script does. From a laptop with an
 `--admin` view, `pooltime fleet onboard [user@]host` asks the server for such a code
-(`POST /fleet/v1/machines/join-code`, admins only, at most 10 per admin per 10 minutes, logged
+(`POST /fleet/v1/machines/join-code`, admins only, logged
 without the code) and runs the same script over SSH. `pooltime server promote NAME` makes an
 existing view an admin.
 
@@ -6378,7 +6378,7 @@ took the line but didn't confirm it, the line may have been written: the machine
 message id as delivered, the server answers 504, and like any timeout it is never retried. An
 unknown sender gets one retry, 3 seconds after the agent sends a fresh report.
 
-A machine may send 30 messages in a burst, then 2 a second (429 with `Retry-After`). The server
+The server
 waits up to 75 seconds for the target machine's answer; a timeout says the message may still
 arrive, so don't resend.
 
