@@ -124,6 +124,22 @@ impl ClaudeCli {
     }
 }
 
+/// Whether a turn has read `text` since then (Unix ms), by the transcript at `path`. One that only waited
+/// for a turn in a process that is gone went with that.
+pub(super) fn read_since(path: &Path, text: &str, since: u64) -> Result<bool> {
+    let sought = Sought {
+        text,
+        dialog: None,
+        names: false,
+        given: false,
+        doubt: false,
+        since,
+        others: Vec::new(),
+    };
+    let found = sought.rows(&end_from(path, since)?)?;
+    Ok(!found.taken.is_empty() || !found.dialogs.is_empty())
+}
+
 /// The end of the transcript at `path`, from before `since` on (or all of it).
 fn end_from(path: &Path, since: u64) -> std::io::Result<String> {
     let mut f = std::fs::File::open(path)?;

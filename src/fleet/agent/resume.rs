@@ -1144,7 +1144,7 @@ impl Resumer {
             (true, false) => start(p, &r.session).await,
             // Into the process it has, unless it asks its user something by now, or was stopped.
             (false, true) => p.cli.reply_if_running(&r.session, &seen.text).await,
-            (false, false) => p.cli.reply_session(&r.session, &seen.text).await,
+            (false, false) => p.cli.reply_unseen(&r.session, &seen.text).await,
         };
         let Err(e) = done else {
             r.heard |= !silent || seen.told;
