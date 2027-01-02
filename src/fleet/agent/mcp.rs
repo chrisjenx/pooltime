@@ -637,6 +637,7 @@ pub fn apply_all(
     repo_wanted: &[RepoWanted],
     agreed: Agreed<'_>,
 ) -> Result<Applied> {
+    let _held = hold_entries();
     let before = load(place.state_dir, place.profile);
     let usable = |name: &str, upstream: &str| {
         let ok = valid_name(name) && deny_url(upstream).is_some();
@@ -1083,6 +1084,72 @@ struct Owned<'a> {
     is_kind: fn(&Value) -> bool,
 }
 
+/// Held while an `mcpServers` entry of the agent's and its record of it change together.
+static ENTRIES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hold_entries() -> std::sync::MutexGuard<'static, ()> {
+    ENTRIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Point the agent's entries in `place`'s profile that name `from` at `to` instead (the fleet
+/// server and the loopback relay, either way), and its records of them, without asking the
+/// server: the relay stopped or started listening, or an older agent takes over.
+pub fn repoint(place: &Place, from: &str, to: &str) -> Result<()> {
+    fn walk(v: &mut Value, from: &str, to: &str) -> bool {
+        let mut changed = false;
+        if is_broker_entry(v) || is_pool_entry(v) || is_fleet_entry(v) {
+            if let Some(Value::String(u)) = v.get_mut("url") {
+                if let Some(rest) = u.strip_prefix(from).filter(|r| r.starts_with('/')) {
+                    *u = format!("{to}{rest}");
+                    changed = true;
+                }
+            }
+        }
+        match v {
+            Value::Object(m) => m.values_mut().for_each(|v| changed |= walk(v, from, to)),
+            Value::Array(a) => a.iter_mut().for_each(|v| changed |= walk(v, from, to)),
+            _ => {}
+        }
+        changed
+    }
+    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+    let _held = hold_entries();
+    if place.claude_json.exists() {
+        let keys = [SERVERS_KEY, PROJECTS_KEY];
+        crate::claude_code::patch_json_keys(place.claude_json, 0o600, &keys, |top| {
+            let mut changed = false;
+            if let Some(s) = top.get_mut(SERVERS_KEY) {
+                changed |= walk(s, from, to);
+            }
+            for p in top
+                .get_mut(PROJECTS_KEY)
+                .and_then(Value::as_object_mut)
+                .into_iter()
+                .flat_map(|p| p.values_mut())
+            {
+                if let Some(s) = p.get_mut(SERVERS_KEY) {
+                    changed |= walk(s, from, to);
+                }
+            }
+            changed
+        })?;
+    }
+    for file in [
+        written_file(place.state_dir, place.profile),
+        pool_file(place.state_dir, place.profile),
+        fleet_file(place.state_dir, place.profile),
+    ] {
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        let mut v: Value = serde_json::from_slice(&bytes)?;
+        if walk(&mut v, from, to) {
+            atomic_write(&file, &serde_json::to_vec_pretty(&v)?, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
 fn load_state(file: &Path) -> PoolState {
     std::fs::read(file)
         .ok()
@@ -1102,6 +1169,7 @@ fn apply_owned(
     want: Option<Value>,
     why_not: Option<String>,
 ) -> Result<PoolState> {
+    let _held = hold_entries();
     let before = load_state(&o.file);
     if want.is_none() && before.written.is_none() && before.why_not == why_not {
         return Ok(before);
@@ -1989,6 +2057,66 @@ mod tests {
             );
             assert_eq!(url("pooltime"), format!("{base}/fleet/v1/pool-mcp"));
         }
+    }
+
+    /// What the relay does to them at once when it stops or starts listening: repo-bound entries
+    /// too, never anybody else's, and the next pass finds its own.
+    #[test]
+    fn entries_are_repointed_without_the_server() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+        );
+        let root = d.path().join("app");
+        let own = json!({"type": "http", "url": format!("{RELAY}/fleet/v1/pool-mcp")});
+        let mine = json!({"mcpServers": {"own": own}, "projects": {}, "theme": "dark"});
+        std::fs::write(&cj, mine.to_string()).unwrap();
+        let place = Place {
+            claude_json: &cj,
+            settings: &st,
+            state_dir: d.path(),
+            profile: "claude",
+            keep_denied: &[],
+        };
+        let server = "https://fleet.example.com";
+        let wanted = [Wanted {
+            name: "linear".into(),
+            upstream: "https://mcp.linear.example/mcp".into(),
+        }];
+        let bound = [RepoWanted {
+            name: "sentry".into(),
+            upstream: "https://mcp.sentry.example/mcp".into(),
+            repo: "git__github.com__me__app".into(),
+            roots: vec![root.clone()],
+        }];
+        let pass = |base: &str| {
+            let agreed = Agreed {
+                user: None,
+                projects: None,
+            };
+            let a = apply_all(&place, base, "h", &wanted, &bound, agreed).unwrap();
+            assert!(a.released.is_empty() && a.projects_released.is_empty());
+            let e = fleet_entry(base, "claude", "h");
+            assert!(!apply_fleet(&place, Some(e)).unwrap().released);
+        };
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&cj).unwrap()).unwrap();
+        pass(RELAY);
+        let at_relay = read();
+        repoint(&place, RELAY, server).unwrap();
+        let v = read();
+        let at = |v: &Value, n: &str| v["mcpServers"][n]["url"].as_str().unwrap().to_owned();
+        assert!(at(&v, "linear").starts_with(server));
+        assert!(at(&v, FLEET_MCP_NAME).starts_with(server));
+        let sentry = &v["projects"][root.to_str().unwrap()]["mcpServers"]["sentry"]["url"];
+        assert!(sentry.as_str().unwrap().starts_with(server), "{v}");
+        assert_eq!(v["mcpServers"]["own"], own);
+        assert_eq!(v["theme"], "dark");
+        // The pass after it, either way, still knows them as the agent's.
+        pass(server);
+        assert_eq!(read(), v);
+        pass(RELAY);
+        assert_eq!(read(), at_relay);
     }
 
     #[test]

@@ -16,6 +16,8 @@ const FLEET: &str = "/fleet/v1/fleet-mcp/claude";
 struct Server {
     answers: Arc<Mutex<Vec<(u16, &'static str)>>>,
     got: Arc<Mutex<Vec<(String, HeaderMap)>>>,
+    /// More headers on every answer.
+    extra: Vec<(&'static str, &'static str)>,
 }
 
 impl Server {
@@ -23,7 +25,13 @@ impl Server {
         Server {
             answers: Arc::new(Mutex::new(answers.to_vec())),
             got: Arc::default(),
+            extra: Vec::new(),
         }
+    }
+
+    fn with(mut self, name: &'static str, value: &'static str) -> Server {
+        self.extra.push((name, value));
+        self
     }
 
     fn count(&self) -> usize {
@@ -63,7 +71,11 @@ async fn answer(State(s): State<Server>, req: Request) -> Response {
         )
             .into_response();
     }
-    (status, [(header::CONTENT_TYPE, kind)], r#"{"said":"this"}"#).into_response()
+    let mut r = (status, [(header::CONTENT_TYPE, kind)], r#"{"said":"this"}"#).into_response();
+    for (k, v) in &s.extra {
+        r.headers_mut().insert(*k, HeaderValue::from_static(v));
+    }
+    r
 }
 
 const OK: (u16, &str) = (200, "application/json");
@@ -214,6 +226,50 @@ async fn an_open_stream_does_not_hold_a_restart_up_but_a_call_does() {
     let call = post(&relay, FLEET, "tools/call").send().await.unwrap();
     assert_eq!(call.status(), 200);
     assert_eq!(in_flight.count(), 1);
+}
+
+/// An agent that waits to restart (up to 5 minutes) still connects the sessions that start.
+#[tokio::test]
+async fn a_restart_that_waits_keeps_no_session_from_connecting() {
+    let server = Server::answering(&[OK]);
+    let in_flight = InFlight::default();
+    in_flight.close();
+    let relay = relay_to(&server.start().await, LONG, in_flight).await;
+    for method in ["initialize", "tools/list", "tools/call"] {
+        let sent = post(&relay, FLEET, method).send();
+        let r = tokio::time::timeout(LONG, sent).await.expect(method);
+        assert_eq!(r.unwrap().status(), 200, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_retry_after_is_held_to_the_end_and_tried_once_more() {
+    let server = Server::answering(&[LIMITED, OK]).with("retry-after", "600");
+    let hold = Duration::from_millis(500);
+    let relay = relay_to(&server.start().await, hold, InFlight::default()).await;
+    let r = post(&relay, FLEET, "initialize").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(server.count(), 2);
+
+    // A call is told at once: its session decides.
+    let server = Server::answering(&[LIMITED, OK]).with("retry-after", "600");
+    let relay = relay_to(&server.start().await, LONG, InFlight::default()).await;
+    let r = post(&relay, FLEET, "tools/call").send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()["retry-after"], "600");
+}
+
+/// A tool server's own error page is its answer, not the proxy's.
+#[tokio::test]
+async fn an_error_page_the_broker_passed_on_is_not_held() {
+    let server = Server::answering(&[(503, "text/html"), OK]).with(MCP_UPSTREAM_HEADER, "1");
+    let relay = relay_to(&server.start().await, LONG, InFlight::default()).await;
+    let r = post(&relay, "/fleet/v1/mcp/claude/linear", "initialize")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(server.count(), 1);
 }
 
 #[test]

@@ -929,9 +929,9 @@ pub enum AgentMcpCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
-    /// an Authorization header, only for its own fleet server's proxy URL and never to a
-    /// terminal.
+    /// Claude Code's headersHelper for the fleet's tools and brokered servers: prints an
+    /// Authorization header with a key for this machine's agent (or its fleet token, for the
+    /// fleet server's own URL), only for those two and never to a terminal.
     #[command(hide = true)]
     Header {
         #[arg(long)]

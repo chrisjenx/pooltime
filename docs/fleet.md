@@ -165,12 +165,12 @@ pool's host).
   while it listened keep its URL, and if another program takes the port meanwhile, they send it
   their pool key: give one of the agents another `port`.
 - **The agent is now on the inference path.** Before it restarts for an update, it lets the
-  answers it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
+  answers and tool calls it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
   new requests wait in the relay meanwhile. While it restarts (a few seconds)
   Claude Code's requests fail to connect and Claude Code retries them. `pooltime agent service
   uninstall` points the profiles on the relay back at the pool's own URL, and so does an agent
   about to restart onto an older pooltime (a fleet pinned to an older version), which may not
-  know the relay: such machines need the pool's own port reachable again. Sessions already
+  know the relay (the sessions' tools go back to the fleet server's URL with them): such machines need the pool's own port reachable again. Sessions already
   running on the relay keep its URL, so their requests fail once the downgraded agent no longer
   serves it, until they restart.
 - **Across versions.** The inference route and its headers are outside the fleet's protocol
@@ -5781,12 +5781,14 @@ one.
 
 - **A refused or lost connection comes back.** Claude Code opens all of a session's tools in its first
   second and gives one up for the rest of the session after a single 429, or after about six seconds of
-  errors. The agent waits instead: it tries a request again for up to 15 seconds when nothing answers,
+  errors. The agent waits instead: it tries a request again for up to 12 seconds when nothing answers,
   a proxy answers 429 (after its `Retry-After`) or a proxy has lost the server (502, 503, 504), and then
   says 503, which Claude Code tries again. That covers a server away for about a minute. A tool call is sent again only when it can't have run: no connection was made, or the answer was a 429.
 - **When the relay is off** (`[inference] relay = false`) or its port is taken, the entries name the
   fleet server itself and the helper prints the machine's token, as before.
-- A session keeps the address it started with until it restarts.
+- A session keeps the address it started with until it restarts. One that can only read (an assistant
+  being set up) keeps it through restarts too: after `relay` or `port` changed, or a downgrade, it has
+  the fleet's tools again once it is switched to read-only anew.
 
 - **Giving a name back** (signed out on the server, `use off`, `--skip`, a revoked token,
   `pooltime agent service uninstall`): with config sync through the fleet server on, the name
@@ -6378,9 +6380,8 @@ took the line but didn't confirm it, the line may have been written: the machine
 message id as delivered, the server answers 504, and like any timeout it is never retried. An
 unknown sender gets one retry, 3 seconds after the agent sends a fresh report.
 
-The server
-waits up to 75 seconds for the target machine's answer; a timeout says the message may still
-arrive, so don't resend.
+The server waits up to 75 seconds for the target machine's answer; a timeout says the message may
+still arrive, so don't resend.
 
 **Notices.** A message that isn't delivered in the end always gets the sender a short automatic
 notice, from the stand-in it wrote to. It names the target session and its machine and says why.

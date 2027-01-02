@@ -113,7 +113,7 @@ pub struct Relay {
     failing: Arc<AtomicBool>,
     /// Requests being relayed, until their answer ends; closed while the agent is about to
     /// restart.
-    in_flight: InFlight,
+    pub(super) in_flight: InFlight,
 }
 
 /// How often a request held while the agent is about to restart looks whether it may go on.
@@ -163,7 +163,7 @@ impl Relay {
     /// Count one more request, once the relay takes new ones. Counted before the check (as the
     /// server's relay route does): a restart that closes and then reads the count sees this
     /// request, or this request sees it closed.
-    pub(super) async fn enter(&self) -> InFlightGuard {
+    async fn enter(&self) -> InFlightGuard {
         loop {
             let guard = self.in_flight.enter();
             if !self.in_flight.closed() {

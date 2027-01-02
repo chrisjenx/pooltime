@@ -217,6 +217,11 @@ impl Link {
         }
     }
 
+    /// Whether it is known yet if the relay listens: until then the entries stay as they are.
+    fn mcp_base_known(&self) -> bool {
+        self.relay.as_ref().is_none_or(|(_, l)| l.get().is_some())
+    }
+
     /// A server with plain HTTP and no tunnels (tests).
     #[cfg(test)]
     pub(crate) fn plain(server: &str, token: &str) -> Link {
@@ -584,11 +589,13 @@ pub async fn run_launched(
     let relay_task = run_relay(
         relay,
         cfg.inference.port,
-        relay_listening,
+        relay_listening.clone(),
         {
-            let s = relay_switch.clone();
+            let (s, listening) = (relay_switch.clone(), relay_listening.clone());
+            let repoint = repointer(&cfg, &profiles, &home);
             move || {
                 apply_relay(&s, None);
+                repoint(listening.get() == Some(true));
             }
         },
         RELAY_START_GRACE,
@@ -607,7 +614,9 @@ pub async fn run_launched(
     }
     {
         // An older pooltime knows nothing of the inference relay: before the agent restarts onto
-        // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
+        // one (a fleet pinned to an older version), profiles go back to the pool's own URL, and the
+        // sessions' tools to the server's.
+        let repoint = repointer(&cfg, &profiles, &home);
         let (cfg, dirs, home) = (
             cfg.clone(),
             profiles
@@ -619,6 +628,7 @@ pub async fn run_launched(
         );
         updates.on_downgrade(move || {
             super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
+            repoint(false);
         });
     }
     let peers = match super::peers::ProcessSpawner::new() {
@@ -748,6 +758,32 @@ const RELAY_REBIND: Duration = Duration::from_secs(30);
 const RELAY_START_GRACE: Duration = Duration::from_secs(10);
 /// How often a starting relay tries its port during [`RELAY_START_GRACE`].
 const RELAY_START_RETRY: Duration = Duration::from_millis(250);
+
+/// Points the default profile's tool entries at the relay (`true`) or at the server itself, at
+/// once and without asking the server.
+fn repointer(cfg: &AgentConfig, profiles: &ProfileSet, home: &Path) -> impl Fn(bool) + Send + Sync {
+    let default = profiles.default();
+    let claude_json = crate::claude_code::Profile::from_dir(&default.dir, home).claude_json;
+    let settings = default.dir.join("settings.json");
+    let (profile, state_dir) = (default.id.clone(), state_dir(cfg));
+    let (server, relay) = (cfg.server.clone(), cfg.inference.relay_url());
+    move |to_relay| {
+        let place = super::mcp::Place {
+            claude_json: &claude_json,
+            settings: &settings,
+            state_dir: &state_dir,
+            profile: &profile,
+            keep_denied: &[],
+        };
+        let (from, to) = match to_relay {
+            true => (&server, &relay),
+            false => (&relay, &server),
+        };
+        if let Err(e) = super::mcp::repoint(&place, from, to) {
+            tracing::warn!("mcp: the sessions' tools were not pointed at {to}: {e:#}");
+        }
+    }
+}
 
 /// Apply what the server said (`None`: as last heard) to the relay's profiles.
 fn apply_relay(
@@ -2055,7 +2091,7 @@ async fn share_loop(
             }));
         }
         // Brokered MCP servers (the fleet server's sign-ins), in the default profile.
-        if let Some(link) = link {
+        if let Some(link) = link.filter(|l| l.mcp_base_known()) {
             if Instant::now() >= next_broker {
                 next_broker = Instant::now() + SECRETS_EVERY;
                 let place = BrokerPlace {
@@ -2130,7 +2166,7 @@ async fn share_loop(
         }
         // The fleet server's own MCP (`fleet_start`) while peers are on here, in the default
         // profile only; never for a pinned server (Claude Code wants a publicly trusted URL).
-        if let (Some(link), false) = (link, gate_pending) {
+        if let (Some(link), false) = (link.filter(|l| l.mcp_base_known()), gate_pending) {
             let on = peers_on_here(&fresh.peers, &profile, std::env::consts::OS)
                 && peers.is_some_and(|m| m.gate_passed(&profile))
                 && claude_reaches_server(cfg);
@@ -4374,8 +4410,8 @@ async fn watch_transcript(
 
 /// Run `command`. Every command naming a session acts in that session's profile, found by
 /// [`ProfileSet::route`] (an unknown session is an error, never the default profile); a
-/// dispatch starts in the profile it names, else the default.
-/// Run `command`; a session it starts reaches the fleet's own tools at `mcp_base`.
+/// dispatch starts in the profile it names, else the default. A session that can only read reaches
+/// the fleet's own tools at `mcp_base`.
 async fn handle(
     cfg: &AgentConfig,
     profiles: &ProfileSet,
@@ -7120,7 +7156,9 @@ esac
             assert_eq!(link_to(server.into()).mcp_base(), server);
             let link = link_to(server.into()).with_relay(relay.clone(), listening.clone());
             assert_eq!(link.mcp_base(), relay);
+            assert!(!link.mcp_base_known(), "entries wait until it is");
             listening.set(false);
+            assert!(link.mcp_base_known());
             assert_eq!(link.mcp_base(), server);
             listening.set(true);
             assert_eq!(link.mcp_base(), relay);

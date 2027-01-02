@@ -30,14 +30,16 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::inference::{hop_by_hop, read_body, Relay};
-use crate::fleet::proto::{CLIENT_AUTH_HEADER, FLEET_MCP_PREFIX, POOL_MCP_PATH, VERSION_HEADER};
+use crate::fleet::proto::{
+    CLIENT_AUTH_HEADER, FLEET_MCP_PREFIX, MCP_UPSTREAM_HEADER, POOL_MCP_PATH, VERSION_HEADER,
+};
 use crate::fleet::retry;
 use crate::fleet::route;
 use crate::fleet::server::mcp::PROXY_PREFIX;
 
 /// How long a request that can't get through is tried again. Each of Claude Code's four tries to
 /// connect has 25 s for its two requests, and gives the first of them 5 (measured with 2.1.358).
-pub(super) const HOLD: Duration = Duration::from_secs(15);
+pub(super) const HOLD: Duration = Duration::from_secs(12);
 /// The first wait between two tries; it doubles up to [`WAIT_MAX`].
 const WAIT_FIRST: Duration = Duration::from_millis(200);
 const WAIT_MAX: Duration = Duration::from_secs(2);
@@ -93,15 +95,20 @@ fn repeatable(method: &Method, body: &[u8]) -> bool {
             .is_ok_and(|m| m.method.as_deref() != Some("tools/call"))
 }
 
-/// Whether `resp` is a proxy's own 502, 503 or 504: the fleet server, and the tool servers behind
-/// it, answer in JSON.
+/// Whether the tool server behind the broker answered this itself.
+fn from_upstream(resp: &reqwest::Response) -> bool {
+    resp.headers().contains_key(MCP_UPSTREAM_HEADER)
+}
+
+/// Whether `resp` is a proxy's own 502, 503 or 504: the fleet server answers in JSON, and marks
+/// what a tool server said.
 fn proxy_error(resp: &reqwest::Response) -> bool {
     let json = resp
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| t.contains("json"));
-    matches!(resp.status().as_u16(), 502..=504) && !json
+    matches!(resp.status().as_u16(), 502..=504) && !json && !from_upstream(resp)
 }
 
 /// The caller's headers without the one-hop ones and its key; the machine's token added.
@@ -149,12 +156,10 @@ pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
     };
     let headers = outbound_headers(&parts.headers, &relay.token);
     let repeatable = repeatable(&parts.method, &body);
-    // A call under way is let finish before the agent restarts. A GET is a stream that stays open
-    // as long as its session: never waited for.
-    let in_flight = match parts.method == Method::POST {
-        true => Some(relay.enter().await),
-        false => None,
-    };
+    // A tool call under way is let finish before the agent restarts. Everything else can be asked
+    // again, and a GET is a stream that stays open as long as its session. Nothing waits for the
+    // restart here: Claude Code gives a connection up long before the slowest answer has ended.
+    let in_flight = (!repeatable).then(|| relay.in_flight.enter());
 
     let started = Instant::now();
     let mut backoff = WAIT_FIRST;
@@ -169,7 +174,11 @@ pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
         let (why, asked, answer) = match sent {
             Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => {
                 let asked = retry::retry_after(r.headers());
-                ("too many requests", asked, Some(r))
+                let why = match from_upstream(&r) {
+                    true => "the tool server says too many requests",
+                    false => "too many requests",
+                };
+                (why, asked, Some(r))
             }
             Ok(r) if repeatable && proxy_error(&r) => ("no answer behind the proxy", None, None),
             Ok(r) => break r,
@@ -190,9 +199,12 @@ pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
             .unwrap_or_default()
             .max(backoff.mul_f64(rand::random_range(0.5..1.5)));
         backoff = (backoff * 2).min(WAIT_MAX);
-        if started.elapsed() + wait < relay.mcp_hold {
+        let left = relay.mcp_hold.saturating_sub(started.elapsed());
+        // What may be asked again is held to the end, however long the limit says to wait: an
+        // early answer would use Claude Code's few tries up in seconds.
+        if wait < left || (repeatable && !left.is_zero()) {
             drop(answer);
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(wait.min(left)).await;
             continue;
         }
         // A tool server's own limit, met by a call: what it says is for the session.
@@ -201,7 +213,7 @@ pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
             _ => {
                 return refuse(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    &format!("the fleet server can't be reached now ({why}); try again shortly"),
+                    &format!("no answer for now ({why}); try again shortly"),
                 )
             }
         }
