@@ -56,6 +56,8 @@ fun asksAnew(now: FleetSession, then: FleetSession?): Boolean = when {
     !asks(now) -> false
     then == null || !asks(then) -> true
     now.dialog != null && then.dialog != null && standsIn(now.dialog) == standsIn(then.dialog) -> now.dialog != then.dialog
+    // Only a dialog that isn't written yet says what it asks before it has an id.
+    then.dialog != null && now.dialog == null && now.asked != null -> true
     // An id only goes from a stand-in to the real one, never back.
     standsIn(now.dialog) && then.dialog != null -> true
     else -> now.needs != then.needs
