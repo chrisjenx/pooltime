@@ -9,24 +9,30 @@ use regex::Regex;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::super::ui::grey;
+use super::links::{self, Files};
 
 type Row = Vec<Span<'static>>;
-/// Characters, and whether each is strong.
-type Text = Vec<(char, bool)>;
+/// Characters, whether each is strong, and the link on it.
+type Text = Vec<(char, bool, Option<u32>)>;
 
 /// Between two columns of a table.
 const BETWEEN: usize = 2;
 /// No column gets narrower to make room.
 const COLUMN: usize = 6;
+/// The link of a name that has none: no address has this number.
+pub(super) const NONE: u32 = (1 << 24) - 1;
 
 static LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^!?\[([^\]\n]{1,500})\]\(<?([^)\n]*?)>?\)").expect("it is tested")
 });
+/// A link's title: all of it, at the end. A name may have a quote of its own.
+static TITLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\s("[^"]*"|'[^']*')\s*$"#).expect("it is tested"));
 static ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)([-*•+]|\d{1,3}[.)])\s+(.*)$").expect("it is tested"));
 
-/// `text` in rows of at most `room`.
-pub fn rows(text: &str, room: usize) -> Vec<Row> {
+/// `text` in rows of at most `room`, the paths in it linked to `files`.
+pub fn rows(text: &str, room: usize, files: &mut Files) -> Vec<Row> {
     let room = room.max(1);
     let mut out: Vec<Row> = Vec::new();
     let mut lines = text.lines().peekable();
@@ -40,7 +46,9 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
             if fence == Some(open) {
                 code = None;
             } else {
-                out.extend(chopped(&line, room));
+                let mut rows = chopped(&line, room);
+                links::carry(&mut rows, &line, &files.text(&line));
+                out.extend(rows);
             }
             continue;
         }
@@ -57,9 +65,9 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
             continue;
         }
         if start.starts_with('|') {
-            let mut all = vec![cells(start)];
+            let mut all = vec![cells(start, files)];
             while let Some(more) = lines.next_if(|l| l.trim_start().starts_with('|')) {
-                all.push(cells(&more.replace(char::is_control, " ")));
+                all.push(cells(&more.replace(char::is_control, " "), files));
             }
             table(all, room, &mut out);
             continue;
@@ -69,13 +77,13 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
         let marks = start.len() - title.len();
         if (1..=6).contains(&marks) && (title.is_empty() || title.starts_with(' ')) {
             let title = title.trim();
-            let mut title = inline(title);
+            let mut title = inline(title, files);
             title.iter_mut().for_each(|c| c.1 = true);
             out.extend(wrapped(&title, room));
             continue;
         }
         if let Some(said) = start.strip_prefix('>') {
-            hanging("  ", "  ", said, room, &mut out);
+            hanging(("  ", "  "), inline(said, files), room, &mut out);
             continue;
         }
         match ITEM.captures(&line) {
@@ -83,9 +91,9 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
                 let (indent, sign) = (c[1].len().min(8), &c[2]);
                 let first = format!("{}{sign} ", " ".repeat(indent));
                 let then = " ".repeat(first.width());
-                hanging(&first, &then, &c[3], room, &mut out);
+                hanging((&first, &then), inline(&c[3], files), room, &mut out);
             }
-            None => out.extend(wrapped(&inline(start), room)),
+            None => out.extend(wrapped(&inline(start, files), room)),
         }
     }
     while out.last().is_some_and(Vec::is_empty) {
@@ -124,43 +132,65 @@ fn chopped(line: &str, room: usize) -> Vec<Row> {
 
 /// A line without its marks: code and what is between two `**` is strong, and a link is what it is
 /// called, with its address where that is on the web. What only looks like a mark stays.
-fn inline(line: &str) -> Text {
+fn inline(line: &str, files: &mut Files) -> Text {
     let mut out = Text::new();
-    marked(line, false, &mut out);
+    marked(line, false, files, &mut out);
+    let text: String = out.iter().map(|c| c.0).collect();
+    for (at, n) in files.text(&text) {
+        // A name that stands for an address keeps that.
+        if out[at.clone()].iter().all(|c| c.2.is_none()) {
+            out[at].iter_mut().for_each(|c| c.2 = Some(n));
+        }
+    }
+    // What was only there to keep a name from being taken for a path.
+    out.iter_mut()
+        .filter(|c| c.2 == Some(NONE))
+        .for_each(|c| c.2 = None);
     out
 }
 
-fn marked(line: &str, strong: bool, out: &mut Text) {
+fn marked(line: &str, strong: bool, files: &mut Files, out: &mut Text) {
     let mut rest = line;
     while let Some(c) = rest.chars().next() {
-        let before = out.last().map(|(c, _)| *c);
+        let before = out.last().map(|c| c.0);
         if c == '`' {
             let ticks = rest.len() - rest.trim_start_matches('`').len();
             let (mark, inside) = rest.split_at(ticks);
             if let Some((code, after)) = inside.split_once(mark) {
-                out.extend(code.chars().map(|c| (c, true)));
+                out.extend(code.chars().map(|c| (c, true, None)));
                 rest = after;
                 continue;
             }
-            out.extend(mark.chars().map(|c| (c, strong)));
+            out.extend(mark.chars().map(|c| (c, strong, None)));
             rest = inside;
             continue;
         }
         if let Some((inside, after)) = rest.strip_prefix("**").and_then(|r| bold(before, r)) {
-            marked(inside, true, out);
+            marked(inside, true, files, out);
             rest = after;
             continue;
         }
         if let Some(l) = LINK.captures(rest).filter(|_| matches!(c, '[' | '!')) {
             let (label, to) = (&l[1], &l[2]);
-            marked(label, strong, out);
-            if to.starts_with("http") && label.trim_matches('`') != to {
-                out.extend(format!(" ({to})").chars().map(|c| (c, strong)));
+            let from = out.len();
+            marked(label, strong, files, out);
+            let web = to.starts_with("http");
+            // The name stands for the address, and is no path of its own: it opens the file
+            // there, if that is one.
+            // Not where the address was cut at a bracket of its own, or goes on to a title.
+            let titled = TITLE.find(to).map_or(to.len(), |t| t.start());
+            let file = to[..titled].trim_end().trim_end_matches('>');
+            let cut = file.matches('(').count() != file.matches(')').count();
+            let link = files.address(file).filter(|_| !web && !cut).unwrap_or(NONE);
+            out[from..].iter_mut().for_each(|c| c.2 = Some(link));
+            if web && label.trim_matches('`') != to {
+                let to = format!(" ({to})");
+                out.extend(to.chars().map(|c| (c, strong, None)));
             }
             rest = &rest[l[0].len()..];
             continue;
         }
-        out.push((c, strong));
+        out.push((c, strong, None));
         rest = &rest[c.len_utf8()..];
     }
 }
@@ -190,19 +220,23 @@ fn bold(before: Option<char>, rest: &str) -> Option<(&str, &str)> {
     whole.then_some((inside, after))
 }
 
-fn width(text: &[(char, bool)]) -> usize {
-    text.iter().map(|(c, _)| c.width().unwrap_or(0)).sum()
+fn width(text: &[(char, bool, Option<u32>)]) -> usize {
+    text.iter().map(|c| c.0.width().unwrap_or(0)).sum()
 }
 
-fn wrapped(text: &[(char, bool)], room: usize) -> Vec<Row> {
+fn wrapped(text: &[(char, bool, Option<u32>)], room: usize) -> Vec<Row> {
     let mut lines: Vec<Text> = vec![Text::new()];
-    let words = text.split(|(c, _)| c.is_whitespace());
+    let words = text.split(|c| c.0.is_whitespace());
     for word in words.filter(|w| !w.is_empty()) {
         let line = lines.last_mut().expect("one is there");
         let used = width(line);
         if used > 0 && used + 1 + width(word) <= room {
             let strong = line.last().is_some_and(|l| l.1) && word[0].1;
-            line.push((' ', strong));
+            let link = line
+                .last()
+                .and_then(|l| l.2)
+                .filter(|l| word[0].2 == Some(*l));
+            line.push((' ', strong, link));
         } else if used > 0 {
             lines.push(Text::new());
         }
@@ -215,12 +249,15 @@ fn wrapped(text: &[(char, bool)], room: usize) -> Vec<Row> {
         }
     }
     let spans = |l: Text| {
-        let runs = l.chunk_by(|a, b| a.1 == b.1);
-        let one = |r: &[(char, bool)]| {
-            let style = match r[0].1 {
+        let runs = l.chunk_by(|a, b| (a.1, a.2) == (b.1, b.2));
+        let one = |r: &[(char, bool, Option<u32>)]| {
+            let mut style = match r[0].1 {
                 true => Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
                 false => Style::new(),
             };
+            if let Some(n) = r[0].2 {
+                style = style.underline_color(links::mark(n));
+            }
             Span::styled(r.iter().map(|c| c.0).collect::<String>(), style)
         };
         runs.map(one).collect::<Row>()
@@ -228,8 +265,8 @@ fn wrapped(text: &[(char, bool)], room: usize) -> Vec<Row> {
     lines.into_iter().map(spans).collect()
 }
 
-fn hanging(first: &str, then: &str, line: &str, room: usize, out: &mut Vec<Row>) {
-    let rows = wrapped(&inline(line), room.saturating_sub(first.width()).max(1));
+fn hanging((first, then): (&str, &str), line: Text, room: usize, out: &mut Vec<Row>) {
+    let rows = wrapped(&line, room.saturating_sub(first.width()).max(1));
     for (i, r) in rows.into_iter().enumerate() {
         let lead = if i == 0 { first } else { then };
         out.push([vec![Span::raw(lead.to_owned())], r].concat());
@@ -237,18 +274,18 @@ fn hanging(first: &str, then: &str, line: &str, room: usize, out: &mut Vec<Row>)
 }
 
 /// The cells of a table's line.
-fn cells(line: &str) -> Vec<Text> {
+fn cells(line: &str, files: &mut Files) -> Vec<Text> {
     let line = line.trim().replace("\\|", "\u{0}");
     let line = line.strip_prefix('|').unwrap_or(&line);
     let line = line.strip_suffix('|').unwrap_or(line);
-    let one = |c: &str| inline(&c.trim().replace('\u{0}', "|"));
+    let one = |c: &str| inline(&c.trim().replace('\u{0}', "|"), files);
     line.split('|').map(one).collect()
 }
 
 fn table(mut all: Vec<Vec<Text>>, room: usize, out: &mut Vec<Row>) {
     let under = |r: &Vec<Text>| {
         r.iter()
-            .all(|c| !c.is_empty() && c.iter().all(|(c, _)| matches!(c, '-' | ':' | ' ')))
+            .all(|c| !c.is_empty() && c.iter().all(|c| matches!(c.0, '-' | ':' | ' ')))
     };
     let headed = all.get(1).is_some_and(under);
     if headed {
@@ -269,7 +306,7 @@ fn table(mut all: Vec<Vec<Text>>, room: usize, out: &mut Vec<Row>) {
     if widths.iter().sum::<usize>() + between > room {
         // Too many columns: a row of it is a line.
         for r in all {
-            let between: Text = " · ".chars().map(|c| (c, false)).collect();
+            let between: Text = " · ".chars().map(|c| (c, false, None)).collect();
             out.extend(wrapped(&r.join(&between[..]), room));
         }
         return;
@@ -288,7 +325,13 @@ fn table(mut all: Vec<Vec<Text>>, room: usize, out: &mut Vec<Row>) {
             }
             row.pop();
             if n == 0 && headed {
-                row.iter_mut().for_each(|s| s.style = grey());
+                // A link's mark stays.
+                row.iter_mut().for_each(|s| {
+                    s.style = Style {
+                        underline_color: s.style.underline_color,
+                        ..grey()
+                    }
+                });
             }
             out.push(row);
         }
@@ -302,9 +345,20 @@ pub fn bar() -> Span<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::super::app::App;
+    use super::{Files, Row, UnicodeWidthStr};
 
     /// The same as plain text.
+    fn rows(text: &str, room: usize) -> Vec<Row> {
+        let app = App::new(None);
+        let mut files = Files {
+            app: &app,
+            session: None,
+            urls: &mut Vec::new(),
+        };
+        super::rows(text, room, &mut files)
+    }
+
     fn text(text: &str, room: usize) -> String {
         let line = |r: &Row| r.iter().map(|s| s.content.as_ref()).collect::<String>();
         let all: Vec<String> = rows(text, room).iter().map(line).collect();
