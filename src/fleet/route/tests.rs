@@ -965,3 +965,52 @@ async fn a_certificate_that_is_not_trusted_is_named_and_so_is_a_stream_that_gets
     assert_eq!(dial(port).await, wrong);
     assert_eq!(dial(0).await, "the fleet server can't be reached");
 }
+
+/// What comes after TLS fails in plain words too: a proxy's page, a connection cut in the middle of the
+/// upgrade. What the server itself says stays as it is.
+#[tokio::test]
+async fn a_stream_that_is_not_upgraded_says_why_in_plain_words() {
+    use crate::fleet::tunnel::client::Dialer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (ca, dir) = (TestCa::new(), tempfile::tempdir().unwrap());
+    let leaf = ca.leaf(&["localhost"]);
+    let pem = dir.path().join("cert.pem");
+    std::fs::write(&pem, &ca.pem).unwrap();
+    let cfg = crate::fleet::tls::server_config(&leaf).unwrap();
+    for (answer, want) in [
+        (
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 27\r\n\r\n<html><h1>Bad</h1></html>\r\n",
+            "the fleet server didn't answer: what stands before it says 502 Bad Gateway",
+        ),
+        (
+            "HTTP/1.1 409 Conflict\r\ncontent-length: 29\r\n\r\n{\"error\": \"mini is offline\"}\n",
+            "mini is offline",
+        ),
+        ("", "the connection to the fleet server broke off"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tls = tokio_rustls::TlsAcceptor::from(cfg.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let Ok(mut s) = tls.accept(tcp).await else {
+                    continue;
+                };
+                let mut asked = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf).await {
+                        Ok(n) if n > 0 => asked.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = s.write_all(answer.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let url = format!("https://localhost:{port}");
+        let d = Dialer::new(&url, Trust::Pinned, &pem, "token").unwrap();
+        let e = d.dial("/x").await.err().unwrap();
+        assert_eq!(in_words(&e), want, "{e:#}");
+    }
+}

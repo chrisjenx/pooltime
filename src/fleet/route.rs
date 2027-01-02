@@ -990,26 +990,36 @@ pub fn transport(e: &anyhow::Error) -> impl Iterator<Item = &reqwest::Error> {
     })
 }
 
+/// [`in_words`] of a certificate that isn't trusted here.
+pub const NOT_TRUSTED: &str = "the fleet server's certificate isn't one that this machine trusts";
+
 /// What `e` of a request or a stream ([`crate::fleet::tunnel::client::Dialer`]) to the fleet
 /// server means to whoever made it: what the server said, or in plain words why there is no answer.
 pub fn in_words(e: &anyhow::Error) -> String {
     if let Some(r) = crate::fleet::retry::refused(e) {
-        return r.message.clone();
+        if r.is_an_answer() {
+            return r.message.clone();
+        }
+        let status = r.status;
+        return format!("the fleet server didn't answer: what stands before it says {status}");
     }
     let text = format!("{e:#}");
     let any = |is: fn(&reqwest::Error) -> bool| transport(e).any(is);
     let dialed = |step: &str| e.chain().any(|c| c.to_string() == step);
     let sent = any(|_| true);
     if (sent || dialed("TLS handshake")) && text.contains("certificate") {
-        "the fleet server's certificate isn't one that this machine trusts".into()
+        NOT_TRUSTED.into()
     } else if any(|e| e.is_connect() || e.is_builder())
         || dialed("connect to the fleet server")
         || dialed("connecting to the fleet server timed out")
     {
         "the fleet server can't be reached".into()
-    } else if any(reqwest::Error::is_timeout) || dialed("TLS handshake timed out") {
+    } else if any(reqwest::Error::is_timeout)
+        || dialed("TLS handshake timed out")
+        || dialed("websocket handshake timed out")
+    {
         "the fleet server didn't answer in time".into()
-    } else if sent || dialed("TLS handshake") {
+    } else if sent || dialed("TLS handshake") || dialed("websocket handshake") {
         "the connection to the fleet server broke off".into()
     } else {
         text

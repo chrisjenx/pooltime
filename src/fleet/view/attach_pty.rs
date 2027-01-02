@@ -21,6 +21,8 @@ use tokio_tungstenite::tungstenite::Message;
 use super::client::{Client, ViewConfig};
 use super::marks::{self, Mark};
 use crate::fleet::attach::frame::{plain_session_id, plain_term, plain_word, Control};
+use crate::fleet::retry;
+use crate::fleet::route::{in_words, NOT_TRUSTED};
 use crate::fleet::server::tunnel::NO_ANSWER;
 use crate::fleet::tunnel::client::{Dialer, Ws};
 
@@ -34,6 +36,9 @@ const PAIRING: Duration = Duration::from_secs(35);
 /// restart onto an update (and the machine's agent to report to it again, its own backoff
 /// included) or the pool host to hand over.
 pub const GIVE_UP: Duration = Duration::from_secs(120);
+/// The first connection is given up after this long: a blip is waited out, and nobody looks at a
+/// session that doesn't open for long.
+const FIRST: Duration = Duration::from_secs(10);
 /// `claude attach` there ended by one of these signals (128 + its number): hung up or killed
 /// (by an agent restarting onto an update, which older agents report as an exit, or by
 /// anything else), not left by the user or ended with its session. It is opened again, at
@@ -77,6 +82,19 @@ fn spare_line(buf: &[u8]) -> Option<Result<(String, Vec<u8>), String>> {
 /// server for it), rather than not answered.
 fn refusal(reason: &str) -> bool {
     reason != NO_ANSWER
+}
+
+/// Whether asking again brings nothing else: the server said it, or its certificate isn't trusted.
+fn is_final(e: &anyhow::Error) -> bool {
+    match retry::refused(e) {
+        // Without words of its own it is a page of what stands before the server.
+        Some(r) => {
+            r.message != r.status.to_string()
+                && !r.status.is_server_error()
+                && r.status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        }
+        None => in_words(e) == NOT_TRUSTED,
+    }
 }
 
 /// `d` as the give-up message says it: `2 min`, `90s`.
@@ -263,10 +281,10 @@ struct Helper<'a> {
 
 impl Helper<'_> {
     async fn run(&mut self) -> i32 {
-        let mut ws = match self.tty.keeping(self.link.connect()).await {
+        let mut ws = match self.first().await {
             None => return 1,
             Some(Ok(ws)) => ws,
-            Some(Err(e)) => return self.fail(&crate::fleet::route::in_words(&e)),
+            Some(Err(why)) => return self.fail(&why),
         };
         // Keys go through at once on the first connection: they are for this session.
         let mut live = true;
@@ -320,6 +338,25 @@ impl Helper<'_> {
         }
     }
 
+    /// The first connection, tried on [`backoff`] for [`FIRST`]; or why there is none. Keys typed
+    /// meanwhile are kept. What the server itself says is final. `None` when the terminal went.
+    async fn first(&mut self) -> Option<Result<Ws, String>> {
+        let deadline = Instant::now() + self.give_up.min(FIRST);
+        let mut attempt = 0;
+        loop {
+            let e = match self.tty.keeping(self.link.connect()).await? {
+                Ok(ws) => return Some(Ok(ws)),
+                Err(e) => e,
+            };
+            let wait = backoff(attempt);
+            attempt += 1;
+            if is_final(&e) || Instant::now() + wait >= deadline {
+                return Some(Err(in_words(&e)));
+            }
+            self.tty.keeping(tokio::time::sleep(wait)).await?;
+        }
+    }
+
     /// Get the link back: a fresh grant and websocket, tried on [`backoff`] until `o`'s
     /// deadline. Keys typed meanwhile are dropped once a session has started; a spare not yet
     /// handed one keeps them, as they are its session id. `Err(Some(()))` when out of time,
@@ -340,7 +377,7 @@ impl Helper<'_> {
             let tried = tokio::time::timeout(left, self.link.connect());
             match self.tty.waiting(started, tried).await.ok_or(None)? {
                 Ok(Ok(ws)) => return Ok(ws),
-                Ok(Err(e)) => o.reason = Some(crate::fleet::route::in_words(&e)),
+                Ok(Err(e)) => o.reason = Some(in_words(&e)),
                 Err(_) => {}
             }
         }
@@ -633,6 +670,30 @@ mod tests {
         assert!(!refusal(NO_ANSWER));
         assert!(refusal("too many attach streams here"));
         assert!(refusal("the machine refused to open the session"));
+    }
+
+    /// A proxy answers with a page of its own while the server restarts: that is not the server's word.
+    #[test]
+    fn only_the_servers_own_words_end_the_opening_at_once() {
+        let said = |status: u16, message: &str| {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            anyhow::Error::from(retry::Refused {
+                status,
+                retry_after: None,
+                message: message.into(),
+                code: None,
+            })
+        };
+        assert!(is_final(&said(404, "no machine named attic")));
+        for (status, message) in [
+            (404, "404 Not Found"),
+            (403, "403 Forbidden"),
+            (502, "502 Bad Gateway"),
+            (503, "mini is not there yet"),
+            (429, "slow down"),
+        ] {
+            assert!(!is_final(&said(status, message)), "{status} {message}");
+        }
     }
 
     #[test]

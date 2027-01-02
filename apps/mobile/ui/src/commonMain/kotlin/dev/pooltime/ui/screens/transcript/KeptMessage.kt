@@ -37,6 +37,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.delay
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.Role
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -94,6 +100,8 @@ class KeptActions(
     val onQuestion: (() -> Unit)? = null,
     val onHold: () -> Unit = {},
     val onCopied: () -> Unit = {},
+    /** Send what waits for a question: as the answer to it, or as none. */
+    val onHeld: (String, Boolean) -> Unit = { _, _ -> },
 )
 
 /** Set by the session screen; null elsewhere (kept messages then offer nothing). */
@@ -122,7 +130,14 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
         is Delivery.Waiting -> (if (d.maybe) (if (many) "${k.count} messages not confirmed yet" else "Not confirmed yet") else notYet) to when (val on = d.on) {
             WaitsOn.Connection -> "no connection, $sends when you're back online"
             is WaitsOn.Machine -> "$sends when ${on.name} is back online"
-            WaitsOn.Question -> "$sends after you answer Claude's question"
+            is WaitsOn.Question -> {
+                val asks = on.text?.let(::cutQuestion)
+                when {
+                    on.refused -> "Claude would take $it as your answer to ${asks ?: "its open question"}"
+                    asks == null -> "$sends after you answer Claude's question"
+                    else -> "$sends after you answer $asks"
+                }
+            }
             WaitsOn.Conversation -> "$sends once this conversation shows its question is still open"
             WaitsOn.Board -> "$sends once the list of questions is seen to ask this still"
             WaitsOn.Turn -> if (many) "send after the message before them" else "sends after the message before it"
@@ -150,16 +165,37 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
     }
 }
 
+/** A question in the line under a message, in quotes: where it is long, the sentence that asks, cut between words. */
+private fun cutQuestion(text: String): String {
+    val one = text.trim().replace(Regex("""\s+"""), " ")
+    val asks = if (one.length <= QUESTION_MAX) one else one.split(Regex("""(?<=[.!?:])\s""")).lastOrNull { it.endsWith("?") } ?: one
+    return "“" + (if (asks.length <= QUESTION_MAX) asks else asks.take(QUESTION_MAX - 1).substringBeforeLast(' ') + "…") + "”"
+}
+
+private const val QUESTION_MAX = 60
+
 private fun toneOf(d: Delivery): Tone = when (d) {
     is Delivery.Refused -> Tone.Failed
     is Delivery.Unsure, Delivery.NotSeen -> Tone.Yours
-    is Delivery.Waiting -> if (d.on == WaitsOn.Question) Tone.Yours else Tone.Calm
+    is Delivery.Waiting -> if (d.on is WaitsOn.Question) Tone.Yours else Tone.Calm
     is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval || d.by is HeldBy.Machine) Tone.Yours else Tone.Calm
     else -> Tone.Calm
 }
 
-/** One thing to do with the message: its words, and whether it destroys something. */
-private class Act(val label: String, val destroys: Boolean = false, val run: () -> Unit)
+/**
+ * One thing to do with the message: its words, and whether it destroys something. A [late] one takes no tap for its
+ * first second: it comes where another button was.
+ */
+private class Act(val label: String, val destroys: Boolean = false, val enabled: Boolean = true, val late: Boolean = false, /** What it acts on, where its words don't say. */ val on: String? = null, val run: () -> Unit)
+
+/** The buttons under a message that waits for a question. */
+private fun heldActs(on: WaitsOn.Question, press: (Boolean) -> Unit): Act = when {
+    on.checking -> Act("Checking…", enabled = false) {}
+    on.refused || !on.guarded -> Act("Send as my answer", enabled = on.ready, late = true, on = on.text) { press(true) }
+    else -> Act("Send now", enabled = on.ready) { press(false) }
+}
+
+private const val LATE_MS = 1_000L
 
 /**
  * A message this device keeps until the conversation shows it: the owner's words in full, and under
@@ -186,7 +222,10 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     val edit = Act(if (k.answer && d is Delivery.Waiting) "Change answer" else "Edit") { actions?.onEdit?.invoke(k.id) }
     fun again(label: String) = Act(label) { actions?.onAgain?.invoke(k.id) }
     val buttons = when {
-        actions == null || !d.stuck -> emptyList()
+        actions == null -> emptyList()
+        // Whatever is known of the question here: its machine says whether it is open.
+        d is Delivery.Waiting && d.on is WaitsOn.Question -> if (k.count == 0) emptyList() else listOf(heldActs(d.on as WaitsOn.Question) { actions.onHeld(k.id, it) })
+        !d.stuck -> emptyList()
         d == Delivery.Ended || (d is Delivery.Unsure && d.gone) || (d is Delivery.Refused && d.why == Why.Gone) -> listOf(delete, copy)
         d is Delivery.Refused && d.why == Why.QuestionOver -> listOf(delete, edit, again("Send as a message"))
         // Sent as it is, it could be taken as the answer to another question by now.
@@ -204,7 +243,7 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     }
     val (verdict, rest) = keptWords(k)
     val said = if (rest == null) verdict else "$verdict · $rest"
-    val question = actions?.onQuestion?.takeIf { d == Delivery.Held(HeldBy.Question) || (d is Delivery.Waiting && d.on == WaitsOn.Question) }
+    val question = actions?.onQuestion?.takeIf { d == Delivery.Held(HeldBy.Question) || (d is Delivery.Waiting && d.on is WaitsOn.Question) }
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalAlignment = Alignment.End) {
         Box {
@@ -255,39 +294,68 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
                 }
             }
         }
+        // How much of the height of a thing to tap the words left free: the buttons may move into it.
+        var free by remember { mutableStateOf(0.dp) }
         if (k.count > 0) {
+            val refused = (d as? Delivery.Waiting)?.on.let { it is WaitsOn.Question && it.refused }
+            val link = MaterialTheme.colorScheme.primary
+            val density = LocalDensity.current
             Row(
-                Modifier.widthIn(max = 340.dp)
-                    .then(if (question == null) Modifier else Modifier.clickable(onClickLabel = "Show the question", onClick = question).heightIn(min = 48.dp))
-                    .padding(top = Spacing.xs).testTag(KEPT_LINE)
-                    .semantics(mergeDescendants = true) {
-                        // The bubble says the same; here for what changes for the worse, and for the tap.
-                        if (d.stuck) liveRegion = LiveRegionMode.Polite else if (question == null) hideFromAccessibility()
-                    },
+                Modifier.widthIn(max = 340.dp).testTag(KEPT_LINE)
+                    .then(
+                        if (question == null) Modifier.semantics(mergeDescendants = true) {
+                            // The bubble says the same; here for what changes for the worse.
+                            if (d.stuck || refused) liveRegion = LiveRegionMode.Polite else hideFromAccessibility()
+                        } else Modifier.clickable(onClickLabel = "Show the question", onClick = question)
+                            .then(
+                                // A message that has not gone: a button by that name, as the bubble has said the sentence.
+                                if (d !is Delivery.Waiting) Modifier else Modifier.clearAndSetSemantics {
+                                    role = Role.Button
+                                    contentDescription = if (refused) "Not sent: a question is open. Show the question" else "Show the question"
+                                    if (refused) liveRegion = LiveRegionMode.Polite
+                                    onClick("Show the question") { question(); true }
+                                },
+                            )
+                            .heightIn(min = 48.dp),
+                    )
+                    .padding(top = Spacing.xs),
             ) {
                 // Beside the first line at any font scale.
                 // A line that wraps leaves room at its start: the mark moves up to its words.
                 var start by remember { mutableStateOf(0f) }
                 // As large as the words, up to a point.
-                val markSize = with(LocalDensity.current) { 14.sp.toDp() }.coerceAtMost(24.dp)
-                val lineHeight = with(LocalDensity.current) { MaterialTheme.typography.labelMedium.lineHeight.toDp() }
+                val markSize = with(density) { 14.sp.toDp() }.coerceAtMost(24.dp)
+                val lineHeight = with(density) { MaterialTheme.typography.labelMedium.lineHeight.toDp() }
                 Box(Modifier.offset { IntOffset(start.roundToInt(), 0) }.heightIn(min = lineHeight).width(markSize), contentAlignment = Alignment.Center) { Mark(d, color, markSize) }
                 Spacer(Modifier.width(6.dp))
                 Text(
                     buildAnnotatedString {
                         withStyle(SpanStyle(color = color, fontWeight = FontWeight.SemiBold)) { append(verdict) }
-                        rest?.let { append(" · $it") }
+                        rest?.let { words ->
+                            append(" · ")
+                            val at = length
+                            append(words)
+                            // The question it names is what a tap shows.
+                            val from = words.indexOf('“')
+                            if (question != null && d is Delivery.Waiting && from >= 0) addStyle(SpanStyle(color = link), at + from, at + words.lastIndexOf('”') + 1)
+                        }
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.End,
-                    onTextLayout = { start = it.getLineLeft(0) },
+                    onTextLayout = {
+                        start = it.getLineLeft(0)
+                        free = with(density) { (48.dp - Spacing.xs - it.size.height.toDp()).coerceIn(0.dp, 12.dp) }
+                    },
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
         }
         if (buttons.isNotEmpty()) {
-            KeptButtons(buttons, item.text.ifBlank { if (item.images == 1) "1 image" else "${item.images} images" })
+            // The line above keeps the height of a thing to tap: what its words don't fill is room enough.
+            Box(if (question == null) Modifier else Modifier.offset(y = -free)) {
+                KeptButtons(buttons, item.text.ifBlank { if (item.images == 1) "1 image" else "${item.images} images" })
+            }
         }
     }
 }
@@ -298,7 +366,7 @@ private fun Mark(d: Delivery, color: Color, size: Dp) {
         Delivery.Sending -> return CircularProgressIndicator(Modifier.size(size * 0.85f), color = color, strokeWidth = 1.5.dp)
         is Delivery.Waiting -> when (d.on) {
             is WaitsOn.Machine -> return OfflineGlyph(size = (size.value * 0.7f).toInt())
-            WaitsOn.Question -> return Dot(color, size * 0.65f)
+            is WaitsOn.Question -> return Dot(color, size * 0.65f)
             else -> Icons.Default.Refresh
         }
         is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color, size * 0.65f) else if (d.by is HeldBy.Machine) Icons.Default.Info else Icons.Default.Check
@@ -317,8 +385,14 @@ private fun Dot(color: Color, size: Dp) = Box(Modifier.size(size).clip(CircleSha
 @Composable
 private fun KeptButtons(acts: List<Act>, text: String) {
     val button = @Composable { a: Act ->
+        var armed by remember(a.label, a.on) { mutableStateOf(!a.late) }
+        if (a.late) LaunchedEffect(a.label, a.on) {
+            delay(LATE_MS)
+            armed = true
+        }
         TextButton(
-            onClick = a.run,
+            onClick = { if (armed) a.run() },
+            enabled = a.enabled,
             // The same buttons under several messages: a screen reader says whose they are.
             modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "${a.label}: ${if (text.length > 30) text.take(30) + "…" else text}" },
         ) { Text(a.label, maxLines = 1, color = if (a.destroys) MaterialTheme.colorScheme.error else Color.Unspecified) }

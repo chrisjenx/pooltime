@@ -13,6 +13,7 @@ use super::super::super::model::{age, plain, summary, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, GREEN, RED};
 use super::super::links;
+use super::super::said::shown;
 use super::super::{data, press, Fold, Open, Spot};
 use super::decides::fill;
 use super::{
@@ -612,7 +613,7 @@ impl Builder<'_> {
                 true => String::new(),
                 false => "   not read by the assistant yet".into(),
             };
-            let words = white(format!("“{}”", plain(m.text.trim())));
+            let words = white(format!("“{}”", plain(shown(&m.text).trim())));
             self.inside("You wrote", vec![words, small(state)], &head);
             for o in &m.left_out {
                 let why = plain(o.why.trim());

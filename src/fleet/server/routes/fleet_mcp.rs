@@ -41,7 +41,7 @@ use crate::fleet::server::lists::Speaker;
 use crate::fleet::server::peers;
 use crate::fleet::server::placement::Work;
 use crate::fleet::server::FleetState;
-use crate::fleet::stall;
+use crate::fleet::{runs_on, stall};
 
 /// How long the pool may take to list its models.
 const MODELS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -350,7 +350,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_tune",
-            "description": "Change the model and/or effort of a running Claude Code session in this profile, on any fleet machine, for the work it has left. Nothing restarts: a model applies from its next request, an effort from its next turn (a turn under way keeps its effort), and its subagents and background commands go on as they are. Only this session changes, never the profile's defaults, and what the user picks for it themselves wins: for 10 minutes after that it refuses, so leave their pick alone unless they ask. A new effort keeps the prompt cache, so lowering it is the cheap way down. Another model reads the whole conversation anew: in a long session that only pays with much work left, or after it slept over an hour (the cache is gone then anyway); push the work and hand a small rest to a new small session with a short hand-over instead. It answers what the session ran on, when the change applies and how large its conversation is. Refused for a model too small for the conversation, and for a session that has run since before pooltime could do this.",
+            "description": "Change the model and/or effort of a running Claude Code session in this profile, on any fleet machine, for the work it has left. Nothing restarts: a model applies from its next request, an effort from its next turn (a turn under way keeps its effort), and its subagents and background commands go on as they are. Only this session changes, never the profile's defaults, and what the user picks for it themselves wins: for 10 minutes after that it refuses, so leave their pick alone unless they ask. A new effort keeps the prompt cache, so lowering it is the cheap way down. Another model reads the whole conversation anew: in a long session a middle one pays only with much work left or after an hour's sleep (no cache then), `haiku` after a few requests: right for waiting, merging, cleaning up. Hand any other small rest, pushed, to a new small session. It answers when that pays, what the session ran on, when the change applies and how large its conversation is. Refused for a model too small for the conversation, and for a session that has run since before pooltime could do this.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1389,6 +1389,7 @@ async fn fleet_tune(state: &FleetState, caller: &str, profile: &str, args: &Valu
         ));
     }
     let before = row.info.model_info.clone().unwrap_or_default();
+    let slept = runs_on::slept(&row.info, crate::util::now_ms());
     let models = models(state).await;
     if let Err(e) = suits(
         models.as_deref(),
@@ -1429,7 +1430,7 @@ async fn fleet_tune(state: &FleetState, caller: &str, profile: &str, args: &Valu
                 "fleet_tune"
             );
             let when = r.model_change.as_deref().unwrap_or_default();
-            let mut said = tuned_text(&before, model.as_deref(), effort.as_deref(), when);
+            let mut said = tuned_text(&before, model.as_deref(), effort.as_deref(), when, slept);
             if let Some(note) = &r.note {
                 said.push_str(&format!(" {note}"));
             }
@@ -1552,7 +1553,14 @@ async fn models(state: &FleetState) -> Option<Vec<Value>> {
 
 /// What a session ran on (`before`), what it runs on now and from when (`when`, a
 /// [`model_change`] value), and what another model costs it.
-fn tuned_text(before: &ModelInfo, model: Option<&str>, effort: Option<&str>, when: &str) -> String {
+/// `slept`: its conversation is in no cache any more.
+fn tuned_text(
+    before: &ModelInfo,
+    model: Option<&str>,
+    effort: Option<&str>,
+    when: &str,
+    slept: bool,
+) -> String {
     let was = match (&before.model, &before.effort) {
         (Some(m), Some(e)) => format!("last answered on {m} at {e} effort"),
         (Some(m), None) => format!("last answered on {m}"),
@@ -1591,7 +1599,24 @@ fn tuned_text(before: &ModelInfo, model: Option<&str>, effort: Option<&str>, whe
         // An alias is part of the ids it stands for.
         let another = model.filter(|m| !before.model.as_deref().is_some_and(|b| b.contains(m)));
         said.push_str(&match another {
-            Some(m) => format!(", which {m} reads anew once."),
+            Some(m) => {
+                let was = before.model.as_deref().unwrap_or_default();
+                let pays = match runs_on::pays_after(was, m, tokens) {
+                    None => String::new(),
+                    Some(_) if slept => {
+                        " It slept for over an hour, so the model it was on would too: this costs \
+                         nothing extra."
+                            .into()
+                    }
+                    Some(n) if runs_on::is_many(n) => format!(
+                        " That costs more than it saves unless some {n} more requests are to come: \
+                         with less left, go back to the model it was on and lower the effort, or \
+                         hand the rest to a new session."
+                    ),
+                    Some(n) => format!(" That pays after some {n} more requests."),
+                };
+                format!(", which {m} reads anew once.{pays}")
+            }
             None => ".".to_owned(),
         });
     }
@@ -2081,7 +2106,9 @@ mod tests {
             "\"watch slack\" on mini-1 last answered on claude-opus-5-5 at high effort. It runs \
              on sonnet from its next model request, at low effort from its next turn (a turn \
              under way keeps its effort); if that model doesn't answer, the session goes back to \
-             its own. Its conversation is about 240k tokens, which sonnet reads anew once. The \
+             its own. Its conversation is about 240k tokens, which sonnet reads anew once. That \
+             costs more than it saves unless some 25 more requests are to come: with less left, go \
+             back to the model it was on and lower the effort, or hand the rest to a new session. The \
              user picked its effort."
         );
         // By name, when it says who it is.
@@ -2163,7 +2190,7 @@ mod tests {
             context_tokens: Some(1_000),
             ..ModelInfo::default()
         };
-        let said = |model, effort, when| tuned_text(&before, model, effort, when);
+        let said = |model, effort, when| tuned_text(&before, model, effort, when, false);
         let t = said(None, Some("low"), model_change::NEXT_REQUEST);
         assert!(t.contains("at low effort from its next turn"), "{t}");
         assert!(t.contains("goes back to its own effort"), "{t}");
@@ -2179,9 +2206,55 @@ mod tests {
         let t = said(None, Some("max"), model_change::NEXT_START);
         assert!(t.contains("next message runs at max effort;"), "{t}");
         let none = ModelInfo::default();
-        let t = tuned_text(&none, Some("haiku"), None, model_change::NEXT_REQUEST);
+        let t = tuned_text(
+            &none,
+            Some("haiku"),
+            None,
+            model_change::NEXT_REQUEST,
+            false,
+        );
         assert!(t.starts_with("has not answered yet. "), "{t}");
         assert!(!t.contains("tokens"), "{t}");
+    }
+
+    #[test]
+    fn a_tune_says_when_another_model_costs_more_than_it_saves() {
+        let said = |was: &str, model, slept| {
+            let before = ModelInfo {
+                model: Some(was.into()),
+                context_tokens: Some(279_000),
+                ..ModelInfo::default()
+            };
+            tuned_text(
+                &before,
+                Some(model),
+                None,
+                model_change::NEXT_REQUEST,
+                slept,
+            )
+        };
+        let t = said("claude-opus-5-6", "sonnet", false);
+        assert!(
+            t.contains("279k tokens, which sonnet reads anew once. That costs more"),
+            "{t}"
+        );
+        assert!(
+            t.contains("unless some 26 more requests are to come"),
+            "{t}"
+        );
+        assert!(
+            t.ends_with("lower the effort, or hand the rest to a new session."),
+            "{t}"
+        );
+        let t = said("claude-opus-5-6", "haiku", false);
+        assert!(t.ends_with("That pays after some 4 more requests."), "{t}");
+        let t = said("claude-opus-5-6", "sonnet", true);
+        assert!(t.ends_with("costs nothing extra."), "{t}");
+        // Up is not for the money, and of other kinds nothing is known.
+        for (was, to) in [("claude-sonnet-5-6", "opus"), ("gpt-x", "sonnet")] {
+            let t = said(was, to, false);
+            assert!(t.ends_with("reads anew once."), "{t}");
+        }
     }
 
     fn tag_of(state: &FleetState, id: &str) -> Option<Automated> {

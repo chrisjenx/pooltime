@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::super::allow::Drawn;
 use super::super::app::{within, App};
+use super::super::images;
 use super::super::input::Input;
 use super::super::ui::{grey, AMBER, LAVENDER, RED};
 use super::keys::Typing;
@@ -460,7 +461,9 @@ fn written(input: &Input, width: usize) -> (Vec<Line<'static>>, (usize, usize)) 
     let lines = rows.iter().enumerate().map(|(i, (a, b))| {
         let lead = if i == 0 { "❯ " } else { "  " };
         let text: String = chars[*a..*b].iter().collect();
-        Line::from(vec![Span::styled(lead, grey()), Span::raw(text)])
+        let mut spans = vec![Span::styled(lead, grey())];
+        spans.extend(images::tag_spans(&text, Style::new()));
+        Line::from(spans)
     });
     (lines.collect(), (line, 2 + cursor - rows[line].0))
 }
