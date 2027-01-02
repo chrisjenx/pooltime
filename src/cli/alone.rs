@@ -504,7 +504,8 @@ pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::R
         return Ok(Next::Over(1));
     };
     // Another one may have turned it on while this one asked.
-    if Record::load(&fleet)?.is_some_and(|r| r.is != Is::Off) {
+    let record = Record::load(&fleet)?;
+    if record.as_ref().is_some_and(|r| r.is != Is::Off) {
         said.heed(
             "It was turned on in another window meanwhile.",
             "Run pooltime assistant again to open it.",
