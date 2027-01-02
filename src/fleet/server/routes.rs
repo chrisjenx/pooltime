@@ -439,8 +439,8 @@ struct MachineCodeRequest {
     /// What the machine's setup script does ([`crate::fleet::setup`]).
     #[serde(default)]
     setup: crate::fleet::setup::SetupOptions,
-    /// Only check that a code could be made (the caller is an admin, the request is valid):
-    /// make none, and count none against the limit.
+    /// Only check that a code could be made (the caller is an admin, the request is valid): make
+    /// none.
     #[serde(default)]
     check: bool,
 }
@@ -516,8 +516,8 @@ async fn machine_rename(
 
 /// `POST /fleet/v1/machines/join-code` (admin): a single-use machine join code, as
 /// `pooltime server add-machine NAME` prints, valid for the usual 10 minutes, with the machine's
-/// setup options kept for its setup script, and the one-liner that runs that script. Rate
-/// limited per admin and logged (who asked, for which name; never the code).
+/// setup options kept for its setup script, and the one-liner that runs that script. Logged (who
+/// asked, for which name; never the code).
 async fn machine_join_code(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -544,22 +544,6 @@ async fn machine_join_code(
     let (url, trust) = code_target(&state, &req)?;
     if req.check {
         return Ok(Json(json!({ "name": req.name, "url": url })).into_response());
-    }
-    if let Err(wait) = state.take_join_code(&p.name, Instant::now()) {
-        tracing::warn!(admin = %p.name, machine = %req.name, "fleet audit: machine join code refused (rate limited)");
-        let mut resp = ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!(
-                "too many join codes: at most {} every {} minutes",
-                super::JOIN_CODE_LIMIT,
-                super::JOIN_CODE_WINDOW.as_secs() / 60
-            ),
-        )
-        .into_response();
-        if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
-            resp.headers_mut().insert("retry-after", v);
-        }
-        return Ok(resp);
     }
     let setup = serde_json::to_string(&req.setup)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
