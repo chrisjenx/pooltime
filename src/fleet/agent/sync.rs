@@ -176,8 +176,8 @@ struct Back {
     root: Root,
     /// Its index as it is now.
     sha256: Option<String>,
-    /// Passes in which that could not meet the fleet's, as the folder is now: at most
-    /// [`MAX_APPLY_TRIES`], until something in it changes.
+    /// Passes in which that could not meet the fleet's: at most [`MAX_APPLY_TRIES`], and again once the
+    /// index or what can be read of the folder changes, or the agent starts anew.
     tries: u32,
 }
 
@@ -1742,9 +1742,10 @@ impl Engine {
             let whole = matches!(b.root, Root::Ok | Root::Empty);
             if whole && !unmet.contains(key) && (b.due() || met.contains(key)) {
                 self.state.memory_at.insert(key.clone(), b.dir.clone());
-            } else if b.due() {
-                b.tries += 1;
-                if !b.due() && unmet.contains(key) {
+            } else {
+                b.tries = (b.tries + 1).min(MAX_APPLY_TRIES);
+                // For as long as it is held back.
+                if !b.due() && whole {
                     self.status.problems.push(format!(
                         "{} couldn't be brought up to date on {} in {MAX_APPLY_TRIES} tries; skipped until it changes again",
                         shown_path(&index_path(key)),
@@ -1797,10 +1798,11 @@ impl Engine {
     }
 
     /// Whether `path` is the index of a memory folder that is back, and the fleet has one that it hasn't
-    /// met: it never goes out as an edit of that.
+    /// met, or could not: it never goes out as an edit of that.
     fn held_index(&self, path: &str) -> bool {
-        index_of(path).is_some_and(|k| self.back.contains_key(k))
-            && self.state.files.get(path).is_some_and(|a| !a.deleted)
+        let agreed = self.state.files.get(path).is_some_and(|a| !a.deleted);
+        let back = index_of(path).and_then(|k| self.back.get(k));
+        back.is_some_and(|b| agreed || !b.due())
     }
 
     /// The index of a memory folder that was gone is a new session's own short one: it gets the

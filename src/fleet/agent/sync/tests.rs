@@ -3452,7 +3452,8 @@ fn an_index_that_cannot_meet_the_fleets_is_given_up_and_replaces_nothing() {
             let problems = pass_loose(&f, &mut a);
             said += (problems.iter().filter(|p| p.contains("in 3 tries"))).count();
         }
-        assert_eq!(said, 1, "linked: {linked}");
+        // From the third try on, for as long as it is held back.
+        assert_eq!(said, 4, "linked: {linked}");
         a.collect();
         assert_ne!(
             a.since(),
@@ -3515,4 +3516,27 @@ fn the_index_survives_when_only_the_memory_folder_is_another() {
     a.mains.insert(path, (main, Instant::now()));
     starts_anew(&mems[0]);
     nothing_lost(&f, &mut a, &mut b, &mems);
+}
+
+/// Nor where this machine never had the fleet's index: another one wrote the first while the folder was away.
+#[test]
+fn an_index_that_cannot_meet_one_it_never_knew_is_held_too() {
+    let f = fx();
+    let (mut a, mut b, mems) = notes_on_both(&f, 2);
+    std::fs::remove_dir_all(&mems[0]).unwrap();
+    pass(&f, &mut a);
+    write(&mems[1].join("MEMORY.md"), INDEX);
+    pass(&f, &mut b);
+    starts_anew(&mems[0]);
+    let mode = |m: u32| {
+        let mode = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&mems[0], mode).unwrap();
+    };
+    mode(0o555);
+    for _ in 0..7 {
+        pass_loose(&f, &mut a);
+        pass_loose(&f, &mut b);
+        assert_eq!(read(&mems[1].join("MEMORY.md")), INDEX);
+    }
+    mode(0o755);
 }
