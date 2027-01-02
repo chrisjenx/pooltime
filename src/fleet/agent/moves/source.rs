@@ -283,8 +283,8 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                         {
                             snap.wakeup_pending |= wakeup_pending(&prof.dir, j);
                         }
-                        ctx.prompts.let_go(&sid, false);
                         prof.cli.stop(&job).await.context("stopping the session")?;
+                        ctx.prompts.let_go(&sid, false);
                     }
                 }
                 if rec.held_crons.is_empty() {

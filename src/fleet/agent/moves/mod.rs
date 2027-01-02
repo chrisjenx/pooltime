@@ -478,14 +478,14 @@ impl MoveCtx {
         }
     }
 
-    /// Deploy keys through the login, for an agent whose agent.toml was read from
-    /// `loaded_from` ([`crate::fleet::agent::config::AgentConfig::loaded_from`]).
     /// Let the hooks of `prompts` go for a session a move stops.
     pub fn with_prompts(mut self, prompts: Arc<super::prompts::Prompts>) -> MoveCtx {
         self.prompts = prompts;
         self
     }
 
+    /// Deploy keys through the login, for an agent whose agent.toml was read from
+    /// `loaded_from` ([`crate::fleet::agent::config::AgentConfig::loaded_from`]).
     pub fn with_login_from(mut self, loaded_from: Option<PathBuf>) -> MoveCtx {
         self.deploy = deploy_reader_for(
             loaded_from.clone(),

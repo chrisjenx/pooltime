@@ -3838,6 +3838,8 @@ async fn run_command(
     if let Command::Remove { session_id } | Command::RemoveFinished { session_id, .. } = command {
         profiles.words().last(link, session_id).await;
     }
+    // Those of the process a restart would end: one it starts may have a prompt of its own soon.
+    let hooks = session_of(command).map(|s| profiles.prompts().hooks_of(s));
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
@@ -3916,7 +3918,7 @@ async fn run_command(
     ) = (command, session_of(command))
     {
         if process_ended(profiles, session, &result).await {
-            profiles.prompts().let_go(session, false);
+            profiles.prompts().let_go_these(&hooks.unwrap_or_default());
         }
     }
     let mut result = match result {
@@ -7319,6 +7321,15 @@ esac
                 std::fs::write(f.dir(0).join("agents.json"), row.to_string()).unwrap();
             };
             let set = Arc::new(f.set());
+            // A move lets them go where it stops the session: the same ones.
+            let moves = Arc::new(crate::fleet::agent::moves::Moves::load(
+                &state_dir(&f.cfg()),
+                Arc::new(crate::fleet::agent::update::Shared::default()),
+            ));
+            let link = link_to(server.clone());
+            let (cfg, resend) = (f.cfg(), Arc::new(Notify::new()));
+            let mctx = move_ctx(&cfg, &set, &link, &moves, &resend, &state_dir(&cfg));
+            assert!(Arc::ptr_eq(&mctx.prompts, set.prompts()));
             let run = async |mut v: serde_json::Value| {
                 set.prompts().let_go(SID, false);
                 for unseen in [true, false] {
