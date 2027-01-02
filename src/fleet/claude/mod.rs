@@ -21,6 +21,7 @@ pub mod last;
 pub mod list;
 pub mod load;
 pub mod lock;
+mod lost;
 pub mod model;
 pub mod open_dialog;
 pub mod peek;

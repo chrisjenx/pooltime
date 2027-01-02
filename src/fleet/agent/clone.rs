@@ -78,6 +78,7 @@ async fn clone_in_turn(
         );
     }
     std::fs::create_dir_all(root).with_context(|| format!("make {}", root.display()))?;
+    sweep_left(root, name);
     let tmp = root.join(format!(".{name}.cloning-{}", std::process::id()));
     let mut errors = Vec::new();
     for url in urls {
@@ -97,6 +98,21 @@ async fn clone_in_turn(
     }
     let _ = std::fs::remove_dir_all(&tmp);
     bail!("could not clone {project}: {}", errors.join("; "))
+}
+
+/// Remove what agents that ended in the middle of a clone of `name` left in `root`.
+fn sweep_left(root: &Path, name: &str) {
+    let prefix = format!(".{name}.cloning-");
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let file = e.file_name();
+        let pid = file.to_str().and_then(|f| f.strip_prefix(&prefix));
+        let pid = pid.and_then(|p| p.parse::<u32>().ok());
+        if pid.is_some_and(|p| !crate::fleet::peers::entry::pid_alive(p)) {
+            if let Err(e) = std::fs::remove_dir_all(e.path()) {
+                tracing::warn!("removing what was left of a clone of {name}: {e}");
+            }
+        }
+    }
 }
 
 /// How long a fetch may take.
@@ -404,6 +420,31 @@ mod tests {
                 .unwrap(),
             app
         );
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_that_died_left_of_its_clone_goes_with_the_next_one() {
+        let t = tempfile::tempdir().unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        // SAFETY: getppid has no preconditions.
+        let lives = unsafe { libc::getppid() };
+        let left = |name: &str, pid: &str| {
+            let dir = t.path().join(format!(".{name}.cloning-{pid}"));
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            dir
+        };
+        let dead = left("app", &ended.id().to_string());
+        let stay = [
+            left("app", &lives.to_string()),
+            left("app", "notes"),
+            left("other", &ended.id().to_string()),
+        ];
+        let urls = ["/nonexistent/app".to_owned()];
+        let r = clone_from(&["git"], t.path(), "acme/app", &urls, MOVE_BUDGET).await;
+        assert!(r.is_err());
+        assert!(!dead.exists());
+        assert!(stay.iter().all(|d| d.exists()));
     }
 
     #[test]

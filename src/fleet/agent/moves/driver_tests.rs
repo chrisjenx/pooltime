@@ -753,10 +753,15 @@ async fn source_winds_down_then_stops_and_uploads() {
     let w = World::new(true, true, Duration::from_secs(20)).await;
     w.store.lock().unwrap().lose_first = true;
     w.will_answer("Handover: dev server on :3000");
+    w.src.ctx.prompts.hold(&w.sid, false);
     w.start(false);
     let id = w.move_id();
     let rec = w.src.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    assert!(
+        w.src.ctx.prompts.list(&w.sid).is_empty(),
+        "stopped: its hooks go"
+    );
     assert_eq!(
         rec.handover.as_deref(),
         Some("Handover: dev server on :3000")
@@ -820,11 +825,13 @@ async fn a_session_at_a_prompt_after_its_handover_is_not_wound_down() {
     let w = World::new(true, true, Duration::from_millis(400)).await;
     answers_blocked(&w, "waiting");
     w.will_answer("Handover: one question first");
+    w.src.ctx.prompts.hold(&w.sid, false);
     w.start(false);
     let rec = w.src.settle(&w.move_id()).await;
     assert_eq!(rec.step, MoveStep::Failed);
     assert!(rec.error.unwrap().contains("did not wind down"));
     assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
+    assert_eq!(w.src.ctx.prompts.list(&w.sid).len(), 1, "still at it");
 }
 
 /// Once it has answered, Claude Code lists the session as `state` with its process `status`, and its
@@ -1336,6 +1343,7 @@ fn clone_ctx(c: &MoveCtx) -> MoveCtx {
         c.nudge.clone(),
     );
     n.timing = c.timing;
+    n.prompts = c.prompts.clone();
     n
 }
 

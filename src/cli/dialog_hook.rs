@@ -1635,7 +1635,11 @@ mod tests {
             let v = json!({"sessionId": "s", "status": status, "waitingFor": "permission prompt"});
             let dir = self.dir.path().join("claude/sessions");
             std::fs::write(dir.join("7.tmp"), v.to_string()).unwrap();
-            std::fs::rename(dir.join("7.tmp"), dir.join("7.json")).unwrap();
+            std::fs::rename(
+                dir.join("7.tmp"),
+                dir.join(format!("{}.json", std::process::id())),
+            )
+            .unwrap();
         }
 
         fn listen(&self) -> UnixListener {

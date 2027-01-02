@@ -24,7 +24,8 @@ pub struct MergedPr {
 /// Looks up the merged pull requests whose head branch is `branch`, in the repo at `repo`.
 /// `None` when it can't tell.
 pub trait PrLookup: Send + Sync {
-    fn merged(&self, repo: &Path, branch: &str) -> Option<Vec<MergedPr>>;
+    /// An answer from before may be given again, but not for good where it has none of `head`.
+    fn merged(&self, repo: &Path, branch: &str, head: &str) -> Option<Vec<MergedPr>>;
 
     /// When it last asked about `branch`; `None`: never.
     fn last_asked(&self, _repo: &Path, _branch: &str) -> Option<Instant> {
@@ -36,7 +37,7 @@ pub trait PrLookup: Send + Sync {
 pub struct NoPrs;
 
 impl PrLookup for NoPrs {
-    fn merged(&self, _: &Path, _: &str) -> Option<Vec<MergedPr>> {
+    fn merged(&self, _: &Path, _: &str, _: &str) -> Option<Vec<MergedPr>> {
         None
     }
 }
@@ -51,13 +52,20 @@ pub fn merged_at_head(prs: &[MergedPr], head: &str) -> Option<u64> {
 
 /// How long `gh` may take.
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long an answer that found no merge is reused (a merge found is final).
+/// How long an answer without a merge of the commit asked about is reused (one with it is final).
 const CACHE_FOR: Duration = Duration::from_secs(10 * 60);
 /// New `gh` calls one pass makes at most; the rest wait for a later pass.
 pub const MAX_CALLS_PER_PASS: usize = 20;
 
-/// Answers by (repo, branch), with when they were asked.
-type Cache = HashMap<(PathBuf, String), (Instant, Option<Vec<MergedPr>>)>;
+/// Answers by (repo, branch).
+type Cache = HashMap<(PathBuf, String), Asked>;
+
+struct Asked {
+    at: Instant,
+    answer: Option<Vec<MergedPr>>,
+    /// From before what an event said since.
+    old: bool,
+}
 
 /// The project on GitHub of a checkout with no remote but `origin`, unless `gh repo set-default` named
 /// another.
@@ -84,6 +92,14 @@ impl Gh {
             cache: Mutex::default(),
             calls: Mutex::new(0),
         }
+    }
+
+    /// [`Gh::new_pass`] for what sessions' events say, a merge among them: an answer from before it
+    /// without that merge doesn't count any more.
+    pub fn new_events(&self) {
+        self.new_pass();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.values_mut().for_each(|a| a.old = true);
     }
 
     /// Allow [`MAX_CALLS_PER_PASS`] new calls again.
@@ -162,14 +178,14 @@ impl Gh {
 }
 
 impl PrLookup for Gh {
-    fn merged(&self, repo: &Path, branch: &str) -> Option<Vec<MergedPr>> {
+    fn merged(&self, repo: &Path, branch: &str, head: &str) -> Option<Vec<MergedPr>> {
         let key = (repo.to_path_buf(), branch.to_owned());
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, v)) = cache.get(&key) {
-                let found = v.as_ref().is_some_and(|v| !v.is_empty());
-                if found || at.elapsed() < CACHE_FOR {
-                    return v.clone();
+            if let Some(a) = cache.get(&key) {
+                let found = a.answer.as_ref().and_then(|v| merged_at_head(v, head));
+                if found.is_some() || (!a.old && a.at.elapsed() < CACHE_FOR) {
+                    return a.answer.clone();
                 }
             }
         }
@@ -181,10 +197,14 @@ impl PrLookup for Gh {
             *calls += 1;
         }
         let v = self.run(repo, branch);
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (Instant::now(), v.clone()));
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            key,
+            Asked {
+                at: Instant::now(),
+                answer: v.clone(),
+                old: false,
+            },
+        );
         v
     }
 
@@ -192,7 +212,7 @@ impl PrLookup for Gh {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .get(&(repo.to_path_buf(), branch.to_owned()))
-            .map(|(at, _)| *at)
+            .map(|a| a.at)
     }
 }
 
@@ -244,18 +264,39 @@ pub(crate) mod tests {
             r#"[{"number":12,"headRefOid":"bbb","mergedAt":"2026-12-01T00:00:00Z"}]"#,
             true,
         ));
-        let got = gh.merged(tmp.path(), "feat/x").unwrap();
+        let got = gh.merged(tmp.path(), "feat/x", "bbb").unwrap();
         assert_eq!(got[0].number, 12);
-        gh.merged(tmp.path(), "feat/x").unwrap();
+        gh.merged(tmp.path(), "feat/x", "bbb").unwrap();
         let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
         assert_eq!(calls.lines().count(), 1, "a merge is cached");
         assert!(calls.contains("pr list --head feat/x --state merged --json number,headRefOid"));
 
         let bad = tempfile::tempdir().unwrap();
         let gh = Gh::new(fake_gh(bad.path(), "signed out", false));
-        assert_eq!(gh.merged(bad.path(), "feat/x"), None);
+        assert_eq!(gh.merged(bad.path(), "feat/x", "bbb"), None);
         let gh = Gh::new(bad.path().join("no-such-gh"));
-        assert_eq!(gh.merged(bad.path(), "feat/x"), None);
+        assert_eq!(gh.merged(bad.path(), "feat/x", "bbb"), None);
+    }
+
+    /// A branch whose first pull request was merged has another one: that one's merge is seen too.
+    #[test]
+    fn a_merge_of_another_head_is_not_final() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pr = |n: u64, head: &str| format!(r#"{{"number":{n},"headRefOid":"{head}"}}"#);
+        let gh = Gh::new(fake_gh(tmp.path(), &format!("[{}]", pr(1, "aaa")), true));
+        let merged = |head: &str| merged_at_head(&gh.merged(tmp.path(), "b", head).unwrap(), head);
+        assert_eq!((merged("aaa"), merged("bbb")), (Some(1), None));
+        fake_gh(
+            tmp.path(),
+            &format!("[{},{}]", pr(1, "aaa"), pr(2, "bbb")),
+            true,
+        );
+        assert_eq!(merged("bbb"), None, "asked a moment ago");
+        // The event that says so comes once.
+        gh.new_events();
+        assert_eq!((merged("aaa"), merged("bbb")), (Some(1), Some(2)));
+        let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2, "{calls}");
     }
 
     #[test]
@@ -301,7 +342,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let gh = Gh::new(fake_gh(tmp.path(), "[]", true));
         for i in 0..MAX_CALLS_PER_PASS + 3 {
-            gh.merged(tmp.path(), &format!("b{i}"));
+            gh.merged(tmp.path(), &format!("b{i}"), "a");
         }
         // Those left out go first the next time.
         assert!(gh.last_asked(tmp.path(), "b0").is_some());
@@ -315,7 +356,7 @@ pub(crate) mod tests {
         };
         assert_eq!(count(), MAX_CALLS_PER_PASS);
         gh.new_pass();
-        gh.merged(tmp.path(), "another");
+        gh.merged(tmp.path(), "another", "a");
         assert_eq!(count(), MAX_CALLS_PER_PASS + 1);
     }
 }

@@ -288,7 +288,6 @@ async fn a_session_that_blocks_pushes_once_to_registered_devices() {
 
 /// A session's second question soon after its first is told of too, at the latest once the pause
 /// between two notifications of a session is over.
-#[ignore = "shows a fault: what the pause or the cap holds back is not sent later"]
 #[tokio::test]
 async fn a_second_question_within_the_pause_is_told_once_it_is_over() {
     let fake = fake().await;

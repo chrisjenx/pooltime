@@ -354,6 +354,46 @@ async fn a_backup_a_move_held_back_only_stops_the_code_rewinds_that_need_it() {
         .unwrap();
 }
 
+/// After a `/clear` or a resume the session runs a conversation with an id of its own: that is the one to
+/// cut, and the copies of its files are under it.
+#[tokio::test]
+async fn a_session_that_was_cleared_is_rewound_in_the_conversation_it_runs_now() {
+    let fake = Fake::new("done", true);
+    let (sid, job) = (fake.sid.as_str(), fake.job.as_str());
+    let now = format!("c1ea4ed0-{}", &sid[9..]);
+    let cfg = fake.dir.path().join("cfg");
+    let (old, new) = (
+        fake.transcript(),
+        cfg.join(format!("projects/-repo/{now}.jsonl")),
+    );
+    std::fs::rename(&old, &new).unwrap();
+    std::fs::write(&old, "").unwrap();
+    let copies = cfg.join("file-history");
+    std::fs::rename(copies.join(sid), copies.join(&now)).unwrap();
+    let state = cfg.join("jobs").join(job).join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    v["resumeSessionId"] = json!(now);
+    v["linkScanPath"] = json!(new);
+    std::fs::write(&state, v.to_string()).unwrap();
+    let mut cli = fake.cli();
+    cli.env
+        .insert("FAKE_TRANSCRIPT".into(), new.display().to_string());
+    let out = cli
+        .rewind(sid, &req(&b::u(10), RewindMode::Both), &Gate::default())
+        .await
+        .unwrap();
+    assert_eq!(out.restore, ["a.txt"]);
+    let steps = fake.steps_restarted().await;
+    assert!(
+        steps[1].starts_with(&format!("-p --resume {now} --rewind-files")),
+        "{steps:?}"
+    );
+    assert!(
+        steps[2].starts_with(&format!("-p --resume {now} --resume-session-at")),
+        "{steps:?}"
+    );
+}
+
 #[tokio::test]
 async fn both_runs_stop_files_cut_and_restart_in_that_order() {
     let fake = Fake::new("done", true);

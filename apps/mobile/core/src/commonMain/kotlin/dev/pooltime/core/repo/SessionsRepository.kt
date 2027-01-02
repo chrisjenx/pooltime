@@ -26,6 +26,7 @@ import dev.pooltime.core.sessions.MovePhase
 import dev.pooltime.core.sessions.movePhase
 import dev.pooltime.core.sessions.sameFlag
 import dev.pooltime.core.store.FileCache
+import dev.pooltime.core.sessions.asksAnew
 import dev.pooltime.core.sessions.byItsBoard
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
@@ -108,6 +109,8 @@ class SessionsRepository(
     private var job: Job? = null
     /** The snapshot without the [pending] changes: the server's last, or the device's copy until then. */
     private var server: Snapshot? = _state.value.snapshot
+    /** How many snapshots of the server's have come in; under [lock]. */
+    private var lists = 0
     private val pending = mutableListOf<Pending>()
 
     /** By session id; under [lock]. */
@@ -126,7 +129,10 @@ class SessionsRepository(
     private fun Snapshot.read() = copy(sessions = sessions.map(::byItsBoard), offlineSessions = offlineSessions.map(::byItsBoard))
 
     /** The only way a snapshot of the server's comes in; under [lock]. */
-    private fun take(snap: Snapshot): Snapshot = snap.read().also { server = it }
+    private fun take(snap: Snapshot): Snapshot = snap.read().also {
+        server = it
+        lists++
+    }
 
     /** Start (or resume) following the stream; a no-op while it already runs. */
     fun start() {
@@ -246,9 +252,19 @@ class SessionsRepository(
         val api = connection.api() ?: throw ApiError.Unauthorized("not joined")
         val p = if (sessionId != null && change != null) Pending(sessionId, change).also { lock.withLock { pending += it } } else null
         if (p != null) republish()
+        val before = lock.withLock { lists }
         try {
             val out = block(api)
-            p?.let { lock.withLock { it.until = clock() + settleMs } }
+            p?.let {
+                lock.withLock { it.until = clock() + settleMs }
+                // A list that came meanwhile may be the last for long: it shows once the change is over.
+                // Without one the change stays, and where the stream is gone too: the list there is may be
+                // from before the command took effect.
+                scope.launch {
+                    delay(settleMs + 1)
+                    if (_state.value.link == Link.Live && lock.withLock { lists } > before) republish()
+                }
+            }
             return out
         } catch (e: Throwable) {
             p?.let { lock.withLock { pending.remove(it) } }
@@ -353,7 +369,10 @@ class SessionsRepository(
         }
     }
 
-    /** A reply moves a waiting session back to work at once (what Claude Code does with it). */
+    /**
+     * A reply moves a waiting session back to work at once (what Claude Code does with it). Not over
+     * another question than the one it was sent to: that one is new.
+     */
     suspend fun reply(
         id: String,
         text: String,
@@ -364,10 +383,15 @@ class SessionsRepository(
         answers: List<DialogAnswer>? = null,
         shown: List<ShownQuestion>? = null,
         after: After? = null,
-    ): CommandOutcome =
-        optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, with = null, activity = Activity(ActivityKind.Active), unsettled = true) }) {
+    ): CommandOutcome {
+        val to = lock.withLock { server?.let { it.sessions + it.offlineSessions }?.firstOrNull { it.sessionId == id } }
+        return optimistic(id, {
+            if (asksAnew(it, to)) it
+            else it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, with = null, activity = Activity(ActivityKind.Active), unsettled = true)
+        }) {
             it.reply(id, text, images, sendId, triedMsAgo, dialog, answers, shown, after)
         }
+    }
 
     /**
      * Move the session to [to] (a machine, `@remote` or `@local`): shown as requested at once, until

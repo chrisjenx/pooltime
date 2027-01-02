@@ -178,6 +178,16 @@ as GitHub's Macs have 3 cores:
   machine of its own, and the gain on GitHub may still be smaller. The differences in delay are noise (`harness bench`,
   whose output wasn't kept). GitHub's Macs have 7 GB, less than today's setting wants, which may be why
   their builds take so long. That is a guess until it is tried there.
+- **Tried on GitHub** (#957, one run by hand against the release of 1.96.0 an hour before, nearly the same code):
+
+  | Build step | 1 part | 16 parts | Download, MB |
+  |---|---|---|---|
+  | Mac | 47:46 | 15:35 | 22.3 → 25.3 |
+  | Linux arm64 | 17:06 | 7:16 | 22.9 → 25.9 |
+  | Linux x86_64 | 13:02 | 7:46 | 25.1 → 28.1 |
+
+  So a release takes about 18 min once it has its Mac. With 1 part the Mac build's time varied from 24 to 48 min, so
+  one run doesn't say how steady the new one is.
 - **How to try it without releasing:** the Release workflow started by hand without a tag builds everything and
   publishes nothing.
 - The wait for a Mac (16 min for 1.95.0) gets shorter with the rule above.
@@ -242,6 +252,5 @@ sequences hold them.
 
 - Whether the five failures on Macs alone were real.
 - Why the real waits are longer than the replay with five Macs.
-- What the release setting does on GitHub's Macs.
 - The sequences' time and steadiness on GitHub's machines.
 - iPhone: no sequence runs there.

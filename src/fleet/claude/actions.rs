@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 
 use super::at_prompt::Guard;
 use super::jobfiles::valid_job_id;
+use super::lost::{Turn, Woke};
 use super::reply::{Delivery, ForDialog, Target, Words};
 use super::ClaudeCli;
 
@@ -68,7 +69,7 @@ impl Woken {
 
 impl Woken {
     pub(crate) fn new(job_id: &str, key: &str) -> Woken {
-        super::model::note_reply(key);
+        super::model::note_message(key);
         Woken {
             job_id: job_id.to_owned(),
             restart: None,
@@ -80,7 +81,7 @@ impl Woken {
 
 impl Drop for Woken {
     fn drop(&mut self) {
-        super::model::note_reply(&self.key);
+        super::model::note_message(&self.key);
     }
 }
 
@@ -93,6 +94,7 @@ struct ReplyTiming {
     service: Option<std::time::Duration>,
     trace: super::reply::Trace,
     path: &'static str,
+    woke: Option<(Woke, Turn)>,
 }
 
 /// How long a restart may take before it is given up (the reply stays queued).
@@ -511,6 +513,14 @@ impl ClaudeCli {
             .await
     }
 
+    /// [`Self::reply_session`], for a caller that looks itself whether the session read it, and sends it
+    /// again if not ([`super::lost`]).
+    pub(crate) async fn reply_unseen(&self, session_id: &str, text: &str) -> Result<()> {
+        self.reply_logged(session_id, (text, None, false), REPLY_DEADLINE)
+            .await
+            .0
+    }
+
     /// [`Self::reply_session`], for the open dialog with this id alone (empty: for none). With
     /// another one open right before it is sent, or one at all, it is refused with
     /// [`MOVED_ON`](crate::fleet::proto::MOVED_ON).
@@ -556,9 +566,8 @@ impl ClaudeCli {
             .await
     }
 
-    /// [`Self::reply_session`], answering within `budget`. Logs one line per reply: how long
-    /// each step took, what the service answered to each request, and how it ended (never the
-    /// text).
+    /// [`Self::reply_session`], answering within `budget`. One that wakes the session is looked after
+    /// until that has read it ([`super::lost`]).
     pub(super) async fn reply_session_within(
         &self,
         session_id: &str,
@@ -567,18 +576,29 @@ impl ClaudeCli {
         guarded: bool,
         budget: std::time::Duration,
     ) -> Result<()> {
-        if text.trim().is_empty() {
-            bail!("a reply cannot be empty");
+        let said = (text, dialog, guarded);
+        let (res, woke) = self.reply_logged(session_id, said, budget).await;
+        if let Some((woke, turn)) = woke {
+            self.see_it_read(woke, turn);
+        }
+        res
+    }
+
+    /// Logs one line per reply: how long each step took, what the service answered to each request, and
+    /// how it ended (never the text). With what it started the session for, if it did.
+    async fn reply_logged(
+        &self,
+        session_id: &str,
+        said: (&str, Option<Target<'_>>, bool),
+        budget: std::time::Duration,
+    ) -> (Result<()>, Option<(Woke, Turn)>) {
+        if said.0.trim().is_empty() {
+            return (Err(anyhow::anyhow!("a reply cannot be empty")), None);
         }
         let started = tokio::time::Instant::now();
         let mut timing = ReplyTiming::default();
         let res = self
-            .reply_timed(
-                session_id,
-                (text, dialog, guarded),
-                started + budget,
-                &mut timing,
-            )
+            .reply_timed(session_id, said, started + budget, &mut timing)
             .await;
         let ms = |d: Option<std::time::Duration>| {
             d.map_or_else(|| "-".to_owned(), |d| d.as_millis().to_string())
@@ -594,7 +614,7 @@ impl ClaudeCli {
             total_ms = started.elapsed().as_millis() as u64,
             "reply"
         );
-        res
+        (res, timing.woke)
     }
 
     async fn reply_timed(
@@ -731,7 +751,12 @@ impl ClaudeCli {
                 super::model::note_reply(&key);
                 Ok(())
             }
-            Delivery::Failed(e) => bail!("could not send the reply: {e}"),
+            Delivery::Failed(e) => {
+                if e.contains(super::reply::REPLY_UNSURE) {
+                    super::lost::newer(&key);
+                }
+                bail!("could not send the reply: {e}")
+            }
             Delivery::MovedOn => bail!(crate::fleet::proto::MOVED_ON),
             Delivery::AtPrompt => bail!(crate::fleet::proto::AT_PROMPT),
             Delivery::NotRunning | Delivery::Unreachable(_)
@@ -756,8 +781,24 @@ impl ClaudeCli {
                 timing.path = "restart";
                 super::model::note_reply(&key);
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
-                tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
-                    .await??;
+                let since = crate::util::now_ms();
+                let queued = tokio::task::spawn_blocking(move || {
+                    super::jobfiles::queue_prompt(&d, &j, &t)?;
+                    // With what waited there before: the session reads all of it as one message.
+                    let state = super::peek::read_state(&d, &j);
+                    let queued = state.as_ref().and_then(|s| s.get("queuedPrompt")?.as_str());
+                    anyhow::Ok(queued.unwrap_or(&t).to_owned())
+                })
+                .await??;
+                let woke = Woke {
+                    session_id: session_id.to_owned(),
+                    key: key.clone(),
+                    job_id: job_id.clone(),
+                    text: queued,
+                    since,
+                };
+                let turn = Turn::new(&woke);
+                timing.woke = Some((woke, turn));
                 self.restart_to_deliver(
                     &key,
                     &job_id,
@@ -1942,6 +1983,119 @@ esac
         let calls = fake.calls();
         let starts = calls.iter().filter(|c| c.contains("|respawn ")).count();
         assert_eq!(starts, 1, "{calls:?}");
+    }
+
+    /// A background service that runs the session once `up` is there: the words it was given.
+    fn service(at: &Path, up: PathBuf) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::UnixListener::bind(at).unwrap();
+        let (given, all) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                let mut read = tokio::io::BufReader::new(read);
+                read.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let there = up.exists();
+                let answer = match req["op"].as_str() {
+                    Some("has") => {
+                        serde_json::json!({"ok": true, "present": there, "alive": there})
+                    }
+                    Some("reply") if there => {
+                        let _ = given.send(req["text"].as_str().unwrap().to_owned());
+                        serde_json::json!({"ok": true})
+                    }
+                    _ => serde_json::json!({"ok": false, "code": "ENOJOB"}),
+                };
+                let line = format!("{answer}\n");
+                write.write_all(line.as_bytes()).await.unwrap();
+            }
+        });
+        all
+    }
+
+    /// The session has a process, with that `status`: with `shell` a command it left runs on.
+    fn rests_as(root: &Path, status: &str) {
+        let at = root.join("cfg/sessions");
+        std::fs::create_dir_all(&at).unwrap();
+        let says = serde_json::json!({"jobId": "e32fa35d", "sessionId": "t", "status": status});
+        let file = at.join(format!("{}.json", std::process::id()));
+        std::fs::write(file, says.to_string()).unwrap();
+    }
+
+    /// The process that a reply started ends before it has read it, and Claude Code starts another
+    /// without it (docs/spikes.md, 23 of the fleet's): that one gets the reply, once (#880).
+    #[tokio::test]
+    async fn a_reply_whose_process_crashed_before_it_read_it_goes_again_once() {
+        let fake = Fake::new();
+        let root = fake.dir.path().to_owned();
+        let (sid, file) = asleep_in(&fake, 7831, &root);
+        std::fs::write(root.join("t.jsonl"), "").unwrap();
+        let mut cli = fake.cli();
+        cli.control_socket = Some(root.join("s"));
+        let mut given = service(&root.join("s"), root.join("up"));
+        cli.reply_session(&sid, "go on").await.unwrap();
+        started(&fake, 1).await;
+        assert_eq!(json(&file)["queuedPrompt"], "go on");
+        // As Claude Code does: what is queued is cleared as the session starts, and its process crashes.
+        let says = |state: &str| {
+            let mut v = json(&file);
+            v.as_object_mut().unwrap().remove("queuedPrompt");
+            v["state"] = state.into();
+            crate::fsutil::atomic_write(&file, v.to_string().as_bytes(), 0o600).unwrap();
+        };
+        says("crashed");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(given.try_recv().is_err(), "there is no process to take it");
+        rests_as(&root, "shell");
+        rests_as(&root, "busy");
+        says("running");
+        std::fs::write(root.join("up"), "").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(given.try_recv().is_err(), "not into a turn");
+        // Another session's message is nothing newer.
+        drop(cli.wake_session(&sid).await.unwrap());
+        rests_as(&root, "shell");
+        let wait = std::time::Duration::from_secs(20);
+        let got = tokio::time::timeout(wait, given.recv()).await;
+        assert_eq!(got.expect("the reply was lost").unwrap(), "go on");
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(given.try_recv().is_err(), "once");
+        let starts = fake
+            .calls()
+            .iter()
+            .filter(|c| c.contains("|respawn "))
+            .count();
+        assert_eq!(starts, 1, "it starts nothing itself");
+    }
+
+    /// What its user said after it may take it back: the lost one never comes after that.
+    #[tokio::test]
+    async fn a_lost_reply_is_not_sent_after_a_newer_one() {
+        let fake = Fake::new();
+        let root = fake.dir.path().to_owned();
+        let (sid, file) = asleep_in(&fake, 7833, &root);
+        std::fs::write(root.join("t.jsonl"), "").unwrap();
+        let mut cli = fake.cli();
+        cli.control_socket = Some(root.join("s"));
+        let mut given = service(&root.join("s"), root.join("up"));
+        cli.reply_session(&sid, "delete it").await.unwrap();
+        started(&fake, 1).await;
+        let mut v = json(&file);
+        v.as_object_mut().unwrap().remove("queuedPrompt");
+        v["state"] = "crashed".into();
+        crate::fsutil::atomic_write(&file, v.to_string().as_bytes(), 0o600).unwrap();
+        // It is known to be lost by now, and waits for a process to sit idle.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        std::fs::write(root.join("up"), "").unwrap();
+        cli.reply_session(&sid, "no, keep it").await.unwrap();
+        v["state"] = "running".into();
+        crate::fsutil::atomic_write(&file, v.to_string().as_bytes(), 0o600).unwrap();
+        rests_as(&root, "shell");
+        assert_eq!(given.recv().await.unwrap(), "no, keep it");
+        tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+        assert!(given.try_recv().is_err(), "the older one came after it");
     }
 
     #[tokio::test]

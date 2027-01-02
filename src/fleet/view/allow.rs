@@ -559,6 +559,9 @@ pub struct Drawn {
     pub lines: Vec<Line<'static>>,
     /// Which choice each line is.
     pub choices: Vec<Option<Choice>>,
+    /// For each line that is a part of the call: the line, how many characters stand before that
+    /// part in it, the call's whole line, and which of its characters the part is.
+    pub call: Vec<(usize, usize, String, std::ops::Range<usize>)>,
     /// The first line of what can be chosen, if that is there.
     pub choose: Option<usize>,
     pub cursor: Option<(usize, usize)>,
@@ -1174,7 +1177,11 @@ impl Ask {
         let shown = &rows[top..top + height];
         let gutter = gutter(all);
         for r in shown {
-            d.push(row(&all[r.para], r, gutter, width));
+            let p = &all[r.para];
+            let text = p.cells.iter().map(|c| c.0).collect();
+            let before = p.number.map_or(0, |_| gutter);
+            d.call.push((d.lines.len(), before, text, r.cells.clone()));
+            d.push(row(p, r, gutter, width));
         }
         if !fits {
             let number = |i: usize| all[..=i].iter().filter(|p| p.counts).count();
