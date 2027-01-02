@@ -1,8 +1,7 @@
-//! What Claude Code's settings take from the model catalog (INV §6; port of bro
-//! `settings.js` `newestOfFamily` and `codexDefaultContextFromCatalog`): the newest
+//! What Claude Code's settings take from the model catalog: the newest
 //! Fable for the cached picker rows, and the context fallback.
 //!
-//! No model is pinned (bro pinned Sonnet and Haiku): a pin outlives the release it
+//! No model is pinned (earlier versions pinned Sonnet and Haiku): a pin outlives the release it
 //! named, while Claude Code's own aliases move to the new model by themselves.
 //!
 //! All functions are pure over the rows `/v1/models` serves (`&[Value]`), so a
@@ -136,7 +135,7 @@ mod tests {
 
     #[test]
     fn newest_by_created_then_numeric_id() {
-        // bro: newestFable picks the newest claude-fable-* id from the catalog
+        // Picks the newest claude-fable-* id from the catalog
         let models = [
             json!({"id": "claude-fable-5", "display_name": "Claude Fable 5", "created": 100}),
             json!({"id": "claude-opus-5", "display_name": "Claude Opus 5", "created": 300}),
@@ -196,7 +195,7 @@ mod tests {
         assert_eq!(newest_fable(&rows).unwrap().id, "claude-fable-5");
     }
 
-    // bro: codexDefaultContextFromCatalog takes the safest valid unsuffixed default
+    // Takes the safest valid unsuffixed default
     #[test]
     fn max_context_takes_safest_valid_unsuffixed_default() {
         let models = [

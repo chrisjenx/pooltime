@@ -1,7 +1,7 @@
 //! `pooltime serve`: assembles the modules into a running daemon.
 //!
 //! Boot order: data dir and config (flags win over file and env) -> logging -> single-instance
-//! and shadow-run guards -> store, registry, state, sessions, providers -> background tasks ->
+//! and old-pool guards -> store, registry, state, sessions, providers -> background tasks ->
 //! serve until SIGTERM/SIGINT. The background tasks stop with the server and never take the
 //! daemon down: they log failures (no tokens, no bodies) and carry on.
 //!
@@ -58,7 +58,7 @@ const LOG_PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Run the daemon until SIGTERM/SIGINT has drained (or a second signal forces exit).
 ///
 /// Fails fast, before serving anything, when another pooltime is already on the port, when a
-/// bro pool would share imported accounts (unless `flags.i_stopped_bro`), or when the port
+/// pool they were migrated from would share accounts (unless `flags.old_pool_stopped`), or when the port
 /// cannot be bound.
 pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
     // A supervised worker: own the inherited sockets before anything else opens a file.
@@ -101,7 +101,7 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
         health::preflight(&cfg).await?;
     }
     let registry = Arc::new(Registry::load(&paths)?);
-    health::check_bro_shadow(&registry, health::BRO_PORT, flags.i_stopped_bro).await?;
+    health::check_old_pool(&registry, health::OLD_POOL_PORT, flags.old_pool_stopped).await?;
 
     let store = Arc::new(Store::open(&paths.db)?);
     let state = state_book(store.clone(), &cfg.timeouts)?;
@@ -147,7 +147,7 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
         .with_overload_policy(overload.clone()),
     );
     // Codex: same refresh timing, cooldown and backoff as Anthropic (5xx terminal after the
-    // same-account backoff, docs/parity.md); keep-alive from `timeouts.stream_keepalive`.
+    // same-account backoff); keep-alive from `timeouts.stream_keepalive`.
     let openai = Arc::new(
         OpenAiProvider::new(
             cfg.openai.clone(),
@@ -159,7 +159,7 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
         .with_rate_limit_cooldown(t.rate_limit_cooldown)
         .with_overload_policy(overload)
         .with_keepalive(t.stream_keepalive)
-        // Codex usage polling shares the `[anthropic]` usage knobs (like bro's single setting).
+        // Codex usage polling shares the `[anthropic]` usage knobs (one setting for both).
         .with_usage_timing(
             cfg.anthropic.usage_refresh,
             cfg.anthropic.usage_ttl,

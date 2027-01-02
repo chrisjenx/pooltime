@@ -155,4 +155,4 @@ reads from a fixture document instead of live state. Never point it at real data
 here come from `tests/support/fixtures/dashboard.json` served that way (with a throwaway
 `POOLTIME_HOME` and port), captured with headless Chrome (`--headless --screenshot`, 1280 px wide).
 
-Related: [Debugging](debugging.md) (the Requests view in depth), [Accounts](accounts.md), [parity with bro's dashboard](dashboard-parity.md).
+Related: [Debugging](debugging.md) (the Requests view in depth), [Accounts](accounts.md).

@@ -167,14 +167,14 @@ printf '%s\n' "$files" | {
         docs/* | apps/mobile/* | README.md | AGENTS.md | CLAUDE.md | CHANGELOG.md | llms.txt | LICENSE) ;;
         .github/workflows/mobile.yml | .github/workflows/leak-check.yml | .github/workflows/pr-title.yml) ;;
         .release-please-manifest.json) ;;
-        Cargo.toml | Cargo.lock | crates/*/Cargo.toml | harness/Cargo.toml)
+        Cargo.toml | Cargo.lock | crates/*/Cargo.toml)
             [ "$release" = true ] || answer true
             ;;
         *)
             [ "$mode" = pr ] || answer true
             case $f in
             build.rs | */build.rs) answer true ;;
-            src/*.rs | tests/*.rs | crates/*.rs | harness/*.rs) ! mac_code "$f" || answer true ;;
+            src/*.rs | tests/*.rs | crates/*.rs) ! mac_code "$f" || answer true ;;
             *) answer true ;;
             esac
             ;;

@@ -1,5 +1,5 @@
-//! OAuth for ChatGPT (Codex) accounts: the JSON refresh grant (INV §4), dead-refresh-token
-//! detection (INV §10.4, new vs bro), id_token claims and `~/.codex/auth.json` import.
+//! OAuth for ChatGPT (Codex) accounts: the JSON refresh grant, dead-refresh-token
+//! detection, id_token claims and `~/.codex/auth.json` import.
 //!
 //! The refresh runs on the shared single-flight refresher (`providers::refresh`, Ruling T15);
 //! this module supplies its token-endpoint half.
@@ -32,7 +32,7 @@ use crate::errors::RefreshErrorKind;
 use crate::providers::refresh::{Env, RefreshResult, TokenEndpoint};
 use crate::providers::ProviderId;
 
-/// Used when neither `expires_in` nor the access token's `exp` says (bro's default).
+/// Used when neither `expires_in` nor the access token's `exp` says.
 const DEFAULT_EXPIRES_IN_SECS: i64 = 3600;
 /// Upper bound on server-supplied lifetimes so date arithmetic can never overflow.
 const MAX_LIFETIME_SECS: i64 = 10 * 365 * 86_400;
@@ -139,7 +139,7 @@ pub struct CodexAuthImport {
 }
 
 /// Read and normalize a Codex CLI `auth.json` (`tokens{id_token, access_token, refresh_token,
-/// account_id}`, `last_refresh`, `OPENAI_API_KEY`; bro `normalizeCodexAuthJson`). The bare
+/// account_id}`, `last_refresh`, `OPENAI_API_KEY`). The bare
 /// `tokens.account_id` wins over the id_token claim. An API-key-only file is refused (pooltime
 /// pools ChatGPT sign-ins). Errors never quote the file's content.
 pub fn codex_auth_json_import(path: &Path) -> anyhow::Result<CodexAuthImport> {
@@ -163,7 +163,7 @@ fn normalize_codex_auth(bytes: &[u8]) -> anyhow::Result<CodexAuthImport> {
         .as_object()
         .ok_or_else(|| anyhow!("auth.json is not a JSON object"))?;
     let tokens = obj.get("tokens").and_then(Value::as_object);
-    // `tokens.<k>`, else a top-level `<k>` (bro accepts both).
+    // `tokens.<k>`, else a top-level `<k>`.
     let field = |k: &str| nonempty(tokens.and_then(|t| t.get(k))).or_else(|| nonempty(obj.get(k)));
     let Some(access_token) = field("access_token") else {
         if nonempty(obj.get("OPENAI_API_KEY")).is_some() {
@@ -236,7 +236,7 @@ impl OpenAiProvider {
 impl TokenEndpoint for OpenAiCfg {
     const LABEL: &'static str = "openai oauth refresh";
 
-    /// The JSON refresh grant (bro `refreshOpenAIToken`, INV §4).
+    /// The JSON refresh grant.
     fn build_request(
         &self,
         _cur: &Credentials,
@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(c.provider, ProviderId::OpenAi);
         assert_eq!(c.access_token, access);
         assert_eq!(c.refresh_token.as_deref(), Some("fake-refresh"));
-        // The bare account id wins over the id_token claim (bro).
+        // The bare account id wins over the id_token claim.
         assert_eq!(c.openai_account_id.as_deref(), Some("acct-bare"));
         assert_eq!(c.plan.as_deref(), Some("pro"));
         // Expiry from the access token's `exp`.

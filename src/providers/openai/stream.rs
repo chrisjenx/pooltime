@@ -1,12 +1,12 @@
-//! The 2xx half of a Codex attempt: Codex SSE in, Anthropic SSE (or a folded message) out
-//! (INV §4 "Stream translation"; bro `streamCodexResponse`). The translation itself is
+//! The 2xx half of a Codex attempt: Codex SSE in, Anthropic SSE (or a folded message) out.
+//! The translation itself is
 //! [`CodexToAnthropic`]; this module owns transport, buffering, keep-alive and recording.
 //!
 //! **Pre-commit** ([`read_prefix`], streaming clients): upstream chunks are translated but the
 //! frames are held until the first content frame (anything but `ping` and `message_start`,
 //! normally the first `content_block_start`), the end of the response, or [`PREFIX_CAP`] bytes
 //! of upstream prefix. Holding `message_start` too means a failure right after
-//! `response.created` still fails over instead of streaming (bro committed on `message_start`).
+//! `response.created` still fails over instead of streaming.
 //! At the cap a `message_start` is forced if none was produced yet (a real `response.created`
 //! echoes the full instructions and tool schemas and can exceed it); the late real one is then
 //! a no-op. Every read is bounded
@@ -126,7 +126,7 @@ impl Reader {
         Ok(events.iter().flat_map(|ev| self.t.on_event(ev)).collect())
     }
 
-    /// Upstream EOF: dispatch a last event that lacked its blank line (bro `parser.end()`).
+    /// Upstream EOF: dispatch a last event that lacked its blank line.
     fn end(&mut self) -> Vec<Bytes> {
         self.eof = true;
         let events = std::mem::take(&mut self.parser)
@@ -272,7 +272,7 @@ fn served(
     rx
 }
 
-/// The response failed before anything reached the client (bro `failedBeforeCommit`).
+/// The response failed before anything reached the client.
 fn settle_unsent(
     p: &OpenAiProvider,
     call: &Call<'_>,

@@ -1,5 +1,5 @@
 //! In-flight reservations, soft per-account concurrency caps and the shared wait budget
-//! (INV §2 "soft concurrency"; port of bro's in-flight reservation logic).
+//! ("soft concurrency").
 //!
 //! A request calls [`Reservations::reserve`] with a *pick closure* that chooses an account
 //! (auth, cooldown, exclusion and scoring are the closure's business). Pick and reserve

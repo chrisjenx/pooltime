@@ -286,7 +286,7 @@
   function sortAccounts(accounts, sort, t) { return accounts.slice().sort(compareAccounts(sort, t)); }
   // ---- end account order ----
 
-  // Not usable for new requests right now (bro's "unavailable").
+  // Not usable for new requests right now.
   function isUnavailable(a) { return ["needs_login", "billing", "access_denied", "rate_limited"].includes(a.status); }
   // The last ground-truth usage poll failed (a dead account's failure is its state already).
   function usageWarning(a) { return !isDead(a) && !!a.usage_check && a.usage_check.ok === false; }

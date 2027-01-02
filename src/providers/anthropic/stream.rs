@@ -1,4 +1,4 @@
-//! Streaming (`"stream": true`) half of the Anthropic attempt (INV §1 "Streaming", spec §16).
+//! Streaming (`"stream": true`) half of the Anthropic attempt.
 //!
 //! **Pre-commit** ([`read_prefix`]): upstream bytes are buffered, not forwarded, until the
 //! stream commits: any SSE event other than `ping` (normally `message_start`), or 64 KiB of
@@ -55,8 +55,7 @@ pub const PREFIX_CAP: usize = 64 * 1024;
 /// Chunks queued towards the client before the pump waits for it.
 const CHANNEL_CAPACITY: usize = 16;
 
-/// Classification of an SSE `error` event (`error.type` / `error.message`, bro
-/// `classifySseError`).
+/// Classification of an SSE `error` event (`error.type` / `error.message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SseErrorKind {
     RateLimit,

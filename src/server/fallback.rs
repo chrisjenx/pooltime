@@ -1,5 +1,4 @@
-//! Provider choice and cross-provider fallback for mapped Claude families (INV §2, §5; port of
-//! bro `pickProvider` / `weightedProviderRanking` and `serveWithCrossProviderFallback`).
+//! Provider choice and cross-provider fallback for mapped Claude families.
 
 use std::future::Future;
 use std::sync::atomic::AtomicUsize;
@@ -13,8 +12,7 @@ use crate::providers::anthropic::{RETRYABLE_TRANSPORT_HEADER, UPSTREAM_REJECTED_
 use crate::providers::ProviderId;
 use crate::routing::{factors, peek, score, Candidate, Factors, Tuning};
 
-/// Statuses that mean "this provider's pool is exhausted or overloaded" (bro
-/// `CROSS_PROVIDER_RETRY_STATUSES`).
+/// Statuses that mean "this provider's pool is exhausted or overloaded".
 pub const CROSS_PROVIDER_RETRY_STATUSES: [u16; 4] = [429, 500, 503, 529];
 
 /// How one provider's serve ended.
@@ -48,7 +46,7 @@ pub struct Served {
 }
 
 impl Served {
-    /// Whether retrying the whole request on the other provider is sensible (bro rule): the
+    /// Whether retrying the whole request on the other provider is sensible: the
     /// response status is 429/500/503/529 (whole-pool exhaustion, overload, or no account) or it
     /// is flagged `x-pool-retryable-transport: 1`. Never for an upstream per-request refusal
     /// (`x-pool-upstream-rejected`).
@@ -139,7 +137,7 @@ fn active_tier<'p, 'a>(cands: &'p [Candidate<'a>]) -> Vec<&'p Candidate<'a>> {
     cands.iter().filter(|c| c.meta.priority == min).collect()
 }
 
-/// Which provider serves a mapped request first (bro `pickProvider`, weighted strategy).
+/// Which provider serves a mapped request first.
 ///
 /// 1. Pools without a usable account drop out; none -> `None`; one -> it.
 /// 2. Sticky: a provider whose live session pin (`pins`) points at an account in its active

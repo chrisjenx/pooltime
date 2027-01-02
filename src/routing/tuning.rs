@@ -1,4 +1,4 @@
-//! Weighted-selection tuning knobs (INV §2).
+//! Weighted-selection tuning knobs.
 
 use anyhow::bail;
 

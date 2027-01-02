@@ -1,6 +1,5 @@
 //! `POST /v1/messages`: route resolution, the per-provider failover loop, the classifier plan
-//! and cross-provider fallback (INV §1 exhaustion, §2, §5; port of bro `handleAnthropic` and
-//! `proxyAnthropicMessages`' account loop).
+//! and cross-provider fallback.
 //!
 //! Flow: request id (set by the router's middleware) -> parse -> resolve route ->
 //! * OpenAI route -> that provider only;
@@ -54,10 +53,10 @@ pub const POOL_ROUTE_HEADER: &str = "x-pool-route";
 #[derive(Debug, Clone)]
 pub struct RequestId(pub String);
 
-/// Exhaustion message when no account exists at all (bro wording, pooltime command).
+/// Exhaustion message when no account exists at all.
 pub const NO_ACCOUNTS_MESSAGE: &str =
     "No Claude accounts configured. Add one with: pooltime accounts add <name>";
-/// Exhaustion message when accounts exist but none could serve (bro wording verbatim).
+/// Exhaustion message when accounts exist but none could serve.
 pub const ALL_UNAVAILABLE_MESSAGE: &str =
     "All Claude accounts are currently unavailable (logged out or rate limited). Check the dashboard.";
 
@@ -153,7 +152,7 @@ pub(super) fn resolve_routes(app: &AppState, model: &str, json: &Value) -> (Rout
     if route.def.provider == ProviderId::OpenAi {
         route.effort = effective_effort(&route.def, None, tier);
     }
-    // A mapping row's effort overrides replace the target route's own map (bro parity).
+    // A mapping row's effort overrides replace the target route's own map.
     let mapped = table.mapped_route(model).map(|mut m| {
         let row = family_of(model).and_then(|f| table.mapping_for(f));
         m.effort = effective_effort(&m.def, row, tier);
@@ -349,7 +348,7 @@ pub(super) struct ProviderEnv<'a> {
     pub(super) now: OffsetDateTime,
 }
 
-/// The provider decision for a mapped request over `accts` (bro `chooseMappedService`):
+/// The provider decision for a mapped request over `accts`:
 /// Anthropic listed first so exact ties keep Claude primary; capacity is a preference, so a
 /// second pass ignores in-flight caps. Pure over its inputs (the cursor is only read).
 pub(super) fn mapped_provider(

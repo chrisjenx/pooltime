@@ -1,4 +1,4 @@
-//! `GET /health` and the startup preflight that uses it to recognise a running pooltime (or bro).
+//! `GET /health` and the startup preflight that uses it to recognise a running pooltime (or the pool it replaced).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use super::AppState;
 use crate::accounts::{AccountStatus, Registry};
 use crate::config::Config;
 
-/// Where bro's pool listens by default.
-pub const BRO_PORT: u16 = 3456;
+/// Where the pool pooltime replaced listens by default.
+pub const OLD_POOL_PORT: u16 = 3456;
 
 /// `{"service":"pooltime","status":"ok","version","accounts","available","pending","pid"}`, or
 /// 503 `{"service":"pooltime","status":"draining"}` once shutdown has begun.
@@ -81,11 +81,11 @@ pub enum StartupError {
     #[error("pooltime is already running on {addr}")]
     AlreadyRunning { addr: SocketAddr },
     #[error(
-        "a bro pool is answering /health on port {port} and imported accounts are enabled: \
-         refusing to serve the same accounts from two pools (token rotation would break one of \
-         them). Stop bro, or pass --i-stopped-bro if you already have"
+        "another account pool is answering /health on port {port} and accounts migrated from it are \
+         enabled: refusing to serve the same accounts from two pools (token rotation would break \
+         one of them). Stop it, or pass --old-pool-stopped if you already have"
     )]
-    BroRunning { port: u16 },
+    OldPoolRunning { port: u16 },
 }
 
 /// What answered `/health` on a port.
@@ -95,12 +95,12 @@ pub enum Probe {
     Free,
     /// A pooltime daemon (healthy or draining).
     Pooltime,
-    /// bro's pool: `status == "ok"` and a numeric `accounts`, without pooltime's `service` field.
-    Bro,
+    /// The pool pooltime replaced: `status == "ok"` and a numeric `accounts`, without pooltime's `service` field.
+    OldPool,
     /// Something answered, but it is not a pool (e.g. a dev server returning HTML).
     Other,
     /// Connected but no usable answer in time. Never read as "free": a slow health check must
-    /// not look like "not running" (INV §7).
+    /// not look like "not running".
     Unresponsive,
 }
 
@@ -110,7 +110,7 @@ impl std::fmt::Display for Probe {
         f.write_str(match self {
             Probe::Free => "nothing listens there",
             Probe::Pooltime => "a pooltime answers there",
-            Probe::Bro => "bro's pool answers there",
+            Probe::OldPool => "another account pool answers there",
             Probe::Other => "another server answers there",
             Probe::Unresponsive => "something listens there but gives no answer",
         })
@@ -166,7 +166,7 @@ pub async fn probe_within(addr: SocketAddr, timeout: Duration) -> Probe {
     if v["service"] == "pooltime" {
         Probe::Pooltime
     } else if v.get("service").is_none() && v["status"] == "ok" && v["accounts"].is_number() {
-        Probe::Bro
+        Probe::OldPool
     } else {
         Probe::Other
     }
@@ -191,34 +191,37 @@ pub async fn preflight(cfg: &Config) -> Result<(), StartupError> {
     let addr = probe_addr(cfg.host, cfg.port);
     match probe(addr).await {
         Probe::Pooltime => Err(StartupError::AlreadyRunning { addr }),
-        Probe::Free | Probe::Bro | Probe::Other | Probe::Unresponsive => Ok(()),
+        Probe::Free | Probe::OldPool | Probe::Other | Probe::Unresponsive => Ok(()),
     }
 }
 
-/// Shadow-run guard (spec §16): refuse to serve imported accounts while a bro pool answers
-/// `/health` on `bro_port`, unless the operator confirmed bro is stopped (`--i-stopped-bro`).
-pub async fn check_bro_shadow(
+/// Refuse to serve accounts migrated from another pool while that pool still answers `/health` on
+/// `old_port` (two pools refreshing one sign-in log each other out), unless the operator confirmed
+/// it is stopped (`--old-pool-stopped`).
+pub async fn check_old_pool(
     registry: &Registry,
-    bro_port: u16,
-    i_stopped_bro: bool,
+    old_port: u16,
+    old_pool_stopped: bool,
 ) -> Result<(), StartupError> {
-    check_bro_shadow_within(registry, bro_port, i_stopped_bro, PROBE_TIMEOUT).await
+    check_old_pool_within(registry, old_port, old_pool_stopped, PROBE_TIMEOUT).await
 }
 
-/// [`check_bro_shadow`] with an explicit probe timeout (tests shorten it).
-pub async fn check_bro_shadow_within(
+/// [`check_old_pool`] with an explicit probe timeout (tests shorten it).
+pub async fn check_old_pool_within(
     registry: &Registry,
-    bro_port: u16,
-    i_stopped_bro: bool,
+    old_port: u16,
+    old_pool_stopped: bool,
     timeout: Duration,
 ) -> Result<(), StartupError> {
-    if i_stopped_bro || !registry.list().iter().any(|m| m.imported) {
+    if old_pool_stopped || !registry.list().iter().any(|m| m.imported) {
         return Ok(());
     }
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bro_port);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), old_port);
     match probe_within(addr, timeout).await {
-        // An unresponsive listener may be an overloaded bro: err on the side of refusing.
-        Probe::Bro | Probe::Unresponsive => Err(StartupError::BroRunning { port: bro_port }),
+        // An unresponsive listener may be an overloaded pool: err on the side of refusing.
+        Probe::OldPool | Probe::Unresponsive => {
+            Err(StartupError::OldPoolRunning { port: old_port })
+        }
         Probe::Free | Probe::Pooltime | Probe::Other => Ok(()),
     }
 }

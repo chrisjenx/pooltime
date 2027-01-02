@@ -1,4 +1,4 @@
-//! Anthropic `/v1/messages` attempt: request shaping and the INV §1 response classification.
+//! Anthropic `/v1/messages` attempt: request shaping and the response classification.
 
 use crate::support;
 
@@ -499,8 +499,8 @@ async fn unauthorized_forces_refresh_then_retries_once() {
     assert_eq!(fake.requests_to(TOKEN).len(), 1);
     let st = pool.state.state(&pool.meta.id, OffsetDateTime::now_utc());
     assert_eq!(st.last_error.unwrap().reason, FailReason::Status(401));
-    // bro parity (INV §1): the persistent 401 changes no status; the account stays ready
-    // (an `erroring` state comes later, spec §16; open item in docs/parity.md §10.3).
+    // The persistent 401 changes no status; the account stays ready (an `erroring` state comes
+    // later, spec §16).
     assert_eq!(
         pool.state
             .status(&pool.meta.id, true, OffsetDateTime::now_utc()),
@@ -591,7 +591,7 @@ async fn unauthorized_with_already_rotated_token_resends_without_refresh() {
 
 #[tokio::test]
 async fn rate_limit_wording_on_non_429_is_quota() {
-    // bro: for a non-429 status, rate-limit wording in "{type}\n{message}" means quota, checked
+    // For a non-429 status, rate-limit wording in "{type}\n{message}" means quota, checked
     // before the overload (529/500/503) and 403 rules.
     let cases = [
         Reply::error(403, "rate_limit_error", "Forbidden"),
@@ -1798,7 +1798,7 @@ mod inference {
     }
 
     #[tokio::test]
-    async fn exhaustion_messages_match_bro() {
+    async fn exhaustion_messages() {
         // 1. No account at all.
         let fake = FakeAnthropic::start().await;
         let pool = Pool::new().without_default_account();
@@ -3043,7 +3043,7 @@ mod inference {
     #[tokio::test]
     async fn quota_wording_on_400_does_not_hop() {
         // Classified as quota (bench + failover within Anthropic), but the surfaced status is
-        // 400, which is not in bro's cross-provider set: no hop.
+        // 400, which is not in the cross-provider set: no hop.
         let fake = FakeAnthropic::start().await;
         fake.script(
             MESSAGES,

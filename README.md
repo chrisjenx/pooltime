@@ -17,7 +17,7 @@ on every machine in one place.**
 - **Plugins** (preview). Integrations as plugins in any language. Built in: **Claude Jobs**, which
   sends you a Slack DM when a session waits on you and lets you answer from Slack.
 
-It runs on macOS and Linux, and replaces the pool in bro-cli.
+It runs on macOS and Linux.
 
 ![pooltime dashboard](docs/img/dashboard-overview.png)
 
@@ -33,8 +33,8 @@ brew install chrisjenx/tap/pooltime
 pooltime setup
 ```
 
-The wizard is safe to re-run. It imports from bro-cli if it finds it (or signs in your first Claude
-account), installs the background service, connects the Claude Code profiles you pick, runs
+The wizard is safe to re-run. It signs in your first Claude
+account, installs the background service, connects the Claude Code profiles you pick, runs
 `pooltime doctor` and prints the dashboard URL. Then just run `claude`.
 
 Add more accounts any time:
@@ -125,7 +125,6 @@ pooltime update                       # latest release, service moved onto it wi
 | [Remote access](docs/remote-access.md) | Tailscale or a reverse proxy (Traefik, Caddy, nginx); what is safe to expose |
 | [Plugins](docs/plugins.md) | preview: integrations as plugins (any language, JSON-RPC over stdio); the built-in [Claude Jobs](docs/plugins-slack.md) Slack plugin |
 | [Retention](docs/retention.md) | what is kept on disk and for how long |
-| [Migrating from bro](docs/migrating-from-bro.md) | import and cutover |
 | [Architecture](docs/architecture.md) · [Adding a provider](docs/adding-a-provider.md) · [AGENTS.md](AGENTS.md) | for contributors |
 | [llms.txt](llms.txt) | non-interactive setup for agents |
 

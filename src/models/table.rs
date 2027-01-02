@@ -68,24 +68,13 @@ impl ModelTable {
         p.home.join(FILE_NAME)
     }
 
-    /// Parse `models.toml` text. Lenient like bro: unparseable text yields the defaults
+    /// Parse `models.toml` text. Lenient: unparseable text yields the defaults
     /// (with a warning), malformed rows/fields are skipped or sanitised.
     pub fn from_toml_str(s: &str) -> Self {
         match toml::from_str::<Value>(s) {
             Ok(v) => Self::from_value(Some(&v)),
             Err(e) => {
                 tracing::warn!(error = %e, "models.toml failed to parse; using default model table");
-                Self::defaults()
-            }
-        }
-    }
-
-    /// Import a bro `models.json` (`upstreamModel`, `mappingEnabled`, ... camelCase keys).
-    pub fn from_bro_json(s: &str) -> Self {
-        match serde_json::from_str::<Value>(s) {
-            Ok(v) => Self::from_value(Some(&v)),
-            Err(e) => {
-                tracing::warn!(error = %e, "models.json failed to parse; using default model table");
                 Self::defaults()
             }
         }
@@ -149,7 +138,7 @@ impl ModelTable {
 
     /// The OpenAI route a Claude model id is mapped to, or `None` when mapping is off,
     /// the id has no family, the family's row is missing/inert, or the target is not an
-    /// OpenAI route. The route's `def.id` is the caller's id (like bro); the effort
+    /// OpenAI route. The route's `def.id` is the caller's id; the effort
     /// overrides are on [`Self::mapping_for`].
     pub fn mapped_route(&self, model_id: &str) -> Option<Route> {
         let row = self.mapping_for(family_of(model_id)?)?;

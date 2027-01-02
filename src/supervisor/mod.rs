@@ -178,7 +178,7 @@ pub async fn run(paths: Paths, flags: ServeFlags) -> anyhow::Result<i32> {
     let launcher = ProcessLauncher {
         exe,
         listen_fd: listener.as_ref().map_or(-1, |l| l.as_raw_fd()),
-        i_stopped_bro: flags.i_stopped_bro,
+        old_pool_stopped: flags.old_pool_stopped,
     };
     let mut sup = Supervisor::new(paths.clone(), launcher);
     sup.state.binary = Some(binary);
@@ -1080,7 +1080,7 @@ pub(crate) fn inherit(fd: RawFd) -> std::io::Result<()> {
 struct ProcessLauncher {
     exe: PathBuf,
     listen_fd: RawFd,
-    i_stopped_bro: bool,
+    old_pool_stopped: bool,
 }
 
 impl Launcher for ProcessLauncher {
@@ -1105,7 +1105,8 @@ impl Launcher for ProcessLauncher {
             .arg(listen_fd.to_string())
             .arg("--control-fd")
             .arg(control_fd.to_string());
-        if self.i_stopped_bro {
+        if self.old_pool_stopped {
+            // The old spelling: a worker of an earlier version (a rollback) knows only this one.
             cmd.arg("--i-stopped-bro");
         }
         cmd.stdin(Stdio::null()).kill_on_drop(false);

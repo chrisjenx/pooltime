@@ -1,16 +1,7 @@
-//! `GET /v1/models` (INV §5): live Anthropic catalog merged with the model table, plus the
+//! `GET /v1/models`: live Anthropic catalog merged with the model table, plus the
 //! provider-level live fetch (token choice, cache, single-flight, stale-on-failure).
 //!
-//! Ported from bro `pool/src/upstream/models-list.test.ts`:
-//! - lists the live catalog with an account's OAuth token       -> `models_merge_order_and_owners`
-//! - serves the last good list when upstream fails              -> `stale_cache_preferred_on_failure`
-//! - concurrent cold-cache requests share one upstream call     -> `single_flight_under_concurrency`
-//! - nothing cached + upstream down -> table only               -> `table_only_when_nothing_cached_and_upstream_down`
-//! - configured Codex id replaces a colliding live id           -> `configured_openai_id_replaces_colliding_live_id`
-//!
-//! New in pooltime: `skips_needs_login_accounts_for_token` (INV §10.8),
-//! `falls_through_to_next_account_when_one_is_rejected`, `cache_serves_within_ttl`.
-//! (`buildModelListing` unit cases live in `src/server/models_route.rs`.)
+//! The model listing unit cases live in `src/server/models_route.rs`.
 
 use crate::support;
 
@@ -86,7 +77,7 @@ async fn models_merge_order_and_owners() {
         .boot(Boot::default().provider(Arc::new(provider(&pool, &fake, None))))
         .await;
 
-    // Unauthenticated (bro parity): no proxy key configured here, none sent.
+    // Unauthenticated: no proxy key configured here, none sent.
     let resp = http_get(booted.addr, MODELS, &[]).await;
     assert_eq!(resp.status, 200, "{}", resp.text());
     let list = resp.json();
@@ -115,7 +106,7 @@ async fn models_merge_order_and_owners() {
             "gpt-5.4-mini",
         ]
     );
-    // Envelope: Anthropic list fields plus bro's `object: "list"`.
+    // Envelope: Anthropic list fields plus `object: "list"`.
     assert_eq!(list["object"], "list");
     assert_eq!(list["has_more"], false);
     assert_eq!(list["first_id"], "claude-fable-5-1");

@@ -225,8 +225,8 @@ impl Default for Timeouts {
     }
 }
 
-/// Account selection tuning. Defaults mirror bro's `DEFAULT_TUNING_EXP`
-/// (`fiveHourExp` 1, `headroomTaperStart` 0.20) and `routingMinHeadroom` 0.1.
+/// Account selection tuning. Defaults: `five_hour_exp` 1,
+/// `headroom_taper_start` 0.20 and `routing_min_headroom` 0.1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutingCfg {
@@ -239,7 +239,7 @@ pub struct RoutingCfg {
     /// 0 = unlimited.
     pub anthropic_max_inflight: u32,
     pub codex_max_inflight: u32,
-    /// Where Claude Code's auto-mode safety classifier is served (bro `CLASSIFIER_ROUTE`):
+    /// Where Claude Code's auto-mode safety classifier is served:
     /// `anthropic` (default) starts it on Claude accounts even when its family is mapped;
     /// `default` routes it like any other request.
     pub classifier_route: ClassifierRoute,
@@ -365,7 +365,7 @@ pub struct OpenAiCfg {
     /// Browser sign-in (Codex CLI `build_authorize_url`).
     pub authorize_url: String,
     pub client_id: String,
-    /// Scope of the JSON refresh grant (INV §4).
+    /// Scope of the JSON refresh grant.
     pub scope: String,
     /// Scope requested at sign-in (Codex CLI, incl. the connector scopes).
     pub login_scope: String,

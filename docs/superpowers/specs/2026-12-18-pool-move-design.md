@@ -247,5 +247,5 @@ read it (ignoring the history and the transfer mark).
    fails.
 7. **Later**: a headless pool service on macOS; the remote pool syncing pins to remote-pointed
    profiles (today: re-run `connect --remote`); per-machine keys without a re-join; a `serve`
-   start-up guard that refuses accounts another live pool also holds (the bro-era
-   `--i-stopped-bro` check is the model).
+   start-up guard that refuses accounts another live pool also holds (the
+   `--old-pool-stopped` check is the model).

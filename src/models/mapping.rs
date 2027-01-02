@@ -72,7 +72,7 @@ pub(crate) fn openai_target<'a>(rows: &'a [RouteDef], to: &str) -> Option<&'a Ro
     find_row(rows, to).filter(|r| r.provider == ProviderId::OpenAi)
 }
 
-/// Load-time cleanup: drop effort values the target cannot accept (bro warns and ignores).
+/// Load-time cleanup: drop effort values the target cannot accept (with a warning).
 pub(crate) fn drop_unsupported_efforts(rows: &[RouteDef], m: &mut Mapping) {
     let Some(target) = openai_target(rows, &m.to) else {
         return;
@@ -95,7 +95,7 @@ pub(crate) fn drop_unsupported_efforts(rows: &[RouteDef], m: &mut Mapping) {
     }
 }
 
-/// Strict validation for an API edit (bro `validateMapping`). Effort is checked
+/// Strict validation for an API edit. Effort is checked
 /// (sorted, so the first error is deterministic) against the target's supported efforts.
 pub(crate) fn validate(rows: &[RouteDef], m: &Mapping) -> Result<(), MappingError> {
     if !MODEL_FAMILIES.contains(&m.from.as_str()) {

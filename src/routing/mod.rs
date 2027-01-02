@@ -1,4 +1,4 @@
-//! Weighted account selection (INV §2; port of bro `AccountManager.pickByWeighted`).
+//! Weighted account selection.
 //!
 //! The caller filters accounts with [`usable`], builds a [`Candidate`] per survivor (with
 //! its snapshot and live-session count) and asks [`choose`] for the winner. `choose` is
@@ -178,7 +178,7 @@ pub fn rank<'a>(
 /// Pick the account for a fresh placement. Only the lowest-priority-number tier among
 /// `cands` competes; within it the highest [`score()`] among *viable* accounts (5h headroom
 /// at least `min_headroom`) wins, falling back to all of the tier when none is viable. Exact
-/// score ties are broken round-robin via `cursor` (advanced only on ties, like bro).
+/// score ties are broken round-robin via `cursor` (advanced only on ties).
 /// `now` drives `weight_override` expiry and which 7d resets are still in the future;
 /// `family` adds that family's model-scoped windows to the binding windows. The decision is
 /// [`rank`]'s; this adds only the tie-break.

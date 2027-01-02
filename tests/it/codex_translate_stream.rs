@@ -1,8 +1,6 @@
 //! Codex Responses SSE -> Anthropic Messages SSE translation + context carry (Task 37).
 //!
-//! Ported from bro `pool/src/upstream/codex-translate.test.ts` (`CodexToAnthropicStream`) and
-//! the translator-level parts of `openai-codex.test.ts`. Name mapping (bro test -> Rust test)
-//! is listed in the Task 37 report. Pure state machine: no network, no IO.
+//! Pure state machine: no network, no IO.
 
 use bytes::Bytes;
 use pooltime::accounts::TokenUsage;
@@ -94,7 +92,7 @@ fn feed(s: &mut CodexToAnthropic, events: &[SseEvent]) -> Vec<Bytes> {
     events.iter().flat_map(|e| s.on_event(e)).collect()
 }
 
-/// bro's default success fixture: one text block `Hi`, usage 3 in / 1 out.
+/// The default success fixture: one text block `Hi`, usage 3 in / 1 out.
 fn ok_events() -> Vec<SseEvent> {
     vec![
         created("r1"),
@@ -111,7 +109,7 @@ fn opening_input(frames: &[Bytes]) -> Value {
     data["message"]["usage"].clone()
 }
 
-// ---- codex-translate.test.ts: CodexToAnthropicStream --------------------------
+// ---- CodexToAnthropicStream --------------------------
 
 #[test]
 fn premature_eof_is_an_error_whether_or_not_message_start_was_emitted() {
@@ -657,7 +655,7 @@ fn stream_ending_mid_args_finish_emits_the_error_and_no_clean_close() {
             args_delta(r#"{"path":"a","content":"trun"#),
         ],
     );
-    // Malformed args (closed by finish) outrank the missing terminal, like bro.
+    // Malformed args (closed by finish) outrank the missing terminal.
     assert_eq!(s.finish().unwrap_err(), StreamError::MalformedToolArgs);
 }
 
@@ -684,7 +682,7 @@ fn args_truncated_by_max_output_tokens_fold_to_empty_with_stop_reason_max_tokens
 
 #[test]
 fn args_still_open_at_a_token_cap_terminal_are_not_an_error() {
-    // Hardening over bro: the block was never closed by output_item.done before the cap.
+    // The block was never closed by output_item.done before the cap.
     let mut s = CodexToAnthropic::new("gpt", None);
     feed(
         &mut s,
@@ -780,7 +778,7 @@ fn mid_stream_error_is_terminal_no_message_delta_or_message_stop_follow_it() {
     assert_eq!(err.error_type(), "boom");
 }
 
-// ---- additional stream-side rules (INV §4) ------------------------------------
+// ---- additional stream-side rules ------------------------------------
 
 #[test]
 fn upstream_error_without_code_falls_back_to_type_then_api_error() {
@@ -819,7 +817,7 @@ fn upstream_error_message_is_capped_and_kept_out_of_display() {
 
 #[test]
 fn eof_after_terminal_without_message_start_is_an_error() {
-    // bro openai-codex.test.ts: "a terminal event without response.created fails over".
+    // A terminal event without `response.created` fails over.
     let mut s = CodexToAnthropic::new("gpt", None);
     s.on_event(&completed(json!({"input_tokens": 1, "output_tokens": 1})));
     assert!(s.is_terminal());
@@ -961,7 +959,7 @@ fn signature_round_trips_into_the_next_codex_request() {
     );
 }
 
-// ---- openai-codex.test.ts: context carry --------------------------------------
+// ---- context carry --------------------------------------
 
 /// One streaming turn through the carry, the way Task 38 drives it: seed, translate, and
 /// record only on a clean finish.

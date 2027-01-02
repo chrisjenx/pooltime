@@ -47,7 +47,7 @@ fn discover_excludes_pool_dirs() {
     mkprofile(home.path(), ".claude");
     mkprofile(home.path(), ".claude-work");
     mkprofile(home.path(), ".claude-personal");
-    mkprofile(home.path(), ".claude-max-pool"); // bro's pool dir: excluded
+    mkprofile(home.path(), ".claude-max-pool"); // the replaced tool's pool dir: excluded
     mkprofile(home.path(), ".other"); // not a claude dir
     fs::create_dir_all(home.path().join(".claude-nosettings")).unwrap(); // no settings.json
     fs::write(home.path().join(".claude-file"), "x").unwrap(); // not a dir

@@ -120,7 +120,7 @@ impl OpenAiProvider {
 
     /// `wham/usage` polling: on/off, the minimum time between two polls of one account, and the
     /// per-request bound (floored at 250 ms). The daemon passes the shared `[anthropic]`
-    /// `usage_refresh` / `usage_ttl` / `usage_fetch_timeout` knobs (bro shares them too).
+    /// `usage_refresh` / `usage_ttl` / `usage_fetch_timeout` knobs.
     pub fn with_usage_timing(mut self, enabled: bool, ttl: Duration, timeout: Duration) -> Self {
         self.usage_refresh = enabled;
         self.usage_ttl = ttl;

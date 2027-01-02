@@ -1,35 +1,4 @@
-//! Weighted selection (INV §2), ported from bro `pool/src/accounts/manager.test.ts`.
-//!
-//! Ported from `describe("weighted strategy")`:
-//! - urgency dominates ... (soonest 7d reset wins)            -> `earliest_7d_reset_gets_highest_share`
-//! - load flips the winner                                     -> `load_flips_the_winner`
-//! - expiry order beats weekly headroom                        -> `expiry_order_beats_weekly_headroom`
-//! - manual weight biases selection                            -> `manual_weight_biases_selection`
-//! - 5h headroom collapse drops below later-expiring           -> `five_hour_headroom_collapse_drops_below_later_expiring`
-//! - below routingMinHeadroom falls to a fallback pool         -> `no_viable_falls_back_best_effort`
-//! - priority tiers still gate hard                            -> `only_lowest_priority_tier_used`
-//! - weekly-spent with unknown reset ranks last                -> `weekly_spent_unknown_reset_ranks_last`
-//!
-//! Ported from `describe("routing tuning")`:
-//! - expiry ordering: unknown first, known next, spent last    -> `unknown_data_probed_first`
-//!
-//! Ported from `describe("expiry-share regression")`:
-//! - eleven live sessions allocate 5/3/2/1                     -> `eleven_live_sessions_allocate_5_3_2_1`
-//! - healthy 5h quota is neutral; only scarcity tapers         -> `low_5h_headroom_tapers_score`
-//! - Fable weekly {0.92, 0.999, 1} only excludes true exhaustion -> `fable_weekly_only_excludes_true_exhaustion`
-//! - repeated tie preview / round robin (a, b tied)            -> `ties_round_robin`
-//!
-//! Ported from `describe("expiry shares edge cases")`:
-//! - later ranks halve; equal resets share rank; weights multiply -> `later_ranks_halve_equal_resets_share_rank`
-//! - weekly-only Codex near exhaustion neutral; allowed kept   -> `weekly_only_allowed_window_stays_neutral`
-//! - expired / other-family windows neutral, own family binds  -> `expired_and_model_scoped_windows_are_neutral`
-//!   (+ `family_scoped_5h_gate_binds_only_the_requested_family`)
-//!
-//! New in pooltime:
-//! - `timed_weight_override_applies_until_expiry`, `usable_*`, `choose_*`, `tuning_*`.
-//!
-//! Not ported (not part of `choose`): provider-level ranking, session pins, in-flight caps,
-//! the routing preview/`routingSnapshot` shape, and tuning.json persistence.
+//! Weighted selection, usability and tuning.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -359,7 +328,7 @@ fn expired_and_model_scoped_windows_are_neutral() {
     assert_eq!(expiry_rank(Some(&s), None, NOW), ExpiryRank::Unknown);
 }
 
-/// bro: `expiry-share regression` / "Fable weekly {0.92, 0.999, 1} only excludes true
+/// Expiry shares: "Fable weekly {0.92, 0.999, 1} only excludes true
 /// exhaustion".
 #[test]
 fn fable_weekly_only_excludes_true_exhaustion() {

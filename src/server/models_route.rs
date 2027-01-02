@@ -1,6 +1,6 @@
-//! `GET /v1/models` (INV §5): the live Anthropic catalog merged with the model table.
+//! `GET /v1/models`: the live Anthropic catalog merged with the model table.
 //!
-//! Unauthenticated, like bro's (the listing carries no account data). Order: live Claude rows,
+//! Unauthenticated (the listing carries no account data). Order: live Claude rows,
 //! then the table's Claude rows not listed live (aliases and user-added ids; the bundled full
 //! Claude ids stay hidden), then the table's OpenAI rows with private `context_window` /
 //! `max_context_window`. A configured OpenAI id replaces any live row with the same id, because
@@ -38,7 +38,7 @@ pub async fn models(State(app): State<Arc<AppState>>) -> Json<Value> {
     Json(envelope(data))
 }
 
-/// Anthropic list shape (`data`, `has_more`, `first_id`, `last_id`) plus bro's `object: "list"`.
+/// Anthropic list shape (`data`, `has_more`, `first_id`, `last_id`) plus `object: "list"`.
 fn envelope(data: Vec<Value>) -> Value {
     let id_at = |m: Option<&Value>| m.map_or(Value::Null, |m| m["id"].clone());
     json!({
@@ -50,7 +50,7 @@ fn envelope(data: Vec<Value>) -> Value {
     })
 }
 
-/// The merged rows (bro `buildModelListing`). `live` is `None` when no live list is available;
+/// The merged rows. `live` is `None` when no live list is available;
 /// `rows` are the table's listable rows ([`ModelTable::rows_for_listing`]).
 pub fn build_listing(live: Option<&[Value]>, rows: &[&RouteDef]) -> Vec<Value> {
     let live = live.unwrap_or_default();
@@ -122,7 +122,7 @@ fn table_row(route: &RouteDef, id: String) -> Value {
 
 #[cfg(test)]
 mod tests {
-    //! Ported from bro `models-list.test.ts` (`buildModelListing` and selector cases).
+    //! Model listing and selector cases.
     use super::*;
 
     fn route(id: &str, provider: ProviderId, ctx: Option<u32>, max: Option<u32>) -> RouteDef {

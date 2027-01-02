@@ -1,4 +1,4 @@
-//! Sticky sessions (INV §2): a client session (`metadata.user_id`) stays on the account
+//! Sticky sessions: a client session (`metadata.user_id`) stays on the account
 //! that served it, because switching accounts re-pays the prompt cache.
 //!
 //! Keys are `hash_session("<provider>:<user_id>")`, so the raw user id is never held or
@@ -144,7 +144,7 @@ impl Sessions {
         });
     }
 
-    /// Live (not idle-expired) pins on `account`, across providers (bro `activeCount`): the
+    /// Live (not idle-expired) pins on `account`, across providers: the
     /// load term of the weighted score.
     pub fn active_count(&self, account: &AccountId, now: OffsetDateTime) -> u32 {
         let n = self

@@ -1,7 +1,7 @@
 //! Per-profile snapshot of the user's pre-pooltime `env` values, at
 //! `<run>/profiles/<profile-id>.json`: `{managed, prior: {KEY: value|null},
-//! statusline_prior}`. Shaped like bro's `pool-settings*.json` so a snapshot bro
-//! wrote still round-trips; unknown top-level fields are preserved on rewrite.
+//! statusline_prior}`. Shaped like the replaced tool's `pool-settings*.json`, so a snapshot migrated
+//! from it still round-trips; unknown top-level fields are preserved on rewrite.
 
 use std::fs::{self, DirBuilder};
 use std::io;
