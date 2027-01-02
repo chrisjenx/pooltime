@@ -5357,7 +5357,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
     deletion: the other machines get it in its new place, then drop the old one, however many moved.
   - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
     a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
-    is confirmed.
+    is confirmed. A memory folder's `MEMORY.md` that was written anew meanwhile, or in the new place of
+    a clone that moved, doesn't replace the fleet's: its lines are added below the fleet's.
   - `settings.json`, a repo's settings or the MCP servers losing most of their keys (settings with
     4 or more, servers with 2 or more) is held back the same way.
   - A change that fails to apply 3 times is skipped until it changes again.
