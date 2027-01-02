@@ -692,7 +692,7 @@ const RETRY_MIN: Duration = Duration::from_secs(60);
 const RETRY_MAX: Duration = Duration::from_secs(900);
 
 /// Per device: one push per session and event each `min_interval`, and at most [`GLOBAL_CAP`] in
-/// any [`GLOBAL_WINDOW`]. Flags and news each keep an interval of their own, which delays them.
+/// any [`GLOBAL_WINDOW`]. Questions, flags and news each wait out their interval.
 pub struct Limiter {
     min_interval: Duration,
     last: HashMap<(String, String, PushEvent), Instant>,
@@ -700,8 +700,8 @@ pub struct Limiter {
     flags: HashMap<(String, String), Instant>,
     /// The last push that told a device of a session's news.
     news: HashMap<(String, String), Instant>,
-    /// (device, session) whose flag's push failed: when it may be tried again, and the wait that
-    /// made.
+    /// (device, session) whose question's or flag's push failed: when it may be tried again,
+    /// and the wait that made.
     retries: HashMap<(String, String), (Instant, Duration)>,
     recent: HashMap<String, VecDeque<Instant>>,
 }
@@ -744,6 +744,22 @@ impl Limiter {
         true
     }
 
+    /// Whether `device` was told of a question of `session` less than `min_interval` ago: a held
+    /// one waits until that has passed.
+    pub fn question_waits(&self, device: &str, session: &str, now: Instant) -> bool {
+        let key = (device.to_owned(), session.to_owned(), PushEvent::NeedsInput);
+        self.last
+            .get(&key)
+            .is_some_and(|t| now.saturating_duration_since(*t) < self.min_interval)
+    }
+
+    /// `device` was told of a question of `session`.
+    pub fn question_sent(&mut self, device: &str, session: &str, now: Instant) {
+        let key = (device.to_owned(), session.to_owned(), PushEvent::NeedsInput);
+        self.last.insert(key, now);
+        self.prune(now);
+    }
+
     /// Whether `device` was told of a flag of `session` less than `min_interval` ago: the next
     /// one waits until that has passed.
     pub fn flag_waits(&self, device: &str, session: &str, now: Instant) -> bool {
@@ -777,15 +793,16 @@ impl Limiter {
             .insert((device.to_owned(), session.to_owned()), now);
     }
 
-    /// Whether a push of `session`'s flag failed to reach `device` too short ago to try again.
+    /// Whether a push of `session`'s question or flag failed to reach `device` too short ago
+    /// to try again.
     pub fn retry_waits(&self, device: &str, session: &str, now: Instant) -> bool {
         self.retries
             .get(&(device.to_owned(), session.to_owned()))
             .is_some_and(|(at, _)| now < *at)
     }
 
-    /// A push of `session`'s flag failed to reach `device`: the wait until the next try doubles
-    /// with each failure, until some push reaches the device ([`Limiter::reached`]).
+    /// A push of `session`'s question or flag failed to reach `device`: the wait until the next
+    /// try doubles with each failure, until some push reaches the device ([`Limiter::reached`]).
     pub fn flag_failed(&mut self, device: &str, session: &str, now: Instant) {
         // Flags not tried again for long were settled.
         self.retries

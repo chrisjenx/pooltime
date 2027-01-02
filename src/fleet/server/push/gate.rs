@@ -188,6 +188,34 @@ impl Held {
         None
     }
 
+    /// Hold `t`, which was sent at once and reached only the devices `reached`, for the others.
+    /// With a flag that waited already it is one push, which those are owed too.
+    pub fn held_back(&mut self, t: Transition, reached: &[String], now: Instant) {
+        let (id, what) = (t.session_id.clone(), t.what.clone());
+        if self.hold(t, now).is_some() {
+            return; // full: lost
+        }
+        let alone = |i: &&mut Item| i.transition.what == what;
+        if let Some(i) = self.items.get_mut(&id).filter(alone) {
+            i.reached.extend(reached.iter().cloned());
+        }
+    }
+
+    /// Session `session` asks anew: a held question is an old one. A flag with it stays.
+    pub fn superseded(&mut self, session: &str) {
+        let Some(i) = self.items.get_mut(session) else {
+            return;
+        };
+        if !i.transition.asks {
+            return;
+        }
+        if i.transition.what.is_some() {
+            i.transition.asks = false;
+        } else {
+            self.items.remove(session);
+        }
+    }
+
     /// Hold the move push `n` (it has a session), or give it back when the store is full.
     pub fn hold_move(&mut self, n: Notice, now: Instant) -> Option<Notice> {
         let Some(id) = n.session.clone() else {
@@ -440,11 +468,14 @@ impl Held {
         }
     }
 
-    /// Reminder `t` reached device `token`: a held push that tells of the same flag and nothing
-    /// else need not go there any more.
+    /// Reminder `t` reached device `token`: a held push that tells of the same flag or question
+    /// and nothing else need not go there any more.
     pub fn reminded(&mut self, t: &Transition, token: &str) {
         if let Some(i) = self.items.get_mut(&t.session_id) {
-            if i.transition.flag_alone() && i.transition.what == t.what {
+            let held = &i.transition;
+            let flag = held.flag_alone() && held.what == t.what;
+            let question = held.asks && held.what.is_none() && t.tells_of_question();
+            if flag || question {
                 i.reached.insert(token.to_owned());
             }
         }
