@@ -8,6 +8,7 @@ use anyhow::bail;
 use super::{clone, share, sync, trust};
 use crate::fleet::claude::{pr_status, scan};
 use crate::fleet::proto::SetupFound;
+use crate::fsutil::Busy;
 
 /// Look at `dir` (none: the repository isn't here), at what the profile in folder `profile` has, and with
 /// `gh` at whether GitHub shows `project`. Changes nothing. Blocking.
@@ -53,7 +54,8 @@ pub(super) fn trust(
     if is != folder {
         bail!("the repository is in {is} now, and you were asked about {folder}: look again");
     }
-    trust::grant(&trust::claude_json(profile, home), state, id, &[root])?;
+    let file = trust::claude_json(profile, home);
+    trust::grant(&file, state, id, &[root], Busy::WRITE)?;
     Ok(())
 }
 

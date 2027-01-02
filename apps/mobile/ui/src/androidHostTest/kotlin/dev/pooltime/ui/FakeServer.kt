@@ -95,6 +95,9 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
         lists[id] = JsonObject(l + ("rev" to JsonPrimitive((lists[id]?.let(::rev) ?: 0) + 1)))
     }
 
+    /** What a peek of a session answers, whole (`types::Peek`); else its [lastSaid]. */
+    val peeks = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     /** What sessions said last. */
     val lastSaid = java.util.concurrent.ConcurrentHashMap<String, LastMessage>()
 
@@ -203,8 +206,9 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 respond(text, status, json)
             }
             path.endsWith("/peek") -> {
-                val last = lastSaid[path.split('/').let { it[it.size - 2] }]?.let { FleetJson.encodeToString(LastMessage.serializer(), it) }
-                respond("""{"machine":"mini-1","result":{"ok":true,"peek":{"last":$last}}}""", HttpStatusCode.OK, json)
+                val id = path.split('/').let { it[it.size - 2] }
+                val last = lastSaid[id]?.let { FleetJson.encodeToString(LastMessage.serializer(), it) }
+                respond("""{"machine":"mini-1","result":{"ok":true,"peek":${peeks[id] ?: """{"last":$last}"""}}}""", HttpStatusCode.OK, json)
             }
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text

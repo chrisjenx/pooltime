@@ -31,6 +31,7 @@ use crate::fleet::route::{Http, Req};
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
 use crate::fleet::tunnel::discover::PortWatch;
+use crate::fsutil::Busy;
 
 const POLL_WAIT_SECS: u64 = 25;
 /// The answer to a command an older server sends for `fleet_fetch` or `fleet_show_app`.
@@ -612,16 +613,22 @@ pub async fn run_launched(
         )
         .following(relay_listening.clone()),
     ));
+    let repoint_again = Arc::new(Notify::new());
+    let repoint_task = keep_tools_pointed(
+        repoint_again.clone(),
+        relay_listening.clone(),
+        Arc::new(repointer(&cfg, &profiles, &home, Busy::LATER)),
+    );
     let relay_task = run_relay(
         relay,
         cfg.inference.port,
         relay_listening.clone(),
         {
-            let (s, listening) = (relay_switch.clone(), relay_listening.clone());
-            let repoint = repointer(&cfg, &profiles, &home);
+            let s = relay_switch.clone();
+            let again = repoint_again.clone();
             move || {
                 apply_relay(&s, None);
-                repoint(listening.get() == Some(true));
+                again.notify_one();
             }
         },
         RELAY_START_GRACE,
@@ -642,7 +649,8 @@ pub async fn run_launched(
         // An older pooltime knows nothing of the inference relay: before the agent restarts onto
         // one (a fleet pinned to an older version), profiles go back to the pool's own URL, and the
         // sessions' tools to the server's.
-        let repoint = repointer(&cfg, &profiles, &home);
+        // Nobody does it later, so it waits, and writes in any case.
+        let repoint = repointer(&cfg, &profiles, &home, Busy::WRITE);
         let (cfg, dirs, home) = (
             cfg.clone(),
             profiles
@@ -653,7 +661,9 @@ pub async fn run_launched(
             pooltime_home.clone(),
         );
         updates.on_downgrade(move || {
-            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
+            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false)
+                .waiting()
+                .apply(None);
             repoint(false);
         });
     }
@@ -714,6 +724,7 @@ pub async fn run_launched(
         _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone()), &resumer) => {}
         () = resumer.drive(&profiles) => {}
         _ = relay_task => {}
+        () = repoint_task => {}
         () = count_prompts(&link, counted) => {}
         () = profiles.words().run(&link, &state) => {}
         // By the server's name: where it can be reached directly.
@@ -786,8 +797,13 @@ const RELAY_START_GRACE: Duration = Duration::from_secs(10);
 const RELAY_START_RETRY: Duration = Duration::from_millis(250);
 
 /// Points the default profile's tool entries at the relay (`true`) or at the server itself, at
-/// once and without asking the server.
-fn repointer(cfg: &AgentConfig, profiles: &ProfileSet, home: &Path) -> impl Fn(bool) + Send + Sync {
+/// once and without asking the server. Blocking; whether it worked.
+fn repointer(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    home: &Path,
+    busy: Busy,
+) -> impl Fn(bool) -> bool + Send + Sync {
     let default = profiles.default();
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, home).claude_json;
     let settings = default.dir.join("settings.json");
@@ -800,6 +816,7 @@ fn repointer(cfg: &AgentConfig, profiles: &ProfileSet, home: &Path) -> impl Fn(b
             state_dir: &state_dir,
             profile: &profile,
             keep_denied: &[],
+            busy,
         };
         let (from, to) = match to_relay {
             true => (&server, &relay),
@@ -807,6 +824,33 @@ fn repointer(cfg: &AgentConfig, profiles: &ProfileSet, home: &Path) -> impl Fn(b
         };
         if let Err(e) = super::mcp::repoint(&place, from, to) {
             tracing::warn!("mcp: the sessions' tools were not pointed at {to}: {e:#}");
+            return false;
+        }
+        true
+    }
+}
+
+/// How often the tools' addresses are tried again, and how long after: past the age at which a lock
+/// that a killed Claude Code left on the file counts as left behind.
+const REPOINT_TRIES: u32 = 5;
+const REPOINT_AGAIN: Duration = Duration::from_secs(4);
+
+/// Runs `repoint` with whether the relay listens now, each time `again` says that this changed: one
+/// at a time, on a blocking thread, while the relay serves. Never ends.
+async fn keep_tools_pointed(
+    again: Arc<Notify>,
+    listening: super::inference::Listening,
+    repoint: Arc<impl Fn(bool) -> bool + Send + Sync + 'static>,
+) {
+    loop {
+        again.notified().await;
+        for _ in 0..REPOINT_TRIES {
+            let (l, r) = (listening.clone(), repoint.clone());
+            let done = tokio::task::spawn_blocking(move || r(l.get() == Some(true))).await;
+            if done.unwrap_or(true) {
+                break;
+            }
+            tokio::time::sleep(REPOINT_AGAIN).await;
         }
     }
 }
@@ -1911,7 +1955,13 @@ async fn share_loop(
                 fresh.clone(),
             );
             match tokio::task::spawn_blocking(move || {
-                super::trust::grant(&file, &state, &p, &super::trust::configured_repos(&c))
+                super::trust::grant(
+                    &file,
+                    &state,
+                    &p,
+                    &super::trust::configured_repos(&c),
+                    Busy::LATER,
+                )
             })
             .await
             {
@@ -2851,6 +2901,7 @@ async fn deliver_broker(
             state_dir: &state_dir,
             profile: &profile,
             keep_denied: &keep_denied,
+            busy: Busy::LATER,
         };
         let r = super::mcp::apply_all(
             &place,
@@ -2984,6 +3035,7 @@ async fn deliver_fleet_mcp(
             state_dir: &sd,
             profile: &profile,
             keep_denied: &[],
+            busy: Busy::LATER,
         };
         super::mcp::apply_fleet(&place, want)
     })
@@ -4536,7 +4588,7 @@ async fn handle(
                 .await
                 .context("folder creation panicked")??;
                 let file = super::trust::claude_json(&p.dir, &home);
-                super::trust::grant(&file, &state, &p.id, std::slice::from_ref(&dir))?;
+                super::trust::grant_for_start(file, &state, &p.id, dir.clone()).await?;
                 let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
                 (dir, prompt)
             } else {
@@ -4577,7 +4629,7 @@ async fn handle(
                     let home = crate::config::home_dir().unwrap_or_default();
                     let file = super::trust::claude_json(&p.dir, &home);
                     let root = super::sync::main_root(Path::new(dir), None);
-                    super::trust::grant(&file, &state, &p.id, &[root])?;
+                    super::trust::grant_for_start(file, &state, &p.id, root).await?;
                 }
                 let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
                     anyhow!(
@@ -4618,7 +4670,13 @@ async fn handle(
             };
             if let Some(folder) = prepare.as_ref().and_then(|p| p.trust.as_deref()) {
                 let home = crate::config::home_dir().unwrap_or_default();
-                super::setup::trust(&dir, folder, &p.dir, &home, &state, &p.id)?;
+                let (dir, folder, profile) = (dir.clone(), folder.to_owned(), p.dir.clone());
+                let (state, id) = (state.clone(), p.id.clone());
+                tokio::task::spawn_blocking(move || {
+                    super::setup::trust(&dir, &folder, &profile, &home, &state, &id)
+                })
+                .await
+                .context("trusting the folder panicked")??;
             }
             let d = p
                 .cli
@@ -5805,6 +5863,37 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(listening.get(), Some(false));
+        task.abort();
+    }
+
+    /// Claude Code's lock can be in the way: it is tried again, each time with what holds then.
+    #[tokio::test(start_paused = true)]
+    async fn the_tools_follow_the_relay_also_when_a_try_fails() {
+        let listening = super::super::inference::Listening::starting();
+        listening.set(true);
+        let (again, tries) = (Arc::new(Notify::new()), Arc::new(Mutex::new(Vec::new())));
+        let (l, t) = (listening.clone(), tries.clone());
+        let repoint = move |to_relay| {
+            let mut t = t.lock().unwrap();
+            t.push(to_relay);
+            l.set(false); // The relay stops during the first try.
+            t.len() > 2
+        };
+        let task = tokio::spawn(keep_tools_pointed(
+            again.clone(),
+            listening,
+            Arc::new(repoint),
+        ));
+        again.notify_one();
+        while tries.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(REPOINT_AGAIN * 3).await;
+        assert_eq!(*tries.lock().unwrap(), [true, false, false]);
+        again.notify_one();
+        while tries.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         task.abort();
     }
 

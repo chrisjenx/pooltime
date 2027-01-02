@@ -90,6 +90,8 @@ data class BoardItem(
     val of: String? = null,
     /** For so long [answer] can be taken back (ms). */
     val holds: Long = BoardAnswers.HOLD_MS,
+    /** What a session that an assistant looks after waits with, where this is that and no question of a list. */
+    val need: dev.pooltime.core.needs.NeedShown? = null,
 ) {
     /** Waits for its owner. */
     val waits: Boolean get() = stand == Stand.Asks || stand == Stand.Prompt

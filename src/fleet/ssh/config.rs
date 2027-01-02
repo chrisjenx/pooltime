@@ -387,7 +387,7 @@ pub enum Included {
 /// (refreshed each time this changes it). The write is guarded: if something else changes the
 /// file meanwhile, it is read again.
 pub fn add_include(ssh_dir: &Path, home: &Path, config: &Path) -> anyhow::Result<Included> {
-    use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
+    use crate::fsutil::{guarded_patch, Busy, Patch, WriteOutcome};
     use std::os::unix::fs::PermissionsExt;
     let main = ssh_dir.join("config");
     if !ssh_dir.exists() {
@@ -397,7 +397,7 @@ pub fn add_include(ssh_dir: &Path, home: &Path, config: &Path) -> anyhow::Result
     let b = ssh_dir.join("config.pooltime-bak");
     let mut backup = None;
     let line = include_line(config, home);
-    let out = guarded_patch(&main, 0o600, 3, |current| {
+    let out = guarded_patch(&main, 0o600, 3, Busy::WRITE, |current| {
         // Read as text only to look for the line: what is written back keeps every byte, UTF-8
         // or not (a comment in another encoding stays as it was).
         if current.is_some_and(|c| has_include(&String::from_utf8_lossy(c), config, ssh_dir, home))

@@ -136,6 +136,7 @@ class SessionsViewModel(
     settingUp: StateFlow<List<SettingUp>> = MutableStateFlow(emptyList()),
     setUps: StateFlow<SetUpsState> = MutableStateFlow(SetUpsState()),
     private val settings: SettingsRepository? = null,
+    private val needs: dev.pooltime.core.needs.NeedAnswers? = null,
 ) : ViewModel() {
     /** What is known of assistants. */
     private data class Known(val every: List<Assistant>, val lists: ListsState, val up: List<SettingUp>, val set: SetUpsState, val offers: Boolean)
@@ -155,8 +156,13 @@ class SessionsViewModel(
     /** An answer to an assistant that can still be taken back. */
     val held: StateFlow<Given?> = (answers?.state?.map { it.holding } ?: MutableStateFlow(null)).stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    /** The same for an answer to a session that an assistant looks after. */
+    val heldNeed: StateFlow<dev.pooltime.core.needs.NeedAnswer?> = (needs?.state?.map { all -> all.firstOrNull { it.step == dev.pooltime.core.lists.GivenStep.Holding } } ?: MutableStateFlow(null))
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
     fun undoAnswer() {
-        answers?.undo()
+        // One can be taken back at a time.
+        if (needs?.undo() == null) answers?.undo()
     }
 
     private val prefs = MutableStateFlow(ListPrefs())

@@ -58,6 +58,7 @@ use super::AgentConfig;
 use crate::fleet::proto::{CLIENT_AUTH_HEADER, INFERENCE_PATH, PROTOCOL_VERSION, VERSION_HEADER};
 use crate::fleet::route::{self, Http};
 use crate::fleet::server::{InFlight, InFlightGuard};
+use crate::fsutil::Busy;
 use crate::providers::anthropic::anthropic_error;
 
 /// The relay's default port on 127.0.0.1: not the pool's 3460 (a pool on the same machine keeps
@@ -499,12 +500,12 @@ fn read_base_url(dir: &Path) -> Result<Option<String>, ()> {
 
 /// Point the profile at `dir` at `to` if its base URL is still `from` (compared normalized);
 /// only that key changes, and a missing settings file is never made. Whether it changed.
-fn set_base_url(dir: &Path, from: &str, to: &str) -> bool {
+fn set_base_url(dir: &Path, from: &str, to: &str, busy: Busy) -> bool {
     let path = dir.join("settings.json");
     if !path.exists() {
         return false;
     }
-    let outcome = crate::claude_code::patch_json_mode(&path, 0o600, |settings| {
+    let outcome = crate::claude_code::patch_json_mode(&path, 0o600, busy, |settings| {
         let Some(serde_json::Value::Object(env)) = settings.get_mut("env") else {
             return false;
         };
@@ -608,6 +609,7 @@ pub struct Switch {
     heard: Option<Heard>,
     /// What was last applied (with the relay's state folded in), and when.
     last: Option<(Heard, Instant)>,
+    busy: Busy,
 }
 
 impl Switch {
@@ -633,7 +635,16 @@ impl Switch {
             fleet_dir: pooltime_home.map(|h| h.join("fleet")),
             heard: None,
             last: None,
+            // On an async thread, and looked at again every minute.
+            busy: Busy::NO_WAIT,
         }
+    }
+
+    /// For one [`Switch::apply`] that nobody repeats: it waits while Claude Code saves a profile's
+    /// settings. Blocking.
+    pub fn waiting(mut self) -> Switch {
+        self.busy = Busy::WRITE;
+        self
     }
 
     /// Follow `listening` (the relay's task sets it): profiles are on the relay only while it
@@ -742,7 +753,7 @@ impl Switch {
                 if !pools.contains(&norm(&url)) {
                     continue;
                 }
-                if set_base_url(dir, &url, &self.relay) {
+                if set_base_url(dir, &url, &self.relay, self.busy) {
                     moved.insert(dir.clone(), url.clone());
                     if let Some(paths) = &self.paths {
                         move_record(paths, dir, &url, &self.relay);
@@ -767,7 +778,7 @@ impl Switch {
                     );
                     continue;
                 };
-                if set_base_url(dir, &self.relay, &back) {
+                if set_base_url(dir, &self.relay, &back, self.busy) {
                     if let Some(paths) = &self.paths {
                         move_record(paths, dir, &self.relay, &back);
                     }
@@ -800,7 +811,9 @@ pub fn restore_direct(
     env_dir: Option<PathBuf>,
     pooltime_home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    Switch::new(cfg, cfg.profile_dirs(env_dir), pooltime_home, false).apply(None)
+    Switch::new(cfg, cfg.profile_dirs(env_dir), pooltime_home, false)
+        .waiting()
+        .apply(None)
 }
 
 #[cfg(test)]

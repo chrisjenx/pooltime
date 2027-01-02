@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::fleet::proto::ShareStatus;
-use crate::fsutil::{atomic_write, guarded_patch, Patch, WriteOutcome};
+use crate::fsutil::{atomic_write, guarded_patch, Busy, Patch, WriteOutcome};
 use crate::util::now_ms;
 
 /// A rule for every Claude Code session on every machine (rules are shared): persisted paths
@@ -127,8 +127,9 @@ no other session uses it. Give every wait and poll loop a time limit.
 pooltime checks <PR URL>            # with no pull request (main, a deploy): OWNER/REPO@main
 ```
 Exit 0: none failed (look for cancelled ones), or it was merged; 8: still pending; 1: read the output:
-one failed, none started (a merge conflict?), it was closed, or GitHub gave no answer. If this machine's
-pooltime doesn't know the command yet: `gh pr checks`, every 5 minutes at most. For reviews, merges and pushes:
+one failed, none started (a merge conflict?), it was closed, or GitHub gave no answer. Looking back over many
+runs (their jobs, logs) costs a call each, which soon uses up an hour's limit: read them once, into a file, and
+search the file. For reviews, merges and pushes:
 `gh event listen` (its `--help` lists them). Sessions that wait on the same pull request share a
 subscription, so leave it: when they run short, pooltime deletes those of closed ones, used or not.
 
@@ -191,6 +192,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "0593628a6bfd2e6409e957f7306287b434c1a1f108196ab849a84c474400f215",
     // Before it said to start a session on the smallest model and effort for its job.
     "aeeeabb8fff6a76f01089c80f5c18eb9d9af9d547f9c29d87fe14bb500db1943",
+    // Before it said to read many runs of GitHub Actions only once.
+    "0feea923839e9122908b0144d1732065aa7442fbf09cd8cca2e15d7e2a5c6f98",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -744,7 +747,7 @@ impl Sharer {
             std::fs::create_dir_all(p)?;
         }
         let mut skipped = false;
-        let outcome = guarded_patch(ctx.local, 0o600, 0, |current| {
+        let outcome = guarded_patch(ctx.local, 0o600, 0, Busy::LATER, |current| {
             let current = current
                 .map(std::str::from_utf8)
                 .transpose()
@@ -1186,7 +1189,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "0feea923839e9122908b0144d1732065aa7442fbf09cd8cca2e15d7e2a5c6f98"
+            "dcd216ea4b8bf17d529d94fc7288a2f940b34fa2551059fe72626af18123ee37"
         );
     }
 

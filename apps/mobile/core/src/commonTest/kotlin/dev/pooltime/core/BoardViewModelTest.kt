@@ -1,5 +1,13 @@
 package dev.pooltime.core
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import dev.pooltime.core.repo.SessionsState
+import dev.pooltime.core.proto.NeedsYou
+import dev.pooltime.core.lists.GivenStep
+import dev.pooltime.core.needs.DONE
+import dev.pooltime.core.needs.NeedRead
+import dev.pooltime.core.needs.Need
+import dev.pooltime.core.needs.NeedAnswers
 import dev.pooltime.core.board.AnswerSender
 import dev.pooltime.core.board.AnswerStep
 import dev.pooltime.core.board.BoardAnswers
@@ -2010,6 +2018,19 @@ class BoardViewModelTest {
 
     /** What the app does as it is opened and left. */
     private fun presence(f: Fleet, extra: ExtraTime? = null) = Presence(f.repo, f.outbox, f.boards, f.scope.backgroundScope, extra)
+
+    /** An answer to a session that waits, given on an assistant's page, goes with them too. */
+    @Test
+    fun leavingTheAppSendsWhatWasAnsweredToASession() = runTest {
+        val f = Fleet(this)
+        val session = FleetSession(machine = "mini", sessionId = "s1", needsYou = NeedsYou(what = "Look", since = 1))
+        val state = MutableStateFlow(SessionsState(Snapshot(sessions = listOf(session)), Link.Live))
+        val needs = NeedAnswers(state, DraftStore(testDriver(), backgroundScope), backgroundScope) { null }
+        needs.give(session, "shop", NeedRead(Need.Flag(1), "t", options = listOf(DONE)), picked = DONE)
+        assertEquals(GivenStep.Holding, needs.state.value.single().step)
+        Presence(f.repo, f.outbox, f.boards, f.scope.backgroundScope, needs = needs).left()
+        assertEquals(GivenStep.Going, needs.state.value.single().step)
+    }
 
     @Test
     fun leavingTheAppSendsWhatWasJustAnswered() = runTest {

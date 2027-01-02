@@ -538,12 +538,10 @@ impl Machine {
     }
 
     /// Trust `dir` in this profile, as accepting Claude Code's trust prompt there does (it
-    /// looks at the exact folder, not its parents).
+    /// looks at the exact folder, not its parents). A Claude Code of this profile may be saving the
+    /// same file (a session that is ending does): pooltime's own writer waits for it.
     pub fn trust(&self, dir: &Path) {
-        let file = self.config.join(".claude.json");
-        let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
-        v["projects"][dir.to_string_lossy().as_ref()] = json!({"hasTrustDialogAccepted": true});
-        std::fs::write(&file, v.to_string()).unwrap();
+        pooltime::fleet::agent::trust::trust(&self.config.join(".claude.json"), dir).unwrap();
     }
 
     /// The agent's record of move `id`.

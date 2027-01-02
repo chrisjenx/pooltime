@@ -1,5 +1,10 @@
 package dev.pooltime.core.lists
 
+import dev.pooltime.core.needs.Need
+import dev.pooltime.core.needs.NeedAnswer
+import dev.pooltime.core.needs.to
+import dev.pooltime.core.needs.needOf
+import dev.pooltime.core.needs.opens
 import dev.pooltime.core.prompt.atPrompt
 import dev.pooltime.core.prompt.toolOf
 import dev.pooltime.core.proto.FlagSource
@@ -12,6 +17,7 @@ import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.needsOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
@@ -24,6 +30,8 @@ data class Assistant(
     val asks: List<ListQuestion>,
     /** The sessions it looks after that wait for something only their owner can settle, the longest first. */
     val others: List<FleetSession> = emptyList(),
+    /** How many of [others] are answered on its page, permission prompts aside: those are read only there. */
+    val opening: Int = 0,
 ) {
     /** Its session, by the id the fleet has for it now. */
     val id: String get() = session?.sessionId ?: list.assistant.orEmpty()
@@ -58,16 +66,20 @@ private fun standsAt(s: FleetSession): Int {
 }
 
 /** Those that are set up and not turned off, in the order of their lists. */
-fun assistants(lists: List<OwnerList>, given: OnLists, snap: Snapshot?): List<Assistant> = lists.mapNotNull { l ->
+fun assistants(lists: List<OwnerList>, given: OnLists, snap: Snapshot?, answered: List<NeedAnswer> = emptyList()): List<Assistant> = lists.mapNotNull { l ->
     val id = l.assistant?.takeIf { it.isNotEmpty() && (l.running == Running.On || l.running == Running.Paused) } ?: return@mapNotNull null
     val all = snap?.let { it.sessions + it.offlineSessions }.orEmpty()
+    val others = snap?.sessions.orEmpty()
+        .filter { s -> s.alertsWith?.let { it.waits && it.list == l.id && it.session != s.sessionId } == true }
+        // One that was answered here waits no longer for its owner, unless that was refused.
+        .filterNot { s -> needOf(s)?.let { answered.to(s, it) }?.let { it.step != GivenStep.Failed } == true }
+        .sortedBy { it.alertsWith?.since ?: Long.MAX_VALUE }
     Assistant(
         l,
         all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { it.jobId == id || id in it.otherIds },
         l.questions.filter { q -> given.of(l.id, q.question.id).let { it == null || it.step == GivenStep.Failed } },
-        snap?.sessions.orEmpty()
-            .filter { s -> s.alertsWith?.let { it.waits && it.list == l.id && it.session != s.sessionId } == true }
-            .sortedBy { it.alertsWith?.since ?: Long.MAX_VALUE },
+        others,
+        others.count { s -> needOf(s)?.let { it != Need.Prompt && opens(snap!!, s, it) } == true },
     )
 }
 
@@ -116,8 +128,8 @@ fun underWay(l: OwnerList): String {
 fun questions(n: Int): String = if (n == 1) "1 question" else "$n questions"
 
 /** The assistants as they are now, for all screens. */
-class Assistants(lists: Lists, answers: ListAnswers, fleet: StateFlow<SessionsState>, turns: Turns, scope: CoroutineScope) {
-    val state: StateFlow<List<Assistant>> = combine(lists.state, answers.state, fleet, turns.state) { l, a, f, t -> assistants(held(l.lists, t.going), a, f.snapshot) }
+class Assistants(lists: Lists, answers: ListAnswers, fleet: StateFlow<SessionsState>, turns: Turns, scope: CoroutineScope, needs: StateFlow<List<NeedAnswer>> = MutableStateFlow(emptyList())) {
+    val state: StateFlow<List<Assistant>> = combine(lists.state, answers.state, fleet, turns.state, needs) { l, a, f, t, n -> assistants(held(l.lists, t.going), a, f.snapshot, n) }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     /** Those that are being set up. */

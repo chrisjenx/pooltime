@@ -630,3 +630,41 @@ ways and were left alone for over an hour. These are Claude Code internals and m
    log differs: `bg settled <job> (killed)`, and after a `retire` `(done)`. For a session that sleeps it is noted nowhere.
 5. The process of a `done` session that is killed is not started again (`bg settled <job> (done)` without a `retire`), and
    there is no `adopt.json`.
+
+## How Claude Code locks the files it saves: 2.1.358 (2027-01-01)
+
+Recorded for #983 on macOS arm64, in temporary profiles, by listing the folder without a pause while Claude Code saved,
+and by making, ageing and keeping locks by hand. These are Claude Code internals and may change in a release. What
+pooltime does with it: `src/fsutil/claude_lock.rs`.
+
+1. The lock on a file is the empty folder `<file>.lock` beside it, made with `mkdir`. Under it Claude Code writes
+   `<file>.tmp.<pid>.<random>`, renames that over the file and removes the folder. It was there for 0.5 to 20 ms, and for
+   90 ms once on a busy machine.
+2. The folder's modification time is its age. At times Claude Code sets it right after the `mkdir`, to a full second
+   and 5 ms that can be up to a second ahead.
+3. Which files:
+
+   | File | Lock |
+   |---|---|
+   | `.claude.json` | yes; the very first save, which makes the file, without |
+   | the profile's `settings.json` | yes |
+   | `jobs/pins.json` (a pin in `claude agents`) | yes; as the service starts it writes the file without |
+   | a project's `.claude/settings.json` and `settings.local.json` | no |
+   | `jobs/<id>/state.json` | no |
+
+   Where the file is a link, the lock lies beside the link and the new file beside its target.
+4. A lock is stale 10 s after its modification time: then whoever wants it removes it and makes its own. Locks of 9, 8
+   and 3 s were left alone, and gone at 10.2, 11.0 and 12.3 s (it looks now and then); those of 11 and 30 s at once. So
+   after a `kill -9` in the middle of a save the next one worked by itself.
+5. While another keeps the lock:
+
+   | Who saves | Waits | Then |
+   |---|---|---|
+   | `claude mcp add` | 18 s | says that the server was not saved, exit code 1 (`CLAUDE_CODE_CONFIG_LOCK_WAIT_MS` makes it longer) |
+   | a session (`claude -p`), `.claude.json` | about 1.5 s | **writes without the lock**, and says nothing |
+   | `claude plugin enable`, `settings.json` | about 0.5 s | writes without the lock, and says nothing |
+
+   It leaves the other's lock where it is.
+6. A process stopped for 13 s inside its lock went on and saved when nobody had taken the lock meanwhile. When another
+   `claude` had, it noticed: it did not save (`claude mcp add` said so), and what the other wrote stayed.
+7. Not seen: a lock renewed by its holder (none was held long enough), an open terminal session that waits for one, and Linux.

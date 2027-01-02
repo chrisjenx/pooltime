@@ -1,5 +1,7 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.needs.NeedAnswer
+import dev.pooltime.core.needs.Need
 import dev.pooltime.core.lists.Given
 import dev.pooltime.core.lists.GivenStep
 import dev.pooltime.core.lists.OnLists
@@ -90,6 +92,16 @@ class AssistantsTest {
         open(0, asking("a-1", "Have a look?")).let { assertTrue(it.open == 0 && it.waits) }
         // Paused it speaks for none of them, and from an older server nobody says so.
         assertEquals(2, open(2, session("a-1"), prompts.copy(alertsWith = null)).open)
+    }
+
+    /** What was answered on its page is no longer counted; what was refused waits again. */
+    @Test
+    fun whatWasAnsweredThereIsNotCounted() {
+        val s = session("x").copy(needsYou = NeedsYou(what = "look", since = 1), alertsWith = AlertsWith("a", "a-1", waits = true, since = 7))
+        val snap = Snapshot(sessions = listOf(session("a-1"), s))
+        fun open(step: GivenStep) = assistants(listOf(list("a")), OnLists(), snap, listOf(NeedAnswer("a", "x", "k", Need.Flag(1), "id", "Done", "Done", "look", since = 7, step = step))).single().open
+        for (step in listOf(GivenStep.Holding, GivenStep.Going, GivenStep.There)) assertEquals(0, open(step), "$step")
+        assertEquals(1, open(GivenStep.Failed))
     }
 
     /** Each counts once, for its list or for itself, and one whose session isn't there for its list. */
