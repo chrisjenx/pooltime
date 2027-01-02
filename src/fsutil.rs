@@ -248,8 +248,8 @@ fn current_stamp(path: &Path) -> io::Result<Option<Stamp>> {
 /// A file Claude Code saves under a lock of its own is renamed under that lock:
 /// what it is saving at that moment would undo ours otherwise. The lock is taken
 /// last, once the new bytes are on disk, so Claude Code is kept waiting for the
-/// re-stat and the rename only. The last try alone is made under it as a whole:
-/// nobody who takes the lock can spoil that one. `busy` says what happens when
+/// re-stat and the rename only. Of several tries only the last is made under it as a
+/// whole: nobody who takes the lock can spoil that one. `busy` says what happens when
 /// it can't be had; a file left as it is needs none.
 ///
 /// A write by one who takes no lock, in the few microseconds between the re-stat

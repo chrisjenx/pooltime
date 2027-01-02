@@ -15,8 +15,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The files Claude Code locks. Not a project's settings (`settings.local.json`, for one) nor a job's
-/// `state.json`: those it writes without.
+/// The files Claude Code locks, by name. Not `settings.local.json` nor a job's `state.json`: those it
+/// writes without. (So it does a project's `settings.json`, where a lock does no harm.)
 const NAMES: [&str; 3] = [".claude.json", "settings.json", "pins.json"];
 /// How old a lock is when Claude Code takes it for one left behind.
 const STALE: Duration = Duration::from_secs(10);
@@ -29,7 +29,7 @@ pub struct Busy {
     /// on a blocking one.
     pub wait: Duration,
     /// Then: write without it, as Claude Code's own sessions do (what it is saving at that moment
-    /// may undo the write, never the other way round), or don't write and say
+    /// may undo the write; its own is looked for right before the rename), or don't write and say
     /// [`GaveUp`](super::WriteOutcome::GaveUp).
     pub write: bool,
 }
@@ -82,17 +82,22 @@ fn look(dir: &Path) -> Option<(Id, Duration)> {
 pub(super) struct Held {
     dir: PathBuf,
     id: Id,
+    /// By this machine's clock, which goes on while it sleeps; a network folder's may differ.
+    since: SystemTime,
 }
 
 impl Held {
     /// Whether it is still ours, and will be for a while: others may take it once it is [`STALE`]
     /// (this machine slept, or the disk hung).
     pub(super) fn good(&self) -> bool {
-        look(&self.dir).is_some_and(|(id, age)| id == self.id && age < STALE / 2)
+        let age = self.since.elapsed().unwrap_or_default();
+        age < STALE / 2 && look(&self.dir).is_some_and(|(id, _)| id == self.id)
     }
 }
 
 impl Drop for Held {
+    /// Another may replace the folder between the look and the removal: some microseconds that a
+    /// lock of this kind can't close, for Claude Code neither.
     fn drop(&mut self) {
         if look(&self.dir).is_some_and(|(id, _)| id == self.id) {
             let _ = fs::remove_dir(&self.dir);
@@ -122,10 +127,11 @@ pub(super) fn take(file: &Path, wait: Duration) -> Lock {
     let dir = file.with_file_name(format!("{name}.lock"));
     let until = Instant::now() + wait;
     loop {
+        let since = SystemTime::now();
         match fs::create_dir(&dir) {
             Ok(()) => {
                 if let Some((id, _)) = look(&dir) {
-                    return Lock::Held(Held { dir, id });
+                    return Lock::Held(Held { dir, id, since });
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -219,6 +225,7 @@ mod tests {
             .iter()
             .any(|n| super::super::is_temp_name(n))
         {
+            assert!(!ours.is_finished(), "it didn't wait");
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), "old");

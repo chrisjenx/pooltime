@@ -35,17 +35,22 @@ pub fn read_sure(config_dir: &Path) -> Option<Vec<String>> {
 /// each is a [`guarded_patch`] so a concurrent rewrite by Claude Code is re-read, not lost.
 static EDIT: Mutex<()> = Mutex::new(());
 const RETRIES: u8 = 5;
-/// A short wait: the session list waits for it in turn. Claude Code has this lock for under a
-/// millisecond.
-const BUSY: Busy = Busy {
+/// A short wait: the session list waits for it in turn. The user's own pins are written in any case.
+const USERS: Busy = Busy {
     wait: Duration::from_millis(100),
     ..Busy::WRITE
+};
+/// pooltime's own have a mark beside them that must be true: not now rather than perhaps lost.
+const OURS: Busy = Busy {
+    write: false,
+    ..USERS
 };
 
 /// Apply `edit` to the parsed pin list (`None` when the file is absent). `edit` returns the new
 /// list, or `None` to leave the file alone.
 fn patch(
     config_dir: &Path,
+    busy: Busy,
     mut edit: impl FnMut(Option<Vec<Value>>) -> Result<Option<Vec<Value>>>,
 ) -> Result<bool> {
     let file = path(config_dir);
@@ -56,7 +61,7 @@ fn patch(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut created_dir = false;
-    let outcome = guarded_patch(&file, 0o600, RETRIES, BUSY, |current| {
+    let outcome = guarded_patch(&file, 0o600, RETRIES, busy, |current| {
         let ids: Option<Vec<Value>> = match current {
             Some(bytes) => Some(
                 serde_json::from_slice(bytes)
@@ -86,7 +91,17 @@ fn patch(
 /// Pin or unpin `job_id`, keeping the other entries and their order. Returns whether the file
 /// changed (it is not rewritten otherwise).
 pub fn set(config_dir: &Path, job_id: &str, pinned: bool) -> Result<bool> {
-    patch(config_dir, |ids| {
+    set_as(config_dir, job_id, pinned, USERS)
+}
+
+/// [`set`] for a pin of pooltime's own: an error, and nothing written, while Claude Code is at the
+/// file. The next look tries again.
+pub(super) fn set_ours(config_dir: &Path, job_id: &str, pinned: bool) -> Result<bool> {
+    set_as(config_dir, job_id, pinned, OURS)
+}
+
+fn set_as(config_dir: &Path, job_id: &str, pinned: bool, busy: Busy) -> Result<bool> {
+    patch(config_dir, busy, |ids| {
         let mut ids = ids.unwrap_or_default();
         let present = ids.iter().any(|v| v.as_str() == Some(job_id));
         if present == pinned {
@@ -110,7 +125,7 @@ pub fn move_to(
     to: usize,
     hidden: impl Fn(&str) -> bool,
 ) -> Result<bool> {
-    patch(config_dir, |ids| {
+    patch(config_dir, USERS, |ids| {
         let Some(mut ids) = ids else {
             bail!("{job_id} is not pinned");
         };
@@ -133,6 +148,24 @@ pub fn move_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin of pooltime's own that got lost would pass for one the user took away.
+    #[test]
+    fn while_claude_code_saves_only_the_users_pins_are_written() {
+        let d = tempfile::tempdir().unwrap();
+        set(d.path(), "a", true).unwrap();
+        // Dated ahead, so that it never looks left behind.
+        let lock = path(d.path()).with_file_name("pins.json.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let dir = std::fs::File::open(&lock).unwrap();
+        dir.set_modified(later).unwrap();
+        assert!(set_ours(d.path(), "b", true).is_err());
+        assert_eq!(read(d.path()), ["a"]);
+        assert!(set(d.path(), "b", true).unwrap());
+        assert_eq!(read(d.path()), ["a", "b"]);
+        assert!(lock.exists());
+    }
 
     #[test]
     fn a_pin_moves_to_its_neighbours_place() {

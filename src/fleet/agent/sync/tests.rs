@@ -796,6 +796,7 @@ fn giving_a_brokered_name_back_never_deletes_or_rolls_back_the_laptops_entry() {
         state_dir: &state,
         profile: "claude-personal",
         keep_denied: &[],
+        busy: crate::fsutil::Busy::LATER,
     };
     let wanted = [
         mcp::Wanted {
@@ -2697,6 +2698,7 @@ fn a_repo_bound_name_given_back_takes_the_fleets_agreed_project_entry() {
         state_dir: &state,
         profile: "claude-personal",
         keep_denied: &[],
+        busy: crate::fsutil::Busy::LATER,
     };
     let (server, helper) = (
         "https://fleet.example.com",
@@ -3072,6 +3074,7 @@ fn fleet_entry_is_machine_local_for_config_sync() {
         state_dir: &state,
         profile: "claude-personal",
         keep_denied: &[],
+        busy: crate::fsutil::Busy::LATER,
     };
     mcp::apply_fleet(&place, Some(e.clone())).unwrap();
     pass(&f, &mut mini);

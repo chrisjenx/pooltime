@@ -148,7 +148,7 @@ pub struct Shared {
     name: tokio::sync::watch::Sender<String>,
 }
 
-type DowngradeHook = Box<dyn Fn() + Send + Sync>;
+type DowngradeHook = Arc<dyn Fn() + Send + Sync>;
 
 impl Shared {
     pub fn launched_by(launched: Option<Arc<Launched>>) -> Shared {
@@ -288,17 +288,18 @@ impl Shared {
         *self
             .before_downgrade
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
-    fn downgrading(&self) {
-        if let Some(f) = self
+    async fn downgrading(&self) {
+        let hook = self
             .before_downgrade
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            f();
+            .clone();
+        if let Some(f) = hook {
+            // It may wait for Claude Code to finish a save.
+            let _ = tokio::task::spawn_blocking(move || f()).await;
         }
     }
 
@@ -892,7 +893,7 @@ pub async fn check(
     };
     sys.save(&s);
     if now < ctx.current {
-        shared.downgrading();
+        shared.downgrading().await;
     }
     let ssh = shared.shells.open_count();
     if ssh > 0 {

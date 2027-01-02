@@ -613,20 +613,22 @@ pub async fn run_launched(
         )
         .following(relay_listening.clone()),
     ));
+    let repoint_again = Arc::new(Notify::new());
+    let repoint_task = keep_tools_pointed(
+        repoint_again.clone(),
+        relay_listening.clone(),
+        Arc::new(repointer(&cfg, &profiles, &home, Busy::LATER)),
+    );
     let relay_task = run_relay(
         relay,
         cfg.inference.port,
         relay_listening.clone(),
         {
-            let (s, listening) = (relay_switch.clone(), relay_listening.clone());
-            let repoint = Arc::new(repointer(&cfg, &profiles, &home));
+            let s = relay_switch.clone();
+            let again = repoint_again.clone();
             move || {
                 apply_relay(&s, None);
-                let (listening, repoint) = (listening.clone(), repoint.clone());
-                async move {
-                    let all = move || repoint(listening.get() == Some(true), Busy::LATER);
-                    let _ = tokio::task::spawn_blocking(all).await;
-                }
+                again.notify_one();
             }
         },
         RELAY_START_GRACE,
@@ -647,7 +649,8 @@ pub async fn run_launched(
         // An older pooltime knows nothing of the inference relay: before the agent restarts onto
         // one (a fleet pinned to an older version), profiles go back to the pool's own URL, and the
         // sessions' tools to the server's.
-        let repoint = repointer(&cfg, &profiles, &home);
+        // Nobody does it later, so it waits, and writes in any case.
+        let repoint = repointer(&cfg, &profiles, &home, Busy::WRITE);
         let (cfg, dirs, home) = (
             cfg.clone(),
             profiles
@@ -658,9 +661,10 @@ pub async fn run_launched(
             pooltime_home.clone(),
         );
         updates.on_downgrade(move || {
-            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
-            // Nobody does it later: the agent restarts now.
-            repoint(false, Busy::NO_WAIT);
+            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false)
+                .waiting()
+                .apply(None);
+            repoint(false);
         });
     }
     let peers = match super::peers::ProcessSpawner::new() {
@@ -720,6 +724,7 @@ pub async fn run_launched(
         _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone()), &resumer) => {}
         () = resumer.drive(&profiles) => {}
         _ = relay_task => {}
+        () = repoint_task => {}
         () = count_prompts(&link, counted) => {}
         () = profiles.words().run(&link, &state) => {}
         // By the server's name: where it can be reached directly.
@@ -792,31 +797,60 @@ const RELAY_START_GRACE: Duration = Duration::from_secs(10);
 const RELAY_START_RETRY: Duration = Duration::from_millis(250);
 
 /// Points the default profile's tool entries at the relay (`true`) or at the server itself, at
-/// once and without asking the server.
+/// once and without asking the server. Blocking; whether it worked.
 fn repointer(
     cfg: &AgentConfig,
     profiles: &ProfileSet,
     home: &Path,
-) -> impl Fn(bool, Busy) + Send + Sync {
+    busy: Busy,
+) -> impl Fn(bool) -> bool + Send + Sync {
     let default = profiles.default();
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, home).claude_json;
     let settings = default.dir.join("settings.json");
     let (profile, state_dir) = (default.id.clone(), state_dir(cfg));
     let (server, relay) = (cfg.server.clone(), cfg.inference.relay_url());
-    move |to_relay, busy| {
+    move |to_relay| {
         let place = super::mcp::Place {
             claude_json: &claude_json,
             settings: &settings,
             state_dir: &state_dir,
             profile: &profile,
             keep_denied: &[],
+            busy,
         };
         let (from, to) = match to_relay {
             true => (&server, &relay),
             false => (&relay, &server),
         };
-        if let Err(e) = super::mcp::repoint(&place, from, to, busy) {
+        if let Err(e) = super::mcp::repoint(&place, from, to) {
             tracing::warn!("mcp: the sessions' tools were not pointed at {to}: {e:#}");
+            return false;
+        }
+        true
+    }
+}
+
+/// How often the tools' addresses are tried again, and how long after: past the age at which a lock
+/// that a killed Claude Code left on the file counts as left behind.
+const REPOINT_TRIES: u32 = 5;
+const REPOINT_AGAIN: Duration = Duration::from_secs(4);
+
+/// Runs `repoint` with whether the relay listens now, each time `again` says that this changed: one
+/// at a time, on a blocking thread, while the relay serves. Never ends.
+async fn keep_tools_pointed(
+    again: Arc<Notify>,
+    listening: super::inference::Listening,
+    repoint: Arc<impl Fn(bool) -> bool + Send + Sync + 'static>,
+) {
+    loop {
+        again.notified().await;
+        for _ in 0..REPOINT_TRIES {
+            let (l, r) = (listening.clone(), repoint.clone());
+            let done = tokio::task::spawn_blocking(move || r(l.get() == Some(true))).await;
+            if done.unwrap_or(true) {
+                break;
+            }
+            tokio::time::sleep(REPOINT_AGAIN).await;
         }
     }
 }
@@ -836,11 +870,11 @@ fn apply_relay(
 /// failed listener): `listening` says when it does, and `changed` runs after each change so
 /// profiles follow at once. A relay that couldn't listen at start keeps trying for `grace`
 /// before it counts as not listening. Never ends.
-async fn run_relay<F: std::future::Future<Output = ()>>(
+async fn run_relay(
     relay: Option<(super::inference::Relay, Option<tokio::net::TcpListener>)>,
     port: u16,
     listening: super::inference::Listening,
-    changed: impl Fn() -> F,
+    changed: impl Fn(),
     grace: Duration,
     rebind: Duration,
 ) {
@@ -866,7 +900,7 @@ async fn run_relay<F: std::future::Future<Output = ()>>(
                 last_err.map_or_else(|| "no attempt in time".to_owned(), |e| e.to_string())
             );
             listening.set(false);
-            changed().await;
+            changed();
         }
     }
     let mut warned = listener.is_none();
@@ -891,10 +925,10 @@ async fn run_relay<F: std::future::Future<Output = ()>>(
             }
         };
         listening.set(true);
-        changed().await;
+        changed();
         let r = relay.clone().serve(l).await;
         listening.set(false);
-        changed().await;
+        changed();
         tracing::error!(
             "inference relay stopped listening ({}); trying again",
             r.err()
@@ -2867,6 +2901,7 @@ async fn deliver_broker(
             state_dir: &state_dir,
             profile: &profile,
             keep_denied: &keep_denied,
+            busy: Busy::LATER,
         };
         let r = super::mcp::apply_all(
             &place,
@@ -3000,6 +3035,7 @@ async fn deliver_fleet_mcp(
             state_dir: &sd,
             profile: &profile,
             keep_denied: &[],
+            busy: Busy::LATER,
         };
         super::mcp::apply_fleet(&place, want)
     })
@@ -5742,7 +5778,7 @@ mod tests {
             Some((test_relay(), None)),
             port,
             listening.clone(),
-            || async {},
+            || {},
             Duration::from_millis(100),
             Duration::from_millis(50),
         ));
@@ -5804,7 +5840,6 @@ mod tests {
                 let s = switch.clone();
                 move || {
                     apply_relay(&s, None);
-                    std::future::ready(())
                 }
             },
             Duration::from_millis(100),
@@ -5831,7 +5866,7 @@ mod tests {
             Some((test_relay(), None)),
             port,
             listening.clone(),
-            || async {},
+            || {},
             Duration::from_secs(10),
             Duration::from_secs(30),
         ));

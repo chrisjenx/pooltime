@@ -189,6 +189,7 @@ pub fn seed_granted(
     profile: &str,
     repos: &[PathBuf],
 ) -> anyhow::Result<()> {
+    let _one = record_lock();
     if granted_known(state_dir, profile) {
         return Ok(());
     }
