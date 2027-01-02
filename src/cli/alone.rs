@@ -40,6 +40,9 @@ use crate::supervisor::proto::live_state;
 /// How long each of the two services may take until it answers.
 const UP_WITHIN: Duration = Duration::from_secs(60);
 
+/// How long `pooltime fleet off` asks an assistant to stop.
+const STOPPED_WITHIN: Duration = Duration::from_secs(30);
+
 /// Where the server and the relay listen on 127.0.0.1 (`SERVER,RELAY`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ports {
@@ -1157,22 +1160,28 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
             return Ok(1);
         }
     }
+    said.meanwhile("Turning it off…");
     // While the agent still runs: it stops each of them, so that none goes on with nobody to ask.
     for (h, name) in on.iter().zip(&names) {
         let c = client.as_ref().expect("the lists came from it");
-        let went = match c.assistant_turn(&h.id, Running::Off).await {
-            Ok(None) => None,
-            Ok(Some(waits)) => Some(waits),
-            Err(e) => Some(format!("{e:#}")),
+        let mut went = None;
+        // The server may be seeing to it just now, as right after its page was approved.
+        let stopped = async || {
+            went = match c.assistant_turn(&h.id, Running::Off).await {
+                Ok(waits) => waits,
+                Err(e) => Some(format!("{e:#}")),
+            };
+            went.is_none().then_some(())
         };
+        until(STOPPED_WITHIN, stopped).await;
         if let Some(why) = went {
+            said.over();
             said.heed(
                 &format!("The assistant for {name} could not be stopped ({why})."),
                 "Its session may still be open: see claude agents.",
             );
         }
     }
-    said.meanwhile("Turning it off…");
     let gone = undo(paths).await;
     said.over();
     if let Err(e) = gone {
