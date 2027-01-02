@@ -929,9 +929,9 @@ pub enum AgentMcpCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
-    /// an Authorization header, only for its own fleet server's proxy URL and never to a
-    /// terminal.
+    /// Claude Code's headersHelper for the fleet's tools and brokered servers: prints an
+    /// Authorization header with a key for this machine's agent (or its fleet token, for the
+    /// fleet server's own URL), only for those two and never to a terminal.
     #[command(hide = true)]
     Header {
         #[arg(long)]
@@ -1565,7 +1565,14 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         // is logged for `pooltime agent mcp list`.
         let answer = AgentConfig::load(fdir).and_then(|cfg| {
             let session = agent::mcp::session_of_this(&config_dir);
-            agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref(), session.as_deref())
+            agent::mcp::header_json(
+                &cfg.server,
+                &cfg.inference.relay_url(),
+                || agent::mcp_relay::local_key(fdir),
+                &cfg.token,
+                url.as_deref(),
+                session.as_deref(),
+            )
         });
         return match answer {
             Ok(h) => {

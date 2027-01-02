@@ -2436,6 +2436,9 @@ pub struct McpBrokerList {
 
 /// Where the fleet server proxies the pool's MCP for machines (machine tokens only).
 pub const POOL_MCP_PATH: &str = "/fleet/v1/pool-mcp";
+/// On an answer the broker passes on from the MCP server itself, whatever it says: not the fleet
+/// server's, nor a proxy's in front of it.
+pub const MCP_UPSTREAM_HEADER: &str = "x-pooltime-mcp-upstream";
 
 /// Where the fleet server's own MCP (`fleet_start`, `fleet_machines`) is, followed by the
 /// Claude Code profile id (machine tokens only).

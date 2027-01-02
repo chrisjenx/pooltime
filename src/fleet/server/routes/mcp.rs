@@ -740,6 +740,7 @@ async fn proxy_to(
     }
     // A reverse proxy in front of the fleet server must not hold an SSE stream back.
     out = out.header("x-accel-buffering", "no");
+    out = out.header(crate::fleet::proto::MCP_UPSTREAM_HEADER, "1");
     out.body(Body::from_stream(resp.bytes_stream()))
         .map_err(|e| internal(e.into()))
 }

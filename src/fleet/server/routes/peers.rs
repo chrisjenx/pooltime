@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -49,24 +49,6 @@ async fn send(
 ) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
     let now = Instant::now();
-    // Every attempt costs a token, refused or not, before any parsing.
-    let taken = state
-        .peer_sends
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take(&p.name, state.peer_clock(now));
-    if let Err(wait) = taken {
-        let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-        let mut resp = ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("too many messages from this machine: try again in {secs} s"),
-        )
-        .into_response();
-        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-            resp.headers_mut().insert("retry-after", v);
-        }
-        return Ok(resp);
-    }
     let body = axum::body::to_bytes(body, SEND_LIMIT)
         .await
         .map_err(|_| refused(SendRefusal::TooBig))?;
@@ -412,25 +394,18 @@ mod tests {
         assert_eq!(s, StatusCode::FORBIDDEN, "machines only");
     }
 
-    /// A fleet whose limiter never refills: the clock it reads stands still, so a burst that takes
-    /// long on a busy machine gets no token back.
-    fn fleet_with_held_clock(dir: &std::path::Path) -> Arc<FleetState> {
-        let state = fleet(dir);
-        *state.peer_clock.lock().unwrap() = Some(Instant::now());
-        state
-    }
-
+    /// A signed-in machine meets no rate limit: many sessions write through one.
     #[tokio::test]
-    async fn rate_limit_429_after_burst() {
+    async fn a_burst_of_messages_all_arrive() {
         let d = tempfile::tempdir().unwrap();
-        let state = fleet_with_held_clock(d.path());
+        let state = fleet(d.path());
         let (laptop, _) = two(&state).await;
         let ok = CommandResult {
             ok: true,
             ..CommandResult::default()
         };
         let (task, _) = answer_deliveries(&state, ok);
-        for _ in 0..crate::fleet::server::peers::SEND_BURST {
+        for _ in 0..100 {
             let (s, _, v) = post(
                 &state,
                 "/fleet/v1/peers/send",
@@ -440,17 +415,7 @@ mod tests {
             .await;
             assert_eq!(s, StatusCode::OK, "{v}");
         }
-        let (s, retry, v) = post(
-            &state,
-            "/fleet/v1/peers/send",
-            &laptop,
-            body("s-mini", "s-laptop"),
-        )
-        .await;
         task.abort();
-        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
-        assert_eq!(retry.as_deref(), Some("1"));
-        assert!(v["error"].is_string());
     }
 
     #[tokio::test]
@@ -502,31 +467,6 @@ mod tests {
             call_error(CallError::Timeout).0,
             StatusCode::GATEWAY_TIMEOUT
         );
-    }
-
-    #[tokio::test]
-    async fn refusals_cost_rate_limit_tokens() {
-        let d = tempfile::tempdir().unwrap();
-        let state = fleet_with_held_clock(d.path());
-        let (laptop, _) = two(&state).await;
-        for _ in 0..crate::fleet::server::peers::SEND_BURST {
-            let (s, _, _) = post(
-                &state,
-                "/fleet/v1/peers/send",
-                &laptop,
-                body("s-gone", "s-laptop"),
-            )
-            .await;
-            assert_eq!(s, StatusCode::NOT_FOUND);
-        }
-        let (s, _, _) = post(
-            &state,
-            "/fleet/v1/peers/send",
-            &laptop,
-            body("s-gone", "s-laptop"),
-        )
-        .await;
-        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

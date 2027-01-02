@@ -7,7 +7,9 @@
 //!   "headersHelper": "<pooltime> agent mcp header --fleet-dir <dir>"}`. Claude Code runs the
 //!   helper on each connection and sends the `Authorization` it prints (this machine's fleet
 //!   token), so the token is never written into `.claude.json`, and an `Authorization` from a
-//!   helper means Claude Code never starts its own OAuth for the server.
+//!   helper means Claude Code never starts its own OAuth for the server. While the agent's
+//!   loopback relay listens, `<server>` is the relay ([`super::mcp_relay`]) and the helper gives
+//!   a key only the relay takes.
 //! - A plugin's server (Slack's, Linear's `.mcp.json`) is a different source: Claude Code keeps
 //!   a user-scope server and a plugin server apart unless they point at the same URL, so the
 //!   broker's entry doesn't shadow it. The agent adds `{"serverUrl": "<upstream>"}` to the
@@ -635,6 +637,7 @@ pub fn apply_all(
     repo_wanted: &[RepoWanted],
     agreed: Agreed<'_>,
 ) -> Result<Applied> {
+    let _held = hold_entries();
     let before = load(place.state_dir, place.profile);
     let usable = |name: &str, upstream: &str| {
         let ok = valid_name(name) && deny_url(upstream).is_some();
@@ -1081,6 +1084,102 @@ struct Owned<'a> {
     is_kind: fn(&Value) -> bool,
 }
 
+/// Held while an `mcpServers` entry of the agent's and its record of it change together.
+static ENTRIES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hold_entries() -> std::sync::MutexGuard<'static, ()> {
+    ENTRIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Point the agent's entries in `place`'s profile that name `from` at `to` instead (the fleet
+/// server and the loopback relay, either way), and its records of them, without asking the
+/// server: the relay stopped or started listening, or an older agent takes over.
+pub fn repoint(place: &Place, from: &str, to: &str) -> Result<()> {
+    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+    // `v` at `to`, when it is an entry at `from`.
+    let moved = |v: &Value| {
+        let rest = v.get("url")?.as_str()?.strip_prefix(from)?;
+        let mut v = v.clone();
+        v["url"] = json!(rest.starts_with('/').then(|| format!("{to}{rest}"))?);
+        Some(v)
+    };
+    let _held = hold_entries();
+    let mut record = load(place.state_dir, place.profile);
+    let files = [
+        pool_file(place.state_dir, place.profile),
+        fleet_file(place.state_dir, place.profile),
+    ];
+    let mut single = files.map(|f| (load_state(&f), f));
+    // Only what is still as the agent wrote it, by name and scope: an entry changed since is the
+    // owner's.
+    let change = |servers: Option<&mut Value>, name: &str, written: &Value| -> bool {
+        let Some(cur) = servers.and_then(|s| s.get_mut(name)) else {
+            return false;
+        };
+        match moved(written).filter(|_| *cur == *written) {
+            Some(new) => {
+                *cur = new;
+                true
+            }
+            None => false,
+        }
+    };
+    if place.claude_json.exists() {
+        let mut keys = vec![SERVERS_KEY];
+        // Big: read only when something was written there.
+        if !record.projects.is_empty() {
+            keys.push(PROJECTS_KEY);
+        }
+        let out = crate::claude_code::patch_json_keys(place.claude_json, 0o600, &keys, |top| {
+            let mut changed = false;
+            for (n, w) in &record.written {
+                changed |= change(top.get_mut(SERVERS_KEY), n, w);
+            }
+            let names = [crate::claude_code::mcp::MCP_SERVER_NAME, FLEET_MCP_NAME];
+            for ((state, _), n) in single.iter().zip(names) {
+                if let Some(w) = &state.written {
+                    changed |= change(top.get_mut(SERVERS_KEY), n, w);
+                }
+            }
+            for (path, scope) in &record.projects {
+                for (n, w) in &scope.written {
+                    let servers = top
+                        .get_mut(PROJECTS_KEY)
+                        .and_then(|p| p.get_mut(path))
+                        .and_then(|p| p.get_mut(SERVERS_KEY));
+                    changed |= change(servers, n, w);
+                }
+            }
+            changed
+        })?;
+        // The records say what is in the file: left alone, the next pass finds its entries.
+        anyhow::ensure!(
+            !matches!(out, WriteOutcome::GaveUp),
+            "{} kept changing; left for the next pass",
+            place.claude_json.display()
+        );
+    }
+    let scopes = record.projects.values_mut().map(|s| &mut s.written);
+    for w in scopes
+        .chain([&mut record.written])
+        .flat_map(|m| m.values_mut())
+    {
+        if let Some(new) = moved(w) {
+            *w = new;
+        }
+    }
+    if record != Written::default() {
+        save(place.state_dir, place.profile, &record)?;
+    }
+    for (state, file) in &mut single {
+        if let Some(new) = state.written.as_ref().and_then(moved) {
+            state.written = Some(new);
+            save_state(place.state_dir, file, state)?;
+        }
+    }
+    Ok(())
+}
+
 fn load_state(file: &Path) -> PoolState {
     std::fs::read(file)
         .ok()
@@ -1100,6 +1199,7 @@ fn apply_owned(
     want: Option<Value>,
     why_not: Option<String>,
 ) -> Result<PoolState> {
+    let _held = hold_entries();
     let before = load_state(&o.file);
     if want.is_none() && before.written.is_none() && before.why_not == why_not {
         return Ok(before);
@@ -1273,17 +1373,26 @@ pub fn denied_project_servers(
     out
 }
 
-/// What `pooltime agent mcp header` prints for Claude Code: the fleet token as a bearer, but
-/// only for a request to this agent's own fleet server's proxy or its pool MCP (`server_url`,
-/// which Claude Code puts in `CLAUDE_CODE_MCP_SERVER_URL`), so the helper can't be pointed
-/// elsewhere. For the fleet's own MCP server also `session`, the one it is asked for.
+/// What `pooltime agent mcp header` prints for Claude Code: for the agent's loopback `relay`, the
+/// key it takes ([`super::mcp_relay::local_key`]); for the fleet `server` itself, the fleet token.
+/// Only for a request to the MCP endpoints of one of the two (`server_url`, which Claude Code puts
+/// in `CLAUDE_CODE_MCP_SERVER_URL`), so the helper can't be pointed elsewhere. For the fleet's own
+/// MCP server also `session`, the one it is asked for.
 pub fn header_json(
     server: &str,
+    relay: &str,
+    relay_key: impl FnOnce() -> Result<String>,
     token: &str,
     server_url: Option<&str>,
     session: Option<&str>,
 ) -> Result<String> {
-    let base = server.trim_end_matches('/');
+    let at_relay = server_url
+        .and_then(|u| u.strip_prefix(relay))
+        .is_some_and(|rest| rest.starts_with('/'));
+    let (base, key) = match at_relay {
+        true => (relay, relay_key()?),
+        false => (server.trim_end_matches('/'), token.to_owned()),
+    };
     let prefix = format!("{base}{PROXY_PREFIX}");
     let pool = format!("{base}{POOL_MCP_PATH}");
     let fleet = format!("{base}{FLEET_MCP_PREFIX}");
@@ -1295,7 +1404,7 @@ pub fn header_json(
             "refused: CLAUDE_CODE_MCP_SERVER_URL is not set (this is Claude Code's headersHelper for brokered MCP servers)"
         ),
     }
-    let mut headers = json!({ "Authorization": format!("Bearer {token}") });
+    let mut headers = json!({ "Authorization": format!("Bearer {key}") });
     let plain = |s: &&str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     let own = server_url.is_some_and(|u| u.starts_with(&fleet));
     if let Some(s) = session.filter(|_| own).filter(plain) {
@@ -1901,10 +2010,171 @@ mod tests {
         assert!(a.names.is_empty());
     }
 
+    const RELAY: &str = "http://127.0.0.1:3466";
+
+    fn key() -> Result<String> {
+        Ok("key-1".into())
+    }
+
+    /// At the relay a session shows a key of no use anywhere else, never the token.
+    #[test]
+    fn the_relay_gets_its_own_key_and_only_its_mcp_endpoints_do() {
+        let at = |u: &str| {
+            header_json(
+                "https://fleet.example.com",
+                RELAY,
+                key,
+                "tok-1",
+                Some(u),
+                Some("s1"),
+            )
+        };
+        for path in ["fleet-mcp/claude", "pool-mcp", "mcp/claude/linear"] {
+            let h = at(&format!("{RELAY}/fleet/v1/{path}")).unwrap();
+            assert!(!h.contains("tok-1"));
+            let v: Value = serde_json::from_str(&h).unwrap();
+            assert_eq!(v["Authorization"], "Bearer key-1");
+            let session = (path == "fleet-mcp/claude").then(|| json!("s1"));
+            assert_eq!(v.get(crate::fleet::proto::SESSION_HEADER).cloned(), session);
+        }
+        for no in [
+            format!("{RELAY}/v1/messages"),
+            format!("{RELAY}0/fleet/v1/pool-mcp"),
+            "http://127.0.0.1:9999/fleet/v1/pool-mcp".to_owned(),
+        ] {
+            assert!(at(&no).is_err(), "{no}");
+        }
+    }
+
+    /// The agent's entries follow the relay as it comes and goes; they stay the agent's.
+    #[test]
+    fn entries_move_to_the_relay_and_back() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+        );
+        let place = Place {
+            claude_json: &cj,
+            settings: &st,
+            state_dir: d.path(),
+            profile: "claude",
+            keep_denied: &[],
+        };
+        let linear = [Wanted {
+            name: "linear".into(),
+            upstream: "https://mcp.linear.example/mcp".into(),
+        }];
+        for base in [
+            "https://fleet.example.com",
+            RELAY,
+            "https://fleet.example.com",
+            RELAY,
+        ] {
+            let a = apply(&place, base, "h", &linear, None).unwrap();
+            assert!(a.released.is_empty(), "{base}");
+            assert!(
+                !apply_fleet(&place, Some(fleet_entry(base, "claude", "h")))
+                    .unwrap()
+                    .released
+            );
+            assert!(
+                !apply_pool(&place, Some(pool_entry(base, "h")), None)
+                    .unwrap()
+                    .released
+            );
+            let v: Value = serde_json::from_slice(&std::fs::read(&cj).unwrap()).unwrap();
+            let url = |n: &str| v["mcpServers"][n]["url"].as_str().unwrap().to_owned();
+            assert_eq!(url("linear"), format!("{base}/fleet/v1/mcp/claude/linear"));
+            assert_eq!(
+                url(FLEET_MCP_NAME),
+                format!("{base}/fleet/v1/fleet-mcp/claude")
+            );
+            assert_eq!(url("pooltime"), format!("{base}/fleet/v1/pool-mcp"));
+        }
+    }
+
+    /// What the relay does to them at once when it stops or starts listening: repo-bound entries
+    /// too, never anybody else's, and the next pass finds its own.
+    #[test]
+    fn entries_are_repointed_without_the_server() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+        );
+        let root = d.path().join("app");
+        let own = json!({"type": "http", "url": format!("{RELAY}/fleet/v1/pool-mcp")});
+        let mine = json!({"mcpServers": {"own": own}, "projects": {}, "theme": "dark"});
+        std::fs::write(&cj, mine.to_string()).unwrap();
+        let place = Place {
+            claude_json: &cj,
+            settings: &st,
+            state_dir: d.path(),
+            profile: "claude",
+            keep_denied: &[],
+        };
+        let server = "https://fleet.example.com";
+        let wanted = [Wanted {
+            name: "linear".into(),
+            upstream: "https://mcp.linear.example/mcp".into(),
+        }];
+        let bound = [RepoWanted {
+            name: "sentry".into(),
+            upstream: "https://mcp.sentry.example/mcp".into(),
+            repo: "git__github.com__me__app".into(),
+            roots: vec![root.clone()],
+        }];
+        let pass = |base: &str| {
+            let agreed = Agreed {
+                user: None,
+                projects: None,
+            };
+            let a = apply_all(&place, base, "h", &wanted, &bound, agreed).unwrap();
+            assert!(a.released.is_empty() && a.projects_released.is_empty());
+            let e = fleet_entry(base, "claude", "h");
+            assert!(!apply_fleet(&place, Some(e)).unwrap().released);
+        };
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&cj).unwrap()).unwrap();
+        pass(RELAY);
+        let at_relay = read();
+        repoint(&place, RELAY, server).unwrap();
+        let v = read();
+        let at = |v: &Value, n: &str| v["mcpServers"][n]["url"].as_str().unwrap().to_owned();
+        assert!(at(&v, "linear").starts_with(server));
+        assert!(at(&v, FLEET_MCP_NAME).starts_with(server));
+        let sentry = &v["projects"][root.to_str().unwrap()]["mcpServers"]["sentry"]["url"];
+        assert!(sentry.as_str().unwrap().starts_with(server), "{v}");
+        assert_eq!(v["mcpServers"]["own"], own);
+        assert_eq!(v["theme"], "dark");
+        // The pass after it, either way, still knows them as the agent's.
+        pass(server);
+        assert_eq!(read(), v);
+        pass(RELAY);
+        assert_eq!(read(), at_relay);
+        // A file that can't be written leaves the records as they were: the agent's entries are
+        // still its own once it can.
+        let good = std::fs::read(&cj).unwrap();
+        std::fs::write(&cj, "{half").unwrap();
+        assert!(repoint(&place, RELAY, server).is_err());
+        std::fs::write(&cj, good).unwrap();
+        pass(server);
+        // An entry the owner gave a helper of their own is theirs, at whatever address.
+        let mut v = read();
+        v["mcpServers"]["linear"]["headersHelper"] = json!("mine");
+        std::fs::write(&cj, v.to_string()).unwrap();
+        repoint(&place, server, RELAY).unwrap();
+        let after = read();
+        assert_eq!(after["mcpServers"]["linear"], v["mcpServers"]["linear"]);
+        assert!(at(&after, FLEET_MCP_NAME).starts_with(RELAY));
+    }
+
     #[test]
     fn the_header_is_only_given_for_this_fleet_servers_proxy() {
         let ok = header_json(
             "https://fleet.example.com/",
+            RELAY,
+            key,
             "tok-1",
             Some("https://fleet.example.com/fleet/v1/mcp/claude-personal/slack"),
             Some("s1"),
@@ -1916,13 +2186,15 @@ mod tests {
         );
         let e = header_json(
             "https://fleet.example.com",
+            RELAY,
+            key,
             "tok-1",
             Some("https://evil.example/fleet/v1/mcp/x/y"),
             None,
         )
         .unwrap_err();
         assert!(!format!("{e:#}").contains("tok-1"));
-        assert!(header_json("https://fleet.example.com", "tok-1", None, None).is_err());
+        assert!(header_json("https://fleet.example.com", RELAY, key, "tok-1", None, None).is_err());
     }
 
     /// The state saved before the write names a new server; if that write then fails, the next
@@ -2766,6 +3038,8 @@ mod tests {
     fn the_header_is_given_for_the_pool_mcp_too() {
         assert!(header_json(
             "https://fleet.example.com",
+            RELAY,
+            key,
             "tok-1",
             Some("https://fleet.example.com/fleet/v1/pool-mcp"),
             None
@@ -2773,6 +3047,8 @@ mod tests {
         .is_ok());
         assert!(header_json(
             "https://fleet.example.com",
+            RELAY,
+            key,
             "tok-1",
             Some("https://fleet.example.com/fleet/v1/pool-mcp-evil"),
             None
@@ -2782,7 +3058,17 @@ mod tests {
 
     #[test]
     fn header_helper_allows_the_fleet_mcp_path() {
-        let ok = |u: &str| header_json("https://fleet.example.com", "tok-1", Some(u), None).is_ok();
+        let ok = |u: &str| {
+            header_json(
+                "https://fleet.example.com",
+                RELAY,
+                key,
+                "tok-1",
+                Some(u),
+                None,
+            )
+            .is_ok()
+        };
         assert!(ok(
             "https://fleet.example.com/fleet/v1/fleet-mcp/claude-personal"
         ));
@@ -2798,7 +3084,14 @@ mod tests {
     fn the_session_goes_to_the_fleets_own_tools_only() {
         let says = |path: &str, session: &str| {
             let url = format!("https://fleet.example.com/fleet/v1/{path}");
-            let h = header_json("https://fleet.example.com", "t", Some(&url), Some(session));
+            let h = header_json(
+                "https://fleet.example.com",
+                RELAY,
+                key,
+                "t",
+                Some(&url),
+                Some(session),
+            );
             let v: Value = serde_json::from_str(&h.unwrap()).unwrap();
             v.get(crate::fleet::proto::SESSION_HEADER).cloned()
         };
