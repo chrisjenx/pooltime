@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime"
-version = "1.96.0"
+version = "1.97.0"
 dependencies = [
  "age",
  "alacritty_terminal",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin"
-version = "1.96.0"
+version = "1.97.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin-slack"
-version = "1.96.0"
+version = "1.97.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-release-sign"
-version = "1.96.0"
+version = "1.97.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",

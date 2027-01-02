@@ -1,5 +1,52 @@
 # Changelog
 
+## [1.97.0](https://github.com/chrisjenx/pooltime/compare/v1.96.0...v1.97.0) (2027-01-02)
+
+
+### Features
+
+* **app:** an assistant's page shows what a session asks, and you answer it there ([#941](https://github.com/chrisjenx/pooltime/issues/941)) ([90bb3a4](https://github.com/chrisjenx/pooltime/commit/90bb3a48e367d5f1bca69acca1acf321146953bf))
+* **fleet:** an assistant from the pool alone, on one Mac ([#974](https://github.com/chrisjenx/pooltime/issues/974)) ([3e4740d](https://github.com/chrisjenx/pooltime/commit/3e4740dff0afd313cac26d1ccf44474563642b0e))
+* **fleet:** an assistant's list says what its sessions run on, and when a smaller model pays ([#915](https://github.com/chrisjenx/pooltime/issues/915)) ([f1888a8](https://github.com/chrisjenx/pooltime/commit/f1888a8c6f21a0dfcf1ace2b40427839a4bccd8b))
+* the import from bro-cli (`pooltime import bro`, `pooltime setup --import-bro`) is gone ([c88ae95](https://github.com/chrisjenx/pooltime/commit/c88ae95f07fa0a5146a868990738305ba3119e34))
+* **view:** paste or drop a picture into the line on an assistant's page ([#934](https://github.com/chrisjenx/pooltime/issues/934)) ([d3633b0](https://github.com/chrisjenx/pooltime/commit/d3633b00c719848b5e1352570d997325d3dbb6fa))
+
+
+### Bug Fixes
+
+* **app:** a message no longer waits for a question that is over ([#918](https://github.com/chrisjenx/pooltime/issues/918)) ([25f8781](https://github.com/chrisjenx/pooltime/commit/25f87811b2a85001c538be9adcb22e7e90c91fe6))
+* **app:** a new question with the same words as the answered one shows ([#980](https://github.com/chrisjenx/pooltime/issues/980)) ([b068b1c](https://github.com/chrisjenx/pooltime/commit/b068b1ca59912a7f3b1fa59ffa070de56b4760d9))
+* **app:** a question right after a reply shows ([#966](https://github.com/chrisjenx/pooltime/issues/966)) ([759ac40](https://github.com/chrisjenx/pooltime/commit/759ac40b0583a836809530559b4ee81a43b48464)), refs [#926](https://github.com/chrisjenx/pooltime/issues/926)
+* **fleet:** a "needs you" whose script has ended is no longer asked of you ([#996](https://github.com/chrisjenx/pooltime/issues/996)) ([14b971a](https://github.com/chrisjenx/pooltime/commit/14b971a49d5ac190e24d7f9b8245faa22ea5a2ae)), refs [#993](https://github.com/chrisjenx/pooltime/issues/993)
+* **fleet:** a connection to the fleet server that went silent is replaced within half a minute ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** a conversation open in the app goes on after its session moves ([#922](https://github.com/chrisjenx/pooltime/issues/922)) ([372e040](https://github.com/chrisjenx/pooltime/commit/372e0409fdb00c0527ca3791d5889782b27b43ab)), refs [#917](https://github.com/chrisjenx/pooltime/issues/917)
+* **fleet:** a conversation opened during a move loads once the session is there ([#944](https://github.com/chrisjenx/pooltime/issues/944)) ([d7e581b](https://github.com/chrisjenx/pooltime/commit/d7e581bc89efa5a22226355a78c81787237daaef)), refs [#924](https://github.com/chrisjenx/pooltime/issues/924)
+* **fleet:** a machine that left the fleet no longer holds back the others' updates ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** a machine's sessions stay reachable when its Claude Code can't be asked for its version ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** a message kept for an away machine no longer answers a question asked meanwhile ([#930](https://github.com/chrisjenx/pooltime/issues/930)) ([d67133a](https://github.com/chrisjenx/pooltime/commit/d67133a9579222672c1ff5d84714098406b2b4ae)), refs [#923](https://github.com/chrisjenx/pooltime/issues/923)
+* **fleet:** a project's memory index keeps its lines when the memory folder was gone on one machine ([#970](https://github.com/chrisjenx/pooltime/issues/970)) ([3ac1a6c](https://github.com/chrisjenx/pooltime/commit/3ac1a6c8032014bff68c3176fd81aaca3190224c))
+* **fleet:** a question's phone notification that a limit holds back goes later ([#960](https://github.com/chrisjenx/pooltime/issues/960)) ([0f9f94f](https://github.com/chrisjenx/pooltime/commit/0f9f94ffd01efb40186aedf2e8b9ef18e1e8af01)), refs [#927](https://github.com/chrisjenx/pooltime/issues/927)
+* **fleet:** a reply that wakes a session arrives also when its process crashed before it had read it ([#975](https://github.com/chrisjenx/pooltime/issues/975)) ([0d06f82](https://github.com/chrisjenx/pooltime/commit/0d06f82d2121d51e71d8c32e73dc635d08c3f4e6))
+* **fleet:** a session's tools come back after a refusal, and signed-in callers meet no rate limit ([#961](https://github.com/chrisjenx/pooltime/issues/961)) ([409c683](https://github.com/chrisjenx/pooltime/commit/409c683dae7a497016fd19cb891a05631be5791c))
+* **fleet:** a slow answer no longer counts as a broken direct path ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** an answered permission prompt no longer stays open after a power cut ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** an MCP sign-in is kept when the browser closes before it is done ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** changing a session's model keeps Allow and Deny on its open prompt ([#964](https://github.com/chrisjenx/pooltime/issues/964)) ([572feb5](https://github.com/chrisjenx/pooltime/commit/572feb59c9dd5215ef3e05f67dabbd7186427d5f)), refs [#928](https://github.com/chrisjenx/pooltime/issues/928)
+* **fleet:** finished worktrees no longer stay for a space in an ignored file's name or a second pull request ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** fleet_start says when a session may have started all the same ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** history before a very large message can be reached, and the file search finds names with accents ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** pooltime ssh no longer cuts off the end of a command's output for a slow reader ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** rewind works on the current conversation after a /clear ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **fleet:** the pictures of a question stay until it is answered ([#908](https://github.com/chrisjenx/pooltime/issues/908)) ([b59b4e8](https://github.com/chrisjenx/pooltime/commit/b59b4e817885538ecfc9e23a2e94f15deb6abf1a)), refs [#844](https://github.com/chrisjenx/pooltime/issues/844) [#763](https://github.com/chrisjenx/pooltime/issues/763)
+* **fleet:** the rule tells sessions to read many GitHub runs only once ([#984](https://github.com/chrisjenx/pooltime/issues/984)) ([f7d3eb7](https://github.com/chrisjenx/pooltime/commit/f7d3eb796e563b9362ec1d0a3a68f7b624ac1f6b))
+* **fleet:** what a clone or a move to the trash left when the agent ended in the middle goes too ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* pooltime's writes to Claude Code's files aren't lost while it saves them ([#989](https://github.com/chrisjenx/pooltime/issues/989)) ([8fb923d](https://github.com/chrisjenx/pooltime/commit/8fb923da288a388695c2c54e3a4436c663098075)), refs [#983](https://github.com/chrisjenx/pooltime/issues/983)
+* **sync:** a file kept when a machine joined is no longer deleted at the agent's next restart ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **sync:** a script made executable is so on every machine, and the bit no longer flips back and forth ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **sync:** the seed's files win also when its first try to send them failed ([58ac152](https://github.com/chrisjenx/pooltime/commit/58ac1521184a3f3c762f22ef7c0c3c81225994fd))
+* **view:** a file path on an assistant's page opens its file ([#947](https://github.com/chrisjenx/pooltime/issues/947)) ([bc78bdf](https://github.com/chrisjenx/pooltime/commit/bc78bdf41f496861fac5b2b3fbc2a1325faf937b))
+* **view:** small gaps: keys while a task is typed, a blip on opening, the window's title ([#912](https://github.com/chrisjenx/pooltime/issues/912)) ([a861cc5](https://github.com/chrisjenx/pooltime/commit/a861cc5445e29a2dcb8c3c64ec6cff92e811d9a7)), refs [#837](https://github.com/chrisjenx/pooltime/issues/837)
+
 ## [1.96.0](https://github.com/chrisjenx/pooltime/compare/v1.95.0...v1.96.0) (2027-01-01)
 
 
