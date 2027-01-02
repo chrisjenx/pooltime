@@ -1071,14 +1071,18 @@ impl Registry {
     }
 
     /// The oldest of these shell waits of `session_id` that the owner didn't dismiss. One whose
-    /// shell has ended doesn't come up now, but stays if it showed.
+    /// shell has ended doesn't come up now, but stays if it showed. It says that it ended only once
+    /// no other of these still runs: the session waits until then, and this is the flag it shows.
     fn shells_flag(&self, session_id: &str, waits: &[ShellWait]) -> Option<NeedsYou> {
         let dismissed = self.dismissed_shells.get(session_id);
         let shown = self.shown_shells.get(session_id);
         let delayed = self.delayed_shells.get(session_id);
+        let open = |w: &&ShellWait| !dismissed.is_some_and(|d| d.contains(&w.shell_id));
+        let says = |w: &&ShellWait| super::needs_you::one_line(&w.what).is_some();
+        let runs = waits.iter().filter(open).filter(says).any(|w| !w.ended);
         waits
             .iter()
-            .filter(|w| !dismissed.is_some_and(|d| d.contains(&w.shell_id)))
+            .filter(open)
             .filter(|w| !w.ended || shown == Some(&w.shell_id))
             .filter_map(|w| {
                 Some(NeedsYou {
@@ -1087,7 +1091,7 @@ impl Registry {
                     source: FlagSource::Shell,
                     shell_id: Some(w.shell_id.clone()),
                     since: w.since,
-                    ended: w.ended,
+                    ended: w.ended && !runs,
                     told: self.told_of(session_id, &w.shell_id),
                     not_before: delayed
                         .filter(|(shells, _)| shells.contains(&w.shell_id))
@@ -3653,6 +3657,41 @@ mod tests {
         assert_eq!(shown(&r), b1(false), "it still runs");
         r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
         assert_eq!(shown(&r), None);
+    }
+
+    #[test]
+    fn views_are_told_that_a_flag_s_shell_ended() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let sent = |r: &mut Registry| {
+            let v: serde_json::Value = serde_json::from_str(&r.snapshot_json(t0)).unwrap();
+            v["sessions"][0]["needs_you"].clone()
+        };
+        r.report("a", waiting(vec![wait("b1", 10)]), t0);
+        assert_eq!(sent(&mut r).get("ended"), None, "{}", sent(&mut r));
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(sent(&mut r)["ended"], true, "{}", sent(&mut r));
+    }
+
+    #[test]
+    fn a_flag_is_not_ended_while_another_shell_of_its_session_waits() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let shown = |r: &Registry| flag(r, t0).map(|f| (f.shell_id.unwrap_or_default(), f.ended));
+        let b1 = |ended| Some(("b1".to_owned(), ended));
+        r.report("a", waiting(vec![wait("b1", 10), wait("b2", 20)]), t0);
+        assert_eq!(shown(&r), b1(false));
+        // The same flag goes on, so that no reminder or push starts over as one script is
+        // started again, and it counts: the session still waits.
+        r.report("a", waiting(vec![over(wait("b1", 10)), wait("b2", 20)]), t0);
+        assert_eq!(shown(&r), b1(false));
+        let both = vec![over(wait("b1", 10)), over(wait("b2", 20))];
+        r.report("a", waiting(both), t0);
+        assert_eq!(shown(&r), b1(true));
+        // One the owner dismissed waits for nothing.
+        r.dismiss_shell("s1", "b2");
+        r.report("a", waiting(vec![over(wait("b1", 10)), wait("b2", 20)]), t0);
+        assert_eq!(shown(&r), b1(true));
     }
 
     #[test]

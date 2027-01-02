@@ -1161,7 +1161,15 @@ impl App {
         let Some(p) = &self.lists.page else {
             return;
         };
-        let over = |k: &Key| !self.can_change(k) && self.held(k).is_none() && !self.waits(k);
+        // The question of a script that has ended isn't over while its flag is up.
+        let paused = |k: &Key| {
+            let flag = matches!(k, Key::Need(_, Need::Flag(_))) && !self.lists.is_given(k);
+            let s = k.session().and_then(|id| data::session(self, id));
+            let ended = s.is_some_and(|s| s.info.needs_you.as_ref().is_some_and(|f| f.ended));
+            flag && ended && self.still_listed(k)
+        };
+        let over =
+            |k: &Key| !self.can_change(k) && self.held(k).is_none() && !self.waits(k) && !paused(k);
         // One that was answered elsewhere, or that nobody needs any more, says so in its row.
         let closes = p.open_question();
         let closes = closes.filter(|k| over(k) || p.elsewhere.as_ref() == Some(k));

@@ -970,7 +970,9 @@ key there 5 seconds or more after it came up. Another session's text that is cut
 key, there or in the list, it is off the bottom row, and it stays bright in the list. Once seen it is grey, on one line, in every view and the app, and no phone gets
 it. It makes way for something newer: a question, a flag, other news, the session's result, or your next prompt.
 
-A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
+A session shows one flag at a time: its agent's first, then a waiting shell's. Once no shell of it that
+waits on you runs any more, the flag stays listed briefly, in case one is started again, but "For you" no
+longer asks it of you. An agent can raise a
 dismissed flag again. A shell's stays away for that shell. When the agent's is settled, replaced or dismissed,
 that of a shell running behind it shows once no other covers it. The two often say the same in other words, so it is
 pushed only if the shell runs 2 minutes later. One whose shell has just ended shows if it is started again, unless

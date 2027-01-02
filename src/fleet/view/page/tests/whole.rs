@@ -796,6 +796,20 @@ fn a_refused_answer_closes_nothing_for_good() {
     p.has("2 ✎ later");
 }
 
+/// A script that is polled over and over ends now and then: the question isn't over for that.
+#[test]
+fn a_script_that_ends_leaves_the_question_being_answered_open() {
+    let (mut p, mut f, key) = at_flag();
+    p.key(KeyCode::Char('2'));
+    p.write("my phone is broken");
+    of(&mut f, "cart").info.needs_you.as_mut().unwrap().ended = true;
+    p.app.set_snapshot(f);
+    assert_eq!(p.page().open_question(), Some(&key));
+    p.key(KeyCode::Enter);
+    let (_, way) = p.way();
+    assert!(matches!(way, Way::Flag { .. }), "{way:?}");
+}
+
 /// What they typed is theirs, also when what it was for is gone.
 #[test]
 fn own_words_to_what_is_gone_are_in_the_field() {
