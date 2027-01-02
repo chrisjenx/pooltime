@@ -15,12 +15,15 @@
 //! connection was made, or the answer was a 429.
 //!
 //! A caller shows the relay's [`Key`] and the relay sends the machine's token itself, so Claude
-//! Code never holds the token. The key is a new one each time the relay starts listening: another
-//! user of the machine who took the port while the agent was away, and was shown the key, has
-//! nothing once the agent is back. Claude Code answers the 401 its old key then gets by asking
-//! its `headersHelper` again and repeating the request (seen with 2.1.358). What such a program
-//! answers meanwhile can't be told from the relay's own answers.
+//! Code never holds the token. Another user of the machine can take the port while the agent is
+//! away and be shown the key, even the next one (on a connection kept open until the agent is
+//! back). So the relay also asks the kernel whose process is connected ([`super::same_user`]) and
+//! takes only its own user's: the key is of no use to anybody else. It is a new one each time the
+//! relay starts listening all the same; Claude Code answers the 401 its old key then gets by
+//! asking its `headersHelper` again and repeating the request (seen with 2.1.358). What a program
+//! that took the port answers meanwhile can't be told from the relay's own answers.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -28,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::{ConnectInfo, Request};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt;
@@ -54,6 +57,9 @@ const BODY_LIMIT: usize = 16 << 20;
 /// The file in the agent's fleet folder that holds the relay's key (0600).
 pub(crate) const KEY_FILE: &str = "mcp-relay.key";
 
+/// How long until a key that couldn't be written is tried again.
+pub(super) const KEY_RETRY: Duration = Duration::from_secs(5);
+
 /// What a session shows the relay instead of the machine's token: of no use anywhere else, nor
 /// after the relay listens anew.
 #[derive(Clone)]
@@ -71,15 +77,28 @@ impl Key {
         }
     }
 
-    /// Take a new one: the relay has its port and is about to answer.
-    pub(super) fn renew(&self) {
+    /// Take a new one: the relay has its port and is about to answer. `false`, with the one there
+    /// was kept, when sessions can't be given it.
+    pub(super) fn renew(&self) -> bool {
         let new = random();
         if let Some(f) = &self.file {
             if let Err(e) = crate::fsutil::atomic_write(f, new.as_bytes(), 0o600) {
-                tracing::error!("mcp relay: sessions can't be given its key: {e:#}");
+                tracing::error!("mcp relay: sessions can't be given its key, trying again: {e:#}");
+                return false;
             }
         }
         *self.now.lock().unwrap_or_else(|e| e.into_inner()) = new;
+        true
+    }
+
+    /// Try [`Key::renew`] until it works.
+    pub(super) async fn renew_every(&self, wait: Duration) {
+        loop {
+            tokio::time::sleep(wait).await;
+            if self.renew() {
+                return;
+            }
+        }
     }
 
     fn is(&self, shown: &str) -> bool {
@@ -179,8 +198,29 @@ fn outbound_headers(inbound: &HeaderMap, token: &str) -> HeaderMap {
     out
 }
 
+/// Whether a process of the agent's own user is at the other end, `peer`.
+async fn from_this_user(relay: &Relay, peer: Option<ConnectInfo<SocketAddr>>) -> bool {
+    let (Some(ConnectInfo(SocketAddr::V4(client))), Some(SocketAddr::V4(at))) = (peer, relay.at)
+    else {
+        return false;
+    };
+    let ours = relay.mcp_caller;
+    tokio::task::spawn_blocking(move || ours(client, at))
+        .await
+        .unwrap_or(false)
+}
+
 /// Relay `req` (its `Host` and `Origin` already checked), whose path is [`relayed`].
 pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
+    let peer = req.extensions().get().copied();
+    if !from_this_user(relay, peer).await {
+        // Not a 4xx, which ends a session's connection for good: should the kernel not have told,
+        // the next try may do.
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "only for programs of the user the agent runs as",
+        );
+    }
     let shown = req
         .headers()
         .get(header::AUTHORIZATION)
