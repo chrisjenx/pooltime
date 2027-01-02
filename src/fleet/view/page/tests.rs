@@ -15,6 +15,7 @@ mod drawn;
 mod jump;
 mod leaves;
 mod levels;
+mod paste;
 mod press;
 mod scripts;
 pub(in crate::fleet::view) mod setup;
@@ -734,6 +735,7 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
         send_id,
         about,
         missing: false,
+        pictures: None,
     }) = p.key(KeyCode::Enter)
     else {
         panic!("it was not sent");

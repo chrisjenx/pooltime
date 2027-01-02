@@ -1110,10 +1110,19 @@ async fn came(seen: &Mutex<String>, what: &str) {
     }
 }
 
+/// What the fake agent saw.
+#[derive(Default)]
+struct Agent {
+    /// It asked for commands again after it had the conversation's watch: a wait is open.
+    waiting: AtomicBool,
+    /// The waits the server ended with no command.
+    emptied: AtomicUsize,
+}
+
 /// Machine `mini` with session `s1`, as its agent would serve it: it reports, waits for commands
-/// for as long as the server lets it, and answers them. `emptied` counts the waits the server
-/// ended with no command.
-async fn agent(f: &FleetHome, token: &str, emptied: &AtomicUsize) {
+/// for as long as the server lets it, and answers them. A task of its own: the test's restart
+/// blocks the one it runs in.
+async fn agent(base: String, cert: String, token: String, saw: Arc<Agent>) {
     use pooltime::fleet::proto::{SessionInfo, PROTOCOL_VERSION, VERSION_HEADER};
     let mut m = crate::fleet_server::machine("mini", &[], 0);
     m.capabilities.push("transcript".into());
@@ -1123,24 +1132,27 @@ async fn agent(f: &FleetHome, token: &str, emptied: &AtomicUsize) {
         ..Default::default()
     }];
     let m = serde_json::to_value(m).unwrap();
-    let cert = f.tls().cert_pem;
+    // A client per call, as `FleetHome::call` has it. A call that fails is the restart's gap.
+    let call = |method: reqwest::Method, path: String| {
+        pooltime::fleet::tls::pinned_client(&cert)
+            .unwrap()
+            .request(method, format!("{base}{path}"))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&token)
+    };
     let reports = async {
         loop {
-            f.call("POST", "/fleet/v1/report", Some(token), m.clone())
-                .await;
+            let report = call(reqwest::Method::POST, "/fleet/v1/report".into());
+            let _ = report.json(&m).send().await;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
     let commands = async {
+        let mut watched = false;
         loop {
-            let http = pooltime::fleet::tls::pinned_client(&cert).unwrap();
-            let polled = http
-                .get(format!("{}/fleet/v1/commands?wait=60", f.base))
-                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
-                .bearer_auth(token)
-                .send()
-                .await;
-            let cmds = match polled {
+            let poll = call(reqwest::Method::GET, "/fleet/v1/commands?wait=60".into()).send();
+            saw.waiting.fetch_or(watched, Ordering::SeqCst);
+            let cmds = match poll.await {
                 Ok(r) if r.status().is_success() => r.json::<Vec<Value>>().await.unwrap(),
                 // Nobody listens, or a server that hasn't heard from this machine yet.
                 _ => {
@@ -1149,20 +1161,14 @@ async fn agent(f: &FleetHome, token: &str, emptied: &AtomicUsize) {
                 }
             };
             if cmds.is_empty() {
-                emptied.fetch_add(1, Ordering::SeqCst);
+                saw.emptied.fetch_add(1, Ordering::SeqCst);
             }
             for cmd in cmds {
+                watched |= cmd["command"]["kind"] == "transcript_watch";
                 let page = json!({"ok": true, "transcript": {"entries": [], "after": 100}});
                 let path = format!("/fleet/v1/commands/{}/result", cmd["id"].as_str().unwrap());
-                // Not `call`: a command of the old server is unknown to the new one.
-                let _ = pooltime::fleet::tls::pinned_client(&cert)
-                    .unwrap()
-                    .post(format!("{}{path}", f.base))
-                    .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
-                    .bearer_auth(token)
-                    .json(&page)
-                    .send()
-                    .await;
+                // A command of the old server is unknown to the new one: no matter.
+                let _ = call(reqwest::Method::POST, path).json(&page).send().await;
             }
         }
     };
@@ -1188,59 +1194,63 @@ async fn a_followed_list_goes_on_after_a_restart_while_an_answer_is_in_flight() 
     let code = json!({ "code": JoinCode::decode(&code).unwrap().code });
     let joined = f.call("POST", "/fleet/v1/join", None, code).await;
     let phone = joined["token"].as_str().unwrap();
-    let emptied = AtomicUsize::new(0);
-
-    let checks = async {
-        let (list, list_ends) = follows(&f, phone, "/fleet/v1/events").await;
-        came(&list, "a session").await;
-        let conversation = "/fleet/v1/sessions/s1/transcript";
-        let (talk, talk_ends) = follows(&f, phone, conversation).await;
-        came(&talk, "event: history").await;
-
-        // An answer of the pool that takes its time, as those of working sessions do.
-        // Not `slow_stream`: its client gives up on a pause as long as this one.
-        let answer = reqwest::Client::new()
-            .post(format!("http://{}{MESSAGES}", f.h.addr()))
-            .header("content-type", "application/json")
-            .body(stream_body().to_string())
-            .send();
-        let answer = tokio::spawn(async move {
-            let r = answer.await.unwrap();
-            (r.status().as_u16(), r.text().await.unwrap())
-        });
-        tokio::task::block_in_place(|| {
-            wait_for("the upstream to see it", || {
-                !fake.requests_to(MESSAGES).is_empty()
-            });
-        });
-        let gen1 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
-
-        let ended = tokio::time::timeout(BUDGET, async { tokio::join!(list_ends, talk_ends) });
-        let (list_ends, talk_ends) = ended.await.expect("the old server still feeds the phone");
-        assert!(list_ends.unwrap() && talk_ends.unwrap(), "cut, not ended");
+    let saw: Arc<Agent> = Arc::default();
+    let cert = f.tls().cert_pem;
+    let agent = tokio::spawn(agent(f.base.clone(), cert, mini, saw.clone()));
+    let (list, list_ends) = follows(&f, phone, "/fleet/v1/events").await;
+    came(&list, "a session").await;
+    let conversation = "/fleet/v1/sessions/s1/transcript";
+    let (talk, talk_ends) = follows(&f, phone, conversation).await;
+    came(&talk, "event: history").await;
+    let start = Instant::now();
+    while !saw.waiting.load(Ordering::SeqCst) {
         assert!(
-            emptied.load(Ordering::SeqCst) >= 1,
-            "the machine's wait for commands stayed with the old server"
+            start.elapsed() < BUDGET,
+            "the machine doesn't wait for commands"
         );
-        assert!(!answer.is_finished(), "the answer was still in flight");
-
-        // What the phone gets on connecting again, at once: the machine there and its session.
-        let (list, _) = follows(&f, phone, "/fleet/v1/events").await;
-        came(&list, "\n\n").await;
-        let first = list.lock().unwrap().clone();
-        let first = first.split("\n\n").next().unwrap();
-        assert!(first.contains("a session"), "{first}");
-        assert!(!first.contains(r#""online":false"#), "{first}");
-        let (talk, _) = follows(&f, phone, &format!("{conversation}?after=100")).await;
-        came(&talk, "event: history").await;
-
-        let (status, text) = answer.await.expect("never cut");
-        assert_eq!(status, 200, "{text}");
-        assert!(text.contains("message_stop"), "{text}");
-        tokio::task::block_in_place(|| wait_gone(gen1));
-    };
-    tokio::select! {
-        () = checks => {}
-        () = agent(&f, &mini, &emptied) => unreachable!("an agent never ends"),
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+
+    // An answer of the pool that takes its time, as those of working sessions do.
+    // Not `slow_stream`: its client gives up on a pause as long as this one.
+    let answer = reqwest::Client::new()
+        .post(format!("http://{}{MESSAGES}", f.h.addr()))
+        .header("content-type", "application/json")
+        .body(stream_body().to_string())
+        .send();
+    let answer = tokio::spawn(async move {
+        let r = answer.await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    });
+    tokio::task::block_in_place(|| {
+        wait_for("the upstream to see it", || {
+            !fake.requests_to(MESSAGES).is_empty()
+        });
+    });
+    let gen1 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
+
+    let ended = tokio::time::timeout(BUDGET, async { tokio::join!(list_ends, talk_ends) });
+    let (list_ends, talk_ends) = ended.await.expect("the old server still feeds the phone");
+    assert!(list_ends.unwrap() && talk_ends.unwrap(), "cut, not ended");
+    assert!(
+        saw.emptied.load(Ordering::SeqCst) >= 1,
+        "the machine's wait for commands stayed with the old server"
+    );
+    assert!(!answer.is_finished(), "the answer was still in flight");
+
+    // What the phone gets on connecting again, at once: the machine there and its session.
+    let (list, _) = follows(&f, phone, "/fleet/v1/events").await;
+    came(&list, "\n\n").await;
+    let first = list.lock().unwrap().clone();
+    let first = first.split("\n\n").next().unwrap();
+    assert!(first.contains("a session"), "{first}");
+    assert!(!first.contains(r#""online":false"#), "{first}");
+    let (talk, _) = follows(&f, phone, &format!("{conversation}?after=100")).await;
+    came(&talk, "event: history").await;
+
+    let (status, text) = answer.await.expect("never cut");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("message_stop"), "{text}");
+    tokio::task::block_in_place(|| wait_gone(gen1));
+    agent.abort();
 }
