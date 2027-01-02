@@ -39,7 +39,7 @@
 //!
 //! Nothing here logs a body, a key or a token.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -53,6 +53,7 @@ use axum::Router;
 use futures_util::{StreamExt, TryStreamExt};
 use tokio::net::TcpListener;
 
+use super::same_user::{Caller, Door};
 use super::AgentConfig;
 use crate::fleet::proto::{CLIENT_AUTH_HEADER, INFERENCE_PATH, PROTOCOL_VERSION, VERSION_HEADER};
 use crate::fleet::route::{self, Http};
@@ -109,8 +110,6 @@ pub struct Relay {
     pub(super) mcp_key: super::mcp_relay::Key,
     /// Whether a connection (its two ends) is from this user's own processes (tests replace it).
     pub(super) mcp_caller: fn(SocketAddrV4, SocketAddrV4) -> bool,
-    /// Where the relay listens, once it does.
-    pub(super) at: Option<SocketAddr>,
     /// How long a tool request that can't get through is tried again (tests shorten it).
     pub(super) mcp_hold: Duration,
     /// Tool requests are being held: logged once per stretch.
@@ -157,7 +156,6 @@ impl Relay {
             retry_for: RETRY_FOR,
             mcp_key: super::mcp_relay::Key::new(None),
             mcp_caller: super::same_user::ours,
-            at: None,
             mcp_hold: super::mcp_relay::HOLD,
             mcp_held: Arc::default(),
             failing: Arc::default(),
@@ -212,12 +210,11 @@ impl Relay {
     }
 
     /// Serve with the key there is.
-    pub(super) async fn serve_as_is(mut self, listener: TcpListener) -> std::io::Result<()> {
-        self.at = Some(listener.local_addr()?);
+    pub(super) async fn serve_as_is(self, listener: TcpListener) -> std::io::Result<()> {
         let app = self
             .router()
-            .into_make_service_with_connect_info::<SocketAddr>();
-        axum::serve(listener, app).await
+            .into_make_service_with_connect_info::<Caller>();
+        axum::serve(Door(listener), app).await
     }
 }
 

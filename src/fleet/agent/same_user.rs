@@ -4,11 +4,161 @@
 //! `127.0.0.1` too. The kernel knows: on macOS the open sockets of this user's processes (those
 //! of other users can't be read, so a match is proof), on Linux the owner of each socket in
 //! `/proc/net/tcp`. Anything that can't be told is a no.
+//!
+//! Both name a connection by its two ends, which another program can have once the connection is
+//! gone. So [`Caller::is`] looks only after a connection this side accepted, and then makes sure
+//! that one is still there: as long as it is, nobody else can have had its two ends.
 
-use std::net::SocketAddrV4;
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::os::fd::AsRawFd;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
-/// Whether the connection from `client` to `server`, both on this machine, was made by a process
-/// of the user this one runs as. Reads the kernel's tables: call it where blocking is allowed.
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+
+/// A listener whose connections can be asked who made them ([`Caller`], as connect info).
+pub struct Door(pub TcpListener);
+
+impl Listener for Door {
+    type Io = Conn;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Conn, SocketAddr) {
+        let (stream, client) = Listener::accept(&mut self.0).await;
+        let conn = Conn {
+            open: Arc::new(Mutex::new(Some(stream.as_raw_fd()))),
+            stream,
+        };
+        (conn, client)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// An accepted connection.
+pub struct Conn {
+    /// The stream's descriptor, until the stream is closed.
+    open: Arc<Mutex<Option<i32>>>,
+    stream: TcpStream,
+}
+
+impl Drop for Conn {
+    /// Before the stream closes, so that its descriptor is never used after that.
+    fn drop(&mut self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Who is at the other end of a [`Conn`].
+#[derive(Clone)]
+pub struct Caller {
+    open: Arc<Mutex<Option<i32>>>,
+    ends: Option<(SocketAddrV4, SocketAddrV4)>,
+    /// It was found to be one of ours, which holds as long as the connection does.
+    known: Arc<AtomicBool>,
+}
+
+impl Connected<IncomingStream<'_, Door>> for Caller {
+    fn connect_info(s: IncomingStream<'_, Door>) -> Caller {
+        Caller::of(s.io(), *s.remote_addr())
+    }
+}
+
+impl Caller {
+    fn of(conn: &Conn, client: SocketAddr) -> Caller {
+        Caller {
+            open: conn.open.clone(),
+            ends: match (client, conn.stream.local_addr()) {
+                (SocketAddr::V4(client), Ok(SocketAddr::V4(here))) => Some((client, here)),
+                _ => None,
+            },
+            known: Arc::default(),
+        }
+    }
+
+    /// Whether `ours` (see [`ours`]) says so of this very connection.
+    pub async fn is(&self, ours: fn(SocketAddrV4, SocketAddrV4) -> bool) -> bool {
+        if self.known.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Some((client, here)) = self.ends else {
+            return false;
+        };
+        let found = tokio::task::spawn_blocking(move || ours(client, here)).await;
+        let yes = found.unwrap_or(false) && self.connected();
+        if yes {
+            self.known.store(true, Ordering::Relaxed);
+        }
+        yes
+    }
+
+    /// Whether the connection still is one: the kernel no longer names the other end of one that
+    /// was reset.
+    fn connected(&self) -> bool {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fd) = *open else {
+            return false;
+        };
+        // SAFETY: any bytes are a valid sockaddr_storage.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+        // SAFETY: the descriptor is open while the lock is held; the kernel writes at most `len`
+        // bytes into `addr`.
+        let rc = unsafe { libc::getpeername(fd, (&raw mut addr).cast(), &mut len) };
+        rc == 0 && len > 0
+    }
+}
+
+/// Whether the open connection from `client` to `server`, both on this machine, was made by a
+/// process of the user this one runs as (ask with [`Caller::is`]). Reads the kernel's tables: call it where blocking is allowed.
 pub fn ours(client: SocketAddrV4, server: SocketAddrV4) -> bool {
     imp::ours(client, server)
 }
@@ -32,6 +182,9 @@ mod imp {
     const LOCAL_PORT: usize = 268;
     const FOREIGN_V4: usize = 308;
     const LOCAL_V4: usize = 324;
+    const STATE: usize = 344;
+    /// A closed socket keeps its two ends for as long as its program has it open.
+    const ESTABLISHED: u32 = 4;
 
     /// What `call` writes into a buffer with some room for what appears meanwhile; `call` with
     /// no buffer says how many bytes it needs.
@@ -89,7 +242,9 @@ mod imp {
             let i = at % 8;
             [b[i], b[i + 1], b[i + 2], b[i + 3]]
         };
-        if u32::from_ne_bytes(word(KIND)) != SOCKINFO_TCP {
+        if u32::from_ne_bytes(word(KIND)) != SOCKINFO_TCP
+            || u32::from_ne_bytes(word(STATE)) != ESTABLISHED
+        {
             return None;
         }
         // A port in network order is in the first two bytes of its int.
@@ -134,8 +289,6 @@ fn owner(table: &str, client: SocketAddrV4, server: SocketAddrV4) -> Option<u32>
 
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpListener, TcpStream};
-
     use super::*;
 
     fn v4(a: SocketAddr) -> SocketAddrV4 {
@@ -147,13 +300,11 @@ mod tests {
 
     #[test]
     fn a_connection_of_this_process_is_ours_and_no_other_is() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let server = v4(l.local_addr().unwrap());
-        let c = TcpStream::connect(server).unwrap();
+        let c = std::net::TcpStream::connect(server).unwrap();
         let client = v4(c.local_addr().unwrap());
         assert!(ours(client, server));
-        // The other way round is the server's end, open only once it is accepted.
-        assert!(!ours(server, client));
         let other = |a: SocketAddrV4| SocketAddrV4::new(*a.ip(), a.port() ^ 1);
         assert!(!ours(other(client), server));
         assert!(!ours(client, other(server)));
@@ -163,6 +314,73 @@ mod tests {
         ));
         drop(c);
         assert!(!ours(client, server));
+    }
+
+    /// A reset connection's ends can be another program's by the time they are looked up.
+    #[tokio::test]
+    async fn a_connection_that_was_reset_is_nobodys() {
+        let mut door = Door(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let at = Listener::local_addr(&door).unwrap();
+        let connect = || tokio::net::TcpStream::connect(at);
+
+        let _alive = connect().await.unwrap();
+        let (conn, client) = door.accept().await;
+        let caller = Caller::of(&conn, client);
+        assert!(!caller.is(|_, _| false).await);
+        assert!(caller.is(ours).await);
+
+        // The look-up still says yes, as it would of the next program with those ends.
+        let gone = connect().await.unwrap();
+        let (conn, client) = door.accept().await;
+        let caller = Caller::of(&conn, client);
+        let gone = gone.into_std().unwrap();
+        reset(&gone);
+        drop(gone);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!caller.is(|_, _| true).await);
+
+        // Closed on this side.
+        let _alive = connect().await.unwrap();
+        let (conn, client) = door.accept().await;
+        let caller = Caller::of(&conn, client);
+        assert!(caller.connected());
+        drop(conn);
+        assert!(!caller.is(|_, _| true).await);
+    }
+
+    /// A program that still has a socket open whose connection was reset doesn't own its ends.
+    #[test]
+    fn a_dead_socket_still_open_is_not_a_connection() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = v4(l.local_addr().unwrap());
+        let c = std::net::TcpStream::connect(server).unwrap();
+        let client = v4(c.local_addr().unwrap());
+        let (s, _) = l.accept().unwrap();
+        assert!(ours(client, server));
+        reset(&s);
+        drop(s);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!ours(client, server));
+        drop(c);
+    }
+
+    /// Closing `s` will reset its connection.
+    fn reset(s: &std::net::TcpStream) {
+        let l = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the option's value is a `linger` of that size.
+        let rc = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const l).cast(),
+                std::mem::size_of_val(&l) as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
     }
 
     #[cfg(target_endian = "little")]

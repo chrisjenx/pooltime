@@ -18,12 +18,11 @@
 //! Code never holds the token. Another user of the machine can take the port while the agent is
 //! away and be shown the key, even the next one (on a connection kept open until the agent is
 //! back). So the relay also asks the kernel whose process is connected ([`super::same_user`]) and
-//! takes only its own user's: the key is of no use to anybody else. It is a new one each time the
+//! takes only its own user's: nobody else can use the key directly. It is a new one each time the
 //! relay starts listening all the same; Claude Code answers the 401 its old key then gets by
 //! asking its `headersHelper` again and repeating the request (seen with 2.1.358). What a program
 //! that took the port answers meanwhile can't be told from the relay's own answers.
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -38,6 +37,7 @@ use futures_util::TryStreamExt;
 use subtle::ConstantTimeEq;
 
 use super::inference::{hop_by_hop, read_body, Relay};
+use super::same_user::Caller;
 use crate::fleet::proto::{
     CLIENT_AUTH_HEADER, FLEET_MCP_PREFIX, MCP_UPSTREAM_HEADER, POOL_MCP_PATH, VERSION_HEADER,
 };
@@ -198,29 +198,8 @@ fn outbound_headers(inbound: &HeaderMap, token: &str) -> HeaderMap {
     out
 }
 
-/// Whether a process of the agent's own user is at the other end, `peer`.
-async fn from_this_user(relay: &Relay, peer: Option<ConnectInfo<SocketAddr>>) -> bool {
-    let (Some(ConnectInfo(SocketAddr::V4(client))), Some(SocketAddr::V4(at))) = (peer, relay.at)
-    else {
-        return false;
-    };
-    let ours = relay.mcp_caller;
-    tokio::task::spawn_blocking(move || ours(client, at))
-        .await
-        .unwrap_or(false)
-}
-
 /// Relay `req` (its `Host` and `Origin` already checked), whose path is [`relayed`].
 pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
-    let peer = req.extensions().get().copied();
-    if !from_this_user(relay, peer).await {
-        // Not a 4xx, which ends a session's connection for good: should the kernel not have told,
-        // the next try may do.
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "only for programs of the user the agent runs as",
-        );
-    }
     let shown = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -229,6 +208,19 @@ pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
         .unwrap_or_default();
     if !relay.mcp_key.is(shown) {
         return refuse(StatusCode::UNAUTHORIZED, "missing or invalid key");
+    }
+    let caller = req.extensions().get::<ConnectInfo<Caller>>().cloned();
+    let ours = match caller {
+        Some(ConnectInfo(c)) => c.is(relay.mcp_caller).await,
+        None => false,
+    };
+    if !ours {
+        // Not a 4xx, which ends a session's connection for good: should the kernel not have told,
+        // the next try may do.
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "only for programs of the user the agent runs as",
+        );
     }
     let path = req.uri().path().to_owned();
     let url = reqwest::Url::parse(&format!("{}{path}", relay.server))

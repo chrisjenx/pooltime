@@ -5818,11 +5818,13 @@ one.
   says 503, which Claude Code tries again. That covers a server away for about a minute. A tool call is sent again only when it can't have run: no connection was made, or the answer was a 429.
 - **The key** is a new random one each time the agent starts listening, kept in
   `~/.pooltime/fleet/mcp-relay.key` (readable by you only). The agent also takes tool requests only from
-  programs of its own user, which it asks the kernel, so the key is of no use to another user of the
-  machine.
+  programs of its own user, which it asks the kernel, so another user of the machine who got hold of the
+  key can't use it. A program of yours that passes other users' connections on (a local proxy, an SSH
+  port forward to the relay's port) would let them in.
 - **Other users of the machine:** while the agent is away, one of them can take its port. Sessions then
   send that program their tool calls, and it can answer them with anything; the session can't tell. The
-  same is true of inference through the relay, conversations and pool key included.
+  same is true of inference through the relay, conversations and pool key included, and the pool key
+  stays good afterwards.
 - **When the relay is off** (`[inference] relay = false`) or its port is taken, the entries name the
   fleet server itself and the helper prints the machine's token, as before.
 - A session keeps the address it started with until it restarts. One that can only read (an assistant
