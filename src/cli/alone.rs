@@ -33,7 +33,7 @@ use crate::fleet::service::{self, Job};
 use crate::fleet::view::client::{self as view_client, Client, ViewConfig};
 use crate::fleet::view::model::wrap;
 use crate::fleet::{ssh, tls};
-use crate::fsutil::{FileLock, Patch, WriteOutcome};
+use crate::fsutil::{Busy, FileLock, Patch, WriteOutcome};
 use crate::service::{launchd, Backend, Env, Runner, SystemRunner};
 use crate::supervisor::proto::live_state;
 
@@ -863,7 +863,7 @@ fn as_it_was(file: &Path, before: Before, copy: &Path) -> anyhow::Result<()> {
     let changing = || anyhow::anyhow!("{} kept changing", file.display());
     if let Some(b) = &kept {
         // Claude Code may write it at the same moment.
-        let out = crate::fsutil::guarded_patch(file, 0o600, 5, |now| {
+        let out = crate::fsutil::guarded_patch(file, 0o600, 5, Busy::WRITE, |now| {
             Ok(match now {
                 Some(now) if like(now) => Patch::Write(b.clone().into_bytes()),
                 _ => Patch::Unchanged,
@@ -878,10 +878,11 @@ fn as_it_was(file: &Path, before: Before, copy: &Path) -> anyhow::Result<()> {
         }
     }
     if was.get(SERVERS).is_none() && file.exists() {
-        let out = crate::claude_code::patch_json_keys(file, 0o600, &[SERVERS], |top| {
-            let empty = top.get(SERVERS).is_some_and(|m| *m == json!({}));
-            empty && top.shift_remove(SERVERS).is_some()
-        })?;
+        let out =
+            crate::claude_code::patch_json_keys(file, 0o600, &[SERVERS], Busy::WRITE, |top| {
+                let empty = top.get(SERVERS).is_some_and(|m| *m == json!({}));
+                empty && top.shift_remove(SERVERS).is_some()
+            })?;
         ensure!(!matches!(out, WriteOutcome::GaveUp), changing());
     }
     remove(copy)
@@ -992,14 +993,20 @@ async fn agent_gone(paths: &Paths, env: &Env, record: &mut Record) -> anyhow::Re
         // An agent that was killed may have written it without a note of it.
         let url = tools_url(&cfg, &profile.id);
         if profile.claude_json.exists() {
-            crate::claude_code::patch_json_keys(&profile.claude_json, 0o600, &[SERVERS], |top| {
-                let all = top.get_mut(SERVERS).and_then(Value::as_object_mut);
-                all.is_some_and(|all| {
-                    let its = all.get(FLEET_MCP_NAME);
-                    its.is_some_and(|v| is_fleet_entry(v) && v["url"] == url)
-                        && all.shift_remove(FLEET_MCP_NAME).is_some()
-                })
-            })?;
+            crate::claude_code::patch_json_keys(
+                &profile.claude_json,
+                0o600,
+                &[SERVERS],
+                Busy::WRITE,
+                |top| {
+                    let all = top.get_mut(SERVERS).and_then(Value::as_object_mut);
+                    all.is_some_and(|all| {
+                        let its = all.get(FLEET_MCP_NAME);
+                        its.is_some_and(|v| is_fleet_entry(v) && v["url"] == url)
+                            && all.shift_remove(FLEET_MCP_NAME).is_some()
+                    })
+                },
+            )?;
         }
         // One that was removed by hand comes back with the next yes.
         agent::mcp::forget_fleet(&fleet, &profile.id)?;
