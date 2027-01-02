@@ -5855,6 +5855,37 @@ mod tests {
         task.abort();
     }
 
+    /// Claude Code's lock can be in the way: it is tried again, each time with what holds then.
+    #[tokio::test(start_paused = true)]
+    async fn the_tools_follow_the_relay_also_when_a_try_fails() {
+        let listening = super::super::inference::Listening::starting();
+        listening.set(true);
+        let (again, tries) = (Arc::new(Notify::new()), Arc::new(Mutex::new(Vec::new())));
+        let (l, t) = (listening.clone(), tries.clone());
+        let repoint = move |to_relay| {
+            let mut t = t.lock().unwrap();
+            t.push(to_relay);
+            l.set(false); // The relay stops during the first try.
+            t.len() > 2
+        };
+        let task = tokio::spawn(keep_tools_pointed(
+            again.clone(),
+            listening,
+            Arc::new(repoint),
+        ));
+        again.notify_one();
+        while tries.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(REPOINT_AGAIN * 3).await;
+        assert_eq!(*tries.lock().unwrap(), [true, false, false]);
+        again.notify_one();
+        while tries.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        task.abort();
+    }
+
     /// A new agent whose port the agent it replaces still holds for a moment never counts as
     /// not listening: the profiles stay on the relay throughout.
     #[tokio::test]

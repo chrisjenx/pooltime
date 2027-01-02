@@ -148,7 +148,7 @@ pub struct Shared {
     name: tokio::sync::watch::Sender<String>,
 }
 
-type DowngradeHook = Arc<dyn Fn() + Send + Sync>;
+type DowngradeHook = Box<dyn Fn() + Send + Sync>;
 
 impl Shared {
     pub fn launched_by(launched: Option<Arc<Launched>>) -> Shared {
@@ -288,18 +288,20 @@ impl Shared {
         *self
             .before_downgrade
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
     }
 
-    async fn downgrading(&self) {
-        let hook = self
+    /// Right before the restart, on the agent's own task although it may wait some seconds for Claude
+    /// Code to finish a save: were anything else to run now, a session could start that the restart
+    /// cuts off, or a report could undo what this does.
+    fn downgrading(&self) {
+        if let Some(f) = self
             .before_downgrade
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(f) = hook {
-            // It may wait for Claude Code to finish a save.
-            let _ = tokio::task::spawn_blocking(move || f()).await;
+            .as_ref()
+        {
+            f();
         }
     }
 
@@ -893,7 +895,7 @@ pub async fn check(
     };
     sys.save(&s);
     if now < ctx.current {
-        shared.downgrading().await;
+        shared.downgrading();
     }
     let ssh = shared.shells.open_count();
     if ssh > 0 {
