@@ -1,0 +1,155 @@
+{
+  "machines": [
+    {
+      "name": "mini-1",
+      "host": "mini-1.local",
+      "user": "me",
+      "ssh": "me@mini-1.local",
+      "claude_cmd": "claude",
+      "cc_version": "2.1.0",
+      "online": true,
+      "repos": [],
+      "load": {
+        "cores": 10,
+        "load1": null,
+        "mem_free": null,
+        "swap_used_mb": null,
+        "custom": 0.5
+      },
+      "capabilities": [],
+      "resources": {
+        "disk_free_bytes": null,
+        "disk_total_bytes": null,
+        "mem_total_bytes": null,
+        "worktrees": [],
+        "cleaned": [
+          {
+            "at": 1796073776760,
+            "path": "/Users/me/src/app/target",
+            "bytes": 1024,
+            "reason": "merged"
+          }
+        ],
+        "reclaimable_bytes": null,
+        "disk_use": [
+          {
+            "name": "Gradle",
+            "bytes": 1024,
+            "trimmed": true
+          }
+        ],
+        "commands": []
+      },
+      "pooltime_version": null,
+      "location": "local"
+    }
+  ],
+  "sessions": [
+    {
+      "machine": "mini-1",
+      "session_id": "s1",
+      "other_ids": [
+        "s0"
+      ],
+      "job_id": "j1",
+      "name": "every field",
+      "cwd": "/Users/me/src/app",
+      "project_dir": "/Users/me/src/app",
+      "project": "example/app",
+      "kind": "background",
+      "state": "blocked",
+      "status": null,
+      "waiting_for": null,
+      "started_at": null,
+      "detail": null,
+      "needs": null,
+      "pr": null,
+      "prs": [],
+      "created_at": null,
+      "pinned": false,
+      "pin_order": null,
+      "order": null,
+      "finished_at": null,
+      "color": null,
+      "worktree_branch": null,
+      "degraded": false,
+      "ports": [
+        {
+          "port": 3000,
+          "process": "node"
+        }
+      ],
+      "moving": {
+        "move_id": "m1",
+        "to": "mini-2",
+        "from": "mini-1",
+        "step": "cloning",
+        "detail": "cloning 40%",
+        "error": "schedule not restored",
+        "started_at": "2026-12-01T10:00:00Z"
+      },
+      "moved_from": "mini-2",
+      "model_info": {
+        "pending": {
+          "since": 1796073776760,
+          "error": "the machine is offline"
+        }
+      },
+      "automated": {
+        "waiting_on": "chat",
+        "kept": "it has work that isn't pushed"
+      },
+      "dialog_hook": "t1",
+      "prompt_hooks": [
+        "p1"
+      ],
+      "board": {
+        "title": "shop",
+        "waiting": 2,
+        "version": "3",
+        "path": "/Users/me/board.json",
+        "live": true
+      },
+      "dialog": "t1",
+      "dialogs": true,
+      "asked": {
+        "text": "Which store?",
+        "more": 1
+      },
+      "question": {
+        "tool_use_id": "t1",
+        "questions": [
+          {
+            "question": "Which store?",
+            "header": "Store",
+            "multi_select": true,
+            "options": [
+              {
+                "label": "SQLite",
+                "description": "One file"
+              }
+            ]
+          }
+        ],
+        "at": 1796073776760
+      },
+      "guessed": true,
+      "with": {
+        "name": "shop",
+        "session": "s2",
+        "pending": true
+      },
+      "alerts_with": {
+        "list": "l1",
+        "session": "s2",
+        "waits": true,
+        "since": 1796073776760
+      }
+    }
+  ],
+  "server_capabilities": [
+    "lists"
+  ],
+  "owner_active": true,
+  "start_on": "remote"
+}

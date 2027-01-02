@@ -240,6 +240,7 @@
     "R7": {
       "title": "Postcode check",
       "words": "Check the postcode",
+      "own": "a customer asked for it",
       "asked_at": 1796073776760,
       "closed_at": 1796073776765,
       "note": "it is out",

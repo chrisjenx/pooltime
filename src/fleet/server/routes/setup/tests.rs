@@ -1385,3 +1385,68 @@ async fn a_start_that_fails_undoes_nothing_else() {
     assert!(list.get("setup").is_none());
     assert!(list["messages"].to_string().contains("And the door"));
 }
+
+/// What the phone app reads of a set-up, from the routes themselves, as the list in
+/// `routes::lists` is. `UPDATE_MOBILE_FIXTURES=1` writes it.
+#[tokio::test]
+async fn the_phone_app_reads_a_set_up_as_it_is_sent() {
+    let rig = Rig::new().await;
+    rig.mini.lock().unwrap().found = crate::fleet::proto::SetupFound {
+        reaches: true,
+        plugin: false,
+        github: crate::fleet::proto::Github::SignedOut,
+        untrusted: Some("/w/shop".into()),
+    };
+    let ask = json!({"project": "acme/shop"});
+    let (_, check) = rig.view("POST", "/assistants/check", ask).await;
+    let (_, started) = rig.begin(json!({})).await;
+    let id = started["id"].as_str().unwrap().to_owned();
+    let s = started["session"].as_str().unwrap().to_owned();
+    rig.tool(&s, true, LOOK, json!({})).await.unwrap();
+    let mut proposed = page();
+    proposed["from"] = json!("3 open issues");
+    proposed["stages"][0]["kinds"] = json!(["bug"]);
+    proposed["levels"][0]["suggests"] = json!("all");
+    proposed["found"][0]["link"] = json!("https://github.com/acme/shop/issues/7");
+    rig.tool(&s, true, PAGE, proposed.clone()).await.unwrap();
+    let body = json!({"text": "We release on Fridays", "send_id": "1"});
+    let at = format!("/lists/{id}/setup/wrong");
+    assert_eq!(rig.view("POST", &at, body).await.0, 200);
+    rig.tool(&s, true, SHOW, json!({})).await.unwrap();
+    rig.tool(&s, true, PAGE, proposed).await.unwrap();
+    let list = rig.list(&id).await;
+    let (_, heads) = rig.view("GET", "/lists", json!({})).await;
+
+    let root = FilePath::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("apps/mobile/core/src/commonTest/fixtures");
+    for (name, mut v) in [
+        ("assistant_check", check),
+        ("assistant_started", started),
+        ("list_setup", list),
+        ("list_heads", heads),
+    ] {
+        steady(&mut v, &id);
+        let text = serde_json::to_string_pretty(&v).unwrap() + "\n";
+        let path = dir.join(format!("{name}.json"));
+        if std::env::var_os("UPDATE_MOBILE_FIXTURES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(&path).unwrap_or_default() == text,
+            "{name}: run UPDATE_MOBILE_FIXTURES=1 cargo test --lib the_phone_app_reads and mend the app"
+        );
+    }
+}
+
+/// The same from run to run: the clock and the list's id are not.
+fn steady(v: &mut Value, id: &str) {
+    match v {
+        Value::Number(n) if n.as_u64().is_some_and(|n| n > 1_000_000_000_000) => {
+            *v = json!(1_796_073_776_760u64);
+        }
+        Value::String(s) => *s = s.replace(id, "l1"),
+        Value::Array(all) => all.iter_mut().for_each(|v| steady(v, id)),
+        Value::Object(all) => all.values_mut().for_each(|v| steady(v, id)),
+        _ => {}
+    }
+}

@@ -1,0 +1,44 @@
+{
+  "prompts": [
+    {
+      "id": "p1",
+      "digest": "d1",
+      "tool": "Bash",
+      "input": [
+        {
+          "name": "command",
+          "type": "string",
+          "text": "rm -rf build",
+          "length": 12,
+          "lines": 1,
+          "odd": [
+            {
+              "at": 0,
+              "char": "r"
+            }
+          ],
+          "odd_more": true,
+          "odd_name": true,
+          "deletes": [
+            1
+          ]
+        }
+      ],
+      "cwd": "/Users/me/src/app",
+      "agent": "general-purpose",
+      "asked_at": 1796073776760,
+      "allowable": false,
+      "gap": "cut",
+      "hints": [
+        "blank_run"
+      ],
+      "odd_in": [
+        "cwd"
+      ],
+      "asked_before": {
+        "times": 1,
+        "allowed_at": 1796073776760
+      }
+    }
+  ]
+}

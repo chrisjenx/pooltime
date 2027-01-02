@@ -1,0 +1,15 @@
+{
+  "upload_id": "u1",
+  "name": "clip.mp4",
+  "size": 5,
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "mime": "video/mp4",
+  "chunk_size": 4194304,
+  "chunks": 1,
+  "received": [
+    0
+  ],
+  "state": "failed",
+  "path": ".pooltime-uploads/clip.mp4",
+  "error": "the disk is full"
+}

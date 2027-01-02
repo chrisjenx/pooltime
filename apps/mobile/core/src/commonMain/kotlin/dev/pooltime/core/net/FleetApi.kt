@@ -923,7 +923,7 @@ class FleetApi(
 }
 
 @Serializable
-private class PromptTaken(val ok: Boolean = false)
+internal class PromptTaken(val ok: Boolean = false)
 
 @Serializable
 private data class JoinRequest(val code: String)

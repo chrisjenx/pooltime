@@ -1,0 +1,26 @@
+{
+  "machine": "mini-1",
+  "result": {
+    "ok": true,
+    "error": null,
+    "job_id": null,
+    "session_id": null,
+    "peek": {
+      "session_id": "",
+      "machine": "",
+      "question": null,
+      "said": [],
+      "last_text": null,
+      "last": {
+        "id": "u1",
+        "text": "Shall I merge it?"
+      },
+      "tools": [],
+      "images": [],
+      "last_user_at": null,
+      "attached": false,
+      "suggested_reply": null,
+      "transcript": false
+    }
+  }
+}
