@@ -39,7 +39,7 @@
 //!
 //! Nothing here logs a body, a key or a token.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -107,6 +107,10 @@ pub struct Relay {
     retry_for: Duration,
     /// What sessions show for their tool connections.
     pub(super) mcp_key: super::mcp_relay::Key,
+    /// Whether a connection (its two ends) is from this user's own processes (tests replace it).
+    pub(super) mcp_caller: fn(SocketAddrV4, SocketAddrV4) -> bool,
+    /// Where the relay listens, once it does.
+    pub(super) at: Option<SocketAddr>,
     /// How long a tool request that can't get through is tried again (tests shorten it).
     pub(super) mcp_hold: Duration,
     /// Tool requests are being held: logged once per stretch.
@@ -152,6 +156,8 @@ impl Relay {
             token: token.to_owned(),
             retry_for: RETRY_FOR,
             mcp_key: super::mcp_relay::Key::new(None),
+            mcp_caller: super::same_user::ours,
+            at: None,
             mcp_hold: super::mcp_relay::HOLD,
             mcp_held: Arc::default(),
             failing: Arc::default(),
@@ -191,8 +197,27 @@ impl Relay {
 
     /// Serve on `listener` until the task is dropped.
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
-        self.mcp_key.renew();
-        axum::serve(listener, self.router()).await
+        let key = self.mcp_key.clone();
+        let written = key.renew();
+        tokio::select! {
+            r = self.serve_as_is(listener) => r,
+            // Only ends with the serving.
+            () = async {
+                if !written {
+                    key.renew_every(super::mcp_relay::KEY_RETRY).await;
+                }
+                std::future::pending().await
+            } => unreachable!(),
+        }
+    }
+
+    /// Serve with the key there is.
+    pub(super) async fn serve_as_is(mut self, listener: TcpListener) -> std::io::Result<()> {
+        self.at = Some(listener.local_addr()?);
+        let app = self
+            .router()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, app).await
     }
 }
 

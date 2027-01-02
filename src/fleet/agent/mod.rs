@@ -37,6 +37,7 @@ pub mod report;
 pub mod resources;
 pub mod resume;
 pub mod runner;
+pub mod same_user;
 pub mod secrets_login;
 mod setup;
 pub mod share;

@@ -93,7 +93,7 @@ async fn relay_to(server: &str, hold: Duration, in_flight: InFlight) -> String {
     let url = relay_url(l.local_addr().unwrap().port());
     let key = relay.mcp_key.now.clone();
     *key.lock().unwrap() = KEY.into();
-    tokio::spawn(async move { axum::serve(l, relay.router()).await });
+    tokio::spawn(relay.serve_as_is(l));
     url
 }
 
@@ -214,8 +214,7 @@ async fn only_this_machines_sessions_get_through() {
     assert_eq!(server.count(), 0);
 }
 
-/// Whoever was shown the key while the agent was away has nothing once it listens again; a session
-/// reads the new one.
+/// A session reads the new one; the old one is refused.
 #[tokio::test]
 async fn the_key_is_a_new_one_each_time_the_relay_listens() {
     use std::os::unix::fs::PermissionsExt;
@@ -250,6 +249,48 @@ async fn the_key_is_a_new_one_each_time_the_relay_listens() {
     assert_ne!(seen[0], seen[1]);
     let mode = std::fs::metadata(d.path().join(KEY_FILE)).unwrap();
     assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+}
+
+/// Another user of the machine who got hold of the key has no use for it.
+#[tokio::test]
+async fn another_users_program_is_refused_even_with_the_key() {
+    let server = Server::answering(&[OK]);
+    let mut relay = Relay::with_client(reqwest::Client::new(), &server.start().await, TOKEN);
+    relay.mcp_caller = |_, _| false;
+    *relay.mcp_key.now.lock().unwrap() = KEY.into();
+    let l = bind(0).await.unwrap();
+    let url = relay_url(l.local_addr().unwrap().port());
+    tokio::spawn(relay.serve_as_is(l));
+    for method in ["initialize", "tools/call"] {
+        let r = post(&url, FLEET, method).send().await.unwrap();
+        assert_eq!(r.status(), 503);
+    }
+    assert_eq!(server.count(), 0);
+}
+
+/// Sessions read the key from the file, so the relay takes the one they can read until a new one
+/// is written.
+#[tokio::test]
+async fn a_key_that_cant_be_written_is_not_taken_and_tried_again() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("fleet");
+    std::fs::create_dir(&dir).unwrap();
+    let key = Key::new(Some(&dir));
+    assert!(key.renew());
+    let first = local_key(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, "in the way").unwrap();
+    assert!(!key.renew());
+    assert!(key.is(&first));
+    let again = key.clone();
+    let task = tokio::spawn(async move { again.renew_every(Duration::from_millis(5)).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!task.is_finished());
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    task.await.unwrap();
+    assert!(!key.is(&first));
+    assert!(key.is(&local_key(&dir).unwrap()));
 }
 
 /// An agent about to restart waits for calls under way, not for the streams sessions keep open.
