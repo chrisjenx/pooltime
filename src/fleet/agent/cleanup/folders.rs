@@ -356,6 +356,13 @@ impl SessionFolders {
     }
 }
 
+/// When `p` itself was last changed or moved, in Unix ms.
+fn changed_ms(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = std::fs::symlink_metadata(p).ok()?.ctime();
+    u64::try_from(secs).ok()?.checked_mul(1000)
+}
+
 impl Cleaner for SessionFolders {
     fn id(&self) -> &'static str {
         "session-folders"
@@ -391,7 +398,11 @@ impl Cleaner for SessionFolders {
                     continue;
                 }
                 let Some(m) = Marker::read(&p) else { continue };
-                let Some(at) = m.trashed_at else { continue };
+                // Without it (the disk was full, or the agent ended right after the move): since it was
+                // last changed, as a move does on most file systems.
+                let Some(at) = m.trashed_at.or_else(|| changed_ms(&p)) else {
+                    continue;
+                };
                 let age = cx
                     .now
                     .duration_since(UNIX_EPOCH + Duration::from_millis(at))
@@ -655,6 +666,23 @@ mod tests {
         assert!(trashed.exists());
         let ds = pass_at(&c, &quiet(vec![]), SystemTime::now() + 3 * DAY);
         assert_eq!(ds[0].action, Action::Removed);
+        assert!(!trashed.exists());
+    }
+
+    /// The disk was full, or the agent ended, right after the move to the trash.
+    #[test]
+    fn a_folder_whose_time_in_the_trash_was_not_written_goes_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("s");
+        let now = SystemTime::now();
+        let f = create(&root, "sketch", "default", now).unwrap();
+        let trashed = root.join(TRASH).join(f.file_name().unwrap());
+        std::fs::create_dir(root.join(TRASH)).unwrap();
+        std::fs::rename(&f, &trashed).unwrap();
+        let c = cleaner(&root);
+        let ds = pass_at(&c, &quiet(vec![]), now + DAY);
+        assert_eq!(ds[0].action, Action::Kept, "{ds:?}");
+        pass_at(&c, &quiet(vec![]), now + 3 * DAY);
         assert!(!trashed.exists());
     }
 

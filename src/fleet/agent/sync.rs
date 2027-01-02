@@ -248,7 +248,8 @@ pub struct Engine {
     pub status: ShareStatus,
 }
 
-type Stamp = (Option<SystemTime>, u64, u64);
+/// When it changed, its size, whether it can be run, and what else its reading depends on.
+type Stamp = (Option<SystemTime>, u64, bool, u64);
 /// `.claude.json`'s (mtime, size) and its `projects`, or why it couldn't be read.
 type ProjectsMemo = (
     (Option<SystemTime>, u64),
@@ -298,9 +299,9 @@ impl Engine {
     }
 
     /// Where the next pull starts: the server's write counter this machine has seen up to, or
-    /// 0 for a full pass.
+    /// 0 for a full pass. Also for a seed until its files are sent: they win over every file there.
     pub fn since(&self) -> u64 {
-        if self.rescan {
+        if self.rescan || (self.ctx.cfg.seed && !self.state.seeded) {
             0
         } else {
             self.state.seq
@@ -1175,7 +1176,9 @@ impl Engine {
             }
             None => self.keys_gen,
         };
-        let stamp: Stamp = (meta.modified().ok(), meta.len(), gen);
+        // `chmod` leaves the time and the size.
+        let exec = meta.permissions().mode() & 0o111 != 0;
+        let stamp: Stamp = (meta.modified().ok(), meta.len(), exec, gen);
         if let Some((s, l)) = self.read_cache.borrow().get(&key) {
             if *s == stamp {
                 return Ok(l.clone());
@@ -1477,8 +1480,12 @@ impl Engine {
             let agreed = self.state.files.get(&rf.path).cloned();
             let here = self.changed_here(loc, agreed.as_ref());
             // Unchanged on the server since both agreed (a full pass lists every file): only
-            // this machine changed it, so it is pushed (or its deletion spread) below.
-            if here && agreed.as_ref().is_some_and(|a| a.seq == rf.seq) {
+            // this machine changed it, so it is pushed (or its deletion spread) below. And a copy kept
+            // from before it joined stays for as long as the deletion is the one it was kept over.
+            if agreed
+                .as_ref()
+                .is_some_and(|a| a.seq == rf.seq && (here || a.kept))
+            {
                 continue;
             }
             handled.insert(rf.path.clone());

@@ -47,6 +47,9 @@ const WAKE_GAP: Duration = Duration::from_millis(300);
 const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const VERSION_REFRESH: Duration = Duration::from_secs(600);
+/// The same once it couldn't be asked, and twice as long after each further time. A call may take 20 s, and a
+/// report waits for it.
+const VERSION_AGAIN: Duration = Duration::from_secs(60);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The longest a poll or report waits on a server's `Retry-After`.
@@ -180,10 +183,22 @@ pub struct Link {
     shells: crate::fleet::ssh::host::Shells,
 }
 
+/// How long connecting to the server by its name may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The settings of a client that is kept for as long as the agent runs: a connection that went silent (a
+/// firewall or a sleep forgot it) is found dead within half a minute, and requests go on a new one.
+fn lasting(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    b.connect_timeout(CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+}
+
 impl Link {
     pub(super) fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
         Ok(Link {
-            http: Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, |b| b)?,
+            http: Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, lasting)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
             dialer: Some(Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?),
@@ -355,7 +370,8 @@ impl HttpRelay {
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
+                // One that couldn't connect, also in time, has sent nothing.
+                if e.is_timeout() && !e.is_connect() {
                     RelayError::Timeout
                 } else {
                     RelayError::Unreachable(e.without_url())
@@ -1145,7 +1161,7 @@ async fn report_loop(
     let sending = Arc::new(tokio::sync::Mutex::new(()));
     let mut last_look = Instant::now();
     let usage = super::usage::Watch::start(usage_repos(cfg), &state_dir(cfg));
-    let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
+    let mut versions: HashMap<String, KnownVersion> = HashMap::new();
     // What an earlier agent kept of the removed Assistant.
     let _ = std::fs::remove_file(state_dir(cfg).join("assistant-status.json"));
     let mut painter = super::colors::Painter::new(&cfg.colors, &state_dir(cfg));
@@ -1174,16 +1190,16 @@ async fn report_loop(
         // Each profile's own Claude Code (never run in a profile folder that isn't there: it
         // would make one).
         for p in profiles.all() {
-            let stale = versions
-                .get(&p.id)
-                .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH);
+            let stale = versions.get(&p.id).is_none_or(|v| Instant::now() >= v.due);
             if stale && p.dir.is_dir() {
-                versions.insert(p.id.clone(), (claude_version(&p.cli).await, Instant::now()));
+                let said = claude_version(&p.cli).await;
+                let now = KnownVersion::after(versions.remove(&p.id), said);
+                versions.insert(p.id.clone(), now);
             }
         }
         let by_id: HashMap<String, Option<String>> = versions
             .iter()
-            .map(|(id, (v, _))| (id.clone(), v.clone()))
+            .map(|(id, v)| (id.clone(), v.version.clone()))
             .collect();
         let cc_version = by_id.get(&profiles.default().id).cloned().flatten();
         updates.set_cc_version(cc_version.clone());
@@ -3181,9 +3197,10 @@ async fn resource_loop(
         // Session events (a merged PR settled, a stop, a removal): their worktrees now.
         let evs = lock(tracker).take_events();
         if !evs.is_empty() && cfg.cleanup.enabled {
-            // They come once: not without `gh` because the last pass used up its calls.
+            // They come once: not without `gh` because the last pass used up its calls, or had
+            // asked right before the merge.
             if let Some(g) = &gh {
-                g.new_pass();
+                g.new_events();
             }
             let policy = lock(tracker).policy(&cfg.cleanup);
             let pass =
@@ -5316,6 +5333,44 @@ async fn claude_version(cli: &ClaudeCli) -> Option<String> {
     parse_version(&out)
 }
 
+/// What is known of a profile's Claude Code.
+struct KnownVersion {
+    version: Option<String>,
+    /// When it is asked again.
+    due: Instant,
+    /// How often in a row it couldn't be asked.
+    failed: u32,
+}
+
+impl KnownVersion {
+    /// Once `claude --version` answered with `said`, after what was known `before`. A failed call (a busy
+    /// machine, a Claude Code that is just being updated) says nothing of the version, and the sessions of
+    /// a machine without one can't be written to from the others: what was known stays, and it is asked
+    /// again soon.
+    fn after(before: Option<KnownVersion>, said: Option<String>) -> KnownVersion {
+        let failed = match said {
+            Some(_) => 0,
+            None => before.as_ref().map_or(0, |b| b.failed).saturating_add(1),
+        };
+        let wait = match failed {
+            0 => VERSION_REFRESH,
+            n => (VERSION_AGAIN * (1 << (n - 1).min(4))).min(VERSION_REFRESH),
+        };
+        // Said once, not at each try, for a Claude Code that isn't there.
+        if failed == 1 {
+            tracing::warn!(
+                "`claude --version` gave no version; asked again in {} s",
+                wait.as_secs()
+            );
+        }
+        KnownVersion {
+            version: said.or(before.and_then(|b| b.version)),
+            due: Instant::now() + wait,
+            failed,
+        }
+    }
+}
+
 /// `2.1.333 (Claude Code)` → `2.1.333`.
 pub(crate) fn parse_version(out: &str) -> Option<String> {
     let first = out.lines().next()?.trim();
@@ -7318,6 +7373,41 @@ esac
                 .any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(id)))
         }
 
+        /// Nothing of the message left this machine, so it can be sent again.
+        #[tokio::test]
+        async fn a_server_that_cant_be_connected_to_is_unreachable_however_long_that_takes() {
+            // Takes the connection, and never says a word of TLS.
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let hangs = tokio::spawn(async move {
+                let mut all = Vec::new();
+                while let Ok((c, _)) = l.accept().await {
+                    all.push(c);
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = AgentConfig::new(
+                format!("https://127.0.0.1:{port}"),
+                "t".into(),
+                "m".into(),
+                dir.path().join("cert.pem"),
+            );
+            cfg.trust = crate::fleet::tls::Trust::System;
+            let link = Link::new(&cfg).unwrap();
+            let relay = HttpRelay::new(link, dir.path().join("peers-error.json"));
+            let req = SendRequest {
+                profile: "claude-a".into(),
+                to_machine: "mini-1".into(),
+                to_session: "s-1".into(),
+                from_session: "s-2".into(),
+                line: "{}".into(),
+            };
+            let sent = tokio::time::timeout(Duration::from_secs(40), relay.send(req)).await;
+            hangs.abort();
+            let sent = sent.expect("no end to connecting");
+            assert!(matches!(sent, Err(RelayError::Unreachable(_))), "{sent:?}");
+        }
+
         #[tokio::test]
         async fn http_relay_maps_server_answers() {
             let (server, seen) = serve(
@@ -7431,6 +7521,25 @@ esac
             assert_eq!(start_dir(r, Some(bad)), None, "{bad}");
         }
     }
+    /// A busy machine, or a Claude Code that is just being updated: the last version still counts.
+    #[test]
+    fn a_version_that_cant_be_asked_for_stays_what_it_was_and_is_asked_for_again_soon() {
+        let soon = |v: &KnownVersion| v.due <= Instant::now() + VERSION_AGAIN;
+        let known = KnownVersion::after(None, Some("2.1.353".into()));
+        assert!(!soon(&known));
+        let mut known = known;
+        for minutes in [1, 2, 4, 8, 10, 10] {
+            known = KnownVersion::after(Some(known), None);
+            assert_eq!(known.version.as_deref(), Some("2.1.353"));
+            let wait = known.due - Instant::now();
+            assert!(wait <= VERSION_AGAIN * minutes && wait > VERSION_AGAIN * (minutes - 1));
+        }
+        known = KnownVersion::after(Some(known), Some("2.1.360".into()));
+        assert_eq!(known.version.as_deref(), Some("2.1.360"));
+        assert!(soon(&KnownVersion::after(Some(known), None)));
+        assert_eq!(KnownVersion::after(None, None).version, None);
+    }
+
     #[test]
     fn version_drops_the_product_suffix() {
         assert_eq!(

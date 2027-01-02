@@ -529,8 +529,19 @@ async fn callback(State(state): State<Shared>, Query(q): Query<CallbackQuery>) -
             "This link carries no sign-in state.",
         );
     };
-    match mcp::finish_login(b, &st, q.code.as_deref(), q.error.as_deref()).await
-    {
+    // As its own task, like [`finish`]: a browser that goes away (the phone locks) doesn't stop it
+    // between the code exchange and the save.
+    let b = b.clone();
+    let done = tokio::spawn(async move {
+        mcp::finish_login(&b, &st, q.code.as_deref(), q.error.as_deref()).await
+    });
+    let Ok(done) = done.await else {
+        return page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The sign-in failed: the server could not finish it. Start it again.",
+        );
+    };
+    match done {
         Callback::SignedIn {
             profile,
             name,

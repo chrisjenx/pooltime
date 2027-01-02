@@ -901,18 +901,20 @@ impl FleetState {
     pub fn forget_revoked(self: &Arc<Self>) -> bool {
         // An old copy kept on a machine that left: nothing there to remove any more.
         self.forget_kept_on_gone();
-        let gone = {
+        let (gone, live) = {
             let mut registry = self.registry();
             // Read with the registry held: a rename changes both at once.
             match self.auth.active_names(Role::Machine) {
-                Ok(live) => registry.retain_machines(|name| live.contains(name)),
+                Ok(live) => (registry.retain_machines(|name| live.contains(name)), live),
                 Err(e) => {
                     tracing::warn!("listing live machine tokens failed: {e:#}");
                     return false;
                 }
             }
         };
-        if gone {
+        // Also one that this server hasn't heard of since it started.
+        let let_go = self.rollout().keep_only(&live);
+        if gone || let_go {
             self.bump();
         }
         gone
@@ -2501,8 +2503,28 @@ mod tests {
         machine(&state, &[]);
         assert!(!state.forget_revoked());
         assert_eq!(state.snapshot().machines.len(), 1);
+        let turn = || state.rollout().status().turn;
+        let goal = rollout::Goal {
+            version: crate::version::Version::parse("999.0.0").unwrap(),
+            pinned: false,
+        };
+        let m1 = crate::fleet::proto::MachineInfo {
+            name: "m1".into(),
+            online: true,
+            pooltime_version: Some("1.0.0".into()),
+            update: Some(crate::fleet::proto::MachineUpdate {
+                auto_update: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state
+            .rollout()
+            .step(&goal, &[m1], &Default::default(), None, true, 1_000);
+        let had_turn = turn().is_some();
         state.auth.revoke("m1").unwrap();
         assert!(state.forget_revoked());
+        assert!(had_turn && turn().is_none());
         assert!(state.snapshot().machines.is_empty());
         assert!(!state.snapshot_json().contains("\"m1\""));
     }

@@ -1473,6 +1473,11 @@ pub(super) mod tests {
 
     const WHY: &str = "the page was dropped";
 
+    /// Claude Code's file of a process that runs: this one.
+    fn own_file() -> String {
+        format!("{}.json", std::process::id())
+    }
+
     impl Rig {
         /// Claude Code's process says whether somebody has the session open.
         fn open_for_somebody(&self, is: bool) {
@@ -1482,7 +1487,7 @@ pub(super) mod tests {
             if !is {
                 v["unwatched"] = json!(true);
             }
-            std::fs::write(dir.join("7.json"), v.to_string()).unwrap();
+            std::fs::write(dir.join(own_file()), v.to_string()).unwrap();
         }
 
         async fn close(&self, id: &str) -> CommandResult {
@@ -1545,7 +1550,7 @@ pub(super) mod tests {
         };
         refused(rig.close("t1").await, MAY_BE_ANSWERED);
         // Nothing says whether.
-        std::fs::remove_file(rig.f.dir(1).join("sessions/7.json")).unwrap();
+        std::fs::remove_file(rig.f.dir(1).join("sessions").join(own_file())).unwrap();
         refused(rig.close("t1").await, MAY_BE_ANSWERED);
         rig.open_for_somebody(false);
         refused(rig.close("t0").await, MOVED_ON);
