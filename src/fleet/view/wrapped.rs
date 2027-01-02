@@ -803,7 +803,7 @@ impl Text {
 /// Whether the file `f` at `from..to` only stands in the name of a Markdown link, drawn as it was
 /// written, to something else: `[mail.png](/tmp/shots/mail.png)`. `below` is the text under `b`,
 /// where the link may go on.
-fn names_another(
+pub(super) fn names_another(
     b: &[u8],
     (from, to): (usize, usize),
     f: &Found,

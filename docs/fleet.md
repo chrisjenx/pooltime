@@ -1723,6 +1723,12 @@ terminal's own Cmd-click has it); a drag still selects, and every other click go
 Your browser opens the file:
 images, HTML mocks, PDFs and text show in place.
 
+An assistant's page links the paths it shows too: in a question and its choices, in what a session
+wrote, in a plan, in a command that asks for permission and in an opened request. A click opens the
+file and chooses nothing, and a path broken over lines is one link to the whole file. Relative names
+join the folder of the session whose words they are. Where the page is on this machine and a file
+it names isn't, the fleet server looks for it on the other machines.
+
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
 file on each of them, in answers, lists, quotes, tables, tool calls and their output, the prompt,
 and a question Claude asks you (its text and its options; a click there opens the file and chooses
