@@ -378,7 +378,7 @@ class StateSyncTest {
                 "silent" -> with["m"].toString().let { if (with["on"] == true) silent += it else silent -= it }
             }
             if (behind && !hangs && silent.isEmpty()) heardAgain = began.elapsedNow().inWholeMilliseconds
-            val lost = what == "server_restarts" || (what == "net" && with["mode"] in listOf("stall", "cut")) || (what == "silent" && with["on"] == true)
+            val lost = what == "server_restarts" || (what == "net" && with["mode"] in listOf("stall", "cut", "down")) || (what == "silent" && with["on"] == true)
             if (!lost) return
             // What is on its way gets there later, or again. What is held back for a question is not on its way.
             val onTheirWay = outbox.messages.value.filter { it.state != OutState.Taken && !it.waited && !it.refused }.mapTo(HashSet()) { it.id }
