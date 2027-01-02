@@ -1417,6 +1417,7 @@ async fn the_phone_app_reads_a_set_up_as_it_is_sent() {
         plugin: false,
         github: crate::fleet::proto::Github::SignedOut,
         untrusted: Some("/w/shop".into()),
+        ..Default::default()
     };
     let ask = json!({"project": "acme/shop"});
     let (_, check) = rig.view("POST", "/assistants/check", ask).await;
