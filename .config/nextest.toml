@@ -40,8 +40,10 @@ filter = 'test(=supervisor::a_failed_restart_keeps_the_old_generation_serving)'
 threads-required = 'num-test-threads'
 
 # These sleep and need next to no processor time. Before adding a group, see that it does the same and that
-# none of its tests has a tight limit on its time; that one is left out here and takes four.
+# none of its tests has a tight limit on its time; that one is left out here and takes four. Only on
+# Linux: GitHub's Macs are slower to start programs, and a test beside these went over its limit there.
 [[profile.ci.overrides]]
+platform = 'cfg(target_os = "linux")'
 filter = '''
 package(pooltime) and kind(lib) and test(/^fleet::server::push::/)
 and not test(=fleet::server::push::tests::no_presence_pushes_as_before)
