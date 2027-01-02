@@ -63,8 +63,8 @@ cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt and clippy on one Linux machine, and the tests and the docs check on Linux
-arm64 and x86_64, compiled once for each and run in two parts (`.github/workflows/tests.yml`). macOS runs the docs check and the tests, for a pull request only some of them (next
-section). `all checks` is the last job of a pull request and green only when every other job of that
+arm64 and x86_64, compiled once for each and run in two parts (`.github/workflows/tests.yml`). macOS runs the docs check and the tests, for a pull request only when it touches Mac code and only some of them
+(next section). `all checks` is the last job of a pull request and green only when every other job of that
 workflow did its part.
 
 ### macOS in CI
@@ -77,9 +77,19 @@ can find something:
   tests) runs on Linux for a draft, and on macOS too once the pull request is ready. Going from
   draft to ready starts it, so don't merge in the same step: a skipped macOS run looks like a
   missing check, not a red one.
-- Changes that can't matter on macOS (docs, the phone app, a release's version bump) run the Rust
-  checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
-  macOS too.
+- **A pull request's tests run on Macs only when it touches Mac code** (`scripts/ci-needs-macos.sh --pull-request`):
+  a Rust file with code for macOS in it, before or after the change (the script searches for it: `target_os`,
+  `launchctl`, the Keychain, process lists, `libc::` and the like), or anything it can't judge, such as dependencies,
+  scripts, workflows or a file that isn't Rust. Docs, the phone app and a release's version bump never do.
+- `main` runs everything on Macs after each merge, unless the change can't matter there (docs, the phone app, a
+  release's version bump), and a release waits for that. The same rule decides clippy for macOS on a pull request
+  too, which runs on Linux.
+- **When `main` turns red on a Mac** after a pull request that skipped them, whoever merged it fixes or reverts it at
+  once: no release until `main` is green. The fix's own Mac tests run only if it touches Mac code, so the proof is
+  `main`'s next run (or run the failed test on a Mac first).
+- The iPhone job (`mobile.yml`) runs on a pull request only for iPhone code (`iosApp/`, `iosMain`, `iosTest`, Kotlin
+  with `expect`) and the build, and always on `main`. It starts after the Android job, which says whether it is
+  needed. Shared code can still break the iPhone build: `main` shows that, fixed the same way.
 - **Linux compiles the macOS tests and Macs only run them** (`macos` in `ci.yml`, `.github/workflows/tests.yml`):
   compiling takes 10 GB and GitHub's Macs have 7. The Rust compiler is the same; the C code of dependencies and the
   linking go through `scripts/cross-macos/cc`. Clippy for macOS runs on Linux too. On `main`, `check (macos-latest)`
@@ -91,8 +101,8 @@ can find something:
   those parts comes up there, before the release.
 - On `main`, macOS jobs that still wait give way to a newer merge's, and show as cancelled;
   the newer ones test both. Before merging the release pull request, see that `macos` (`macos / build` and both
-  `macos / run`) and `check (macos-latest)` are green on the newest commit on `main` that needed them, and that the last
-  daily compat run passed. Look further back only past a commit where `macos` itself is skipped (a release or docs
+  `macos / run`) and `check (macos-latest)` are green on the newest commit on `main` that needed them, and `ios` of `mobile.yml` on the
+  newest one that ran it, and that the last daily compat run passed. Look further back only past a commit where `macos` itself is skipped (a release or docs
   commit): where `macos / build` failed, its runs show as skipped too, and that is red. If that newest one's show as
   cancelled, re-run them: an older commit's re-run can take their place in the queue.
 
