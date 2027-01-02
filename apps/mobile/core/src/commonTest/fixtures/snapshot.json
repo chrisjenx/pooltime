@@ -725,7 +725,8 @@
         "blocked": true,
         "source": "shell",
         "shell_id": "b1",
-        "since": 1796071376760
+        "since": 1796071376760,
+        "ended": true
       }
     }
   ],

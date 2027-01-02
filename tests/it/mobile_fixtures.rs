@@ -472,7 +472,7 @@ fn snapshot() -> Snapshot {
         waiting_on: Some("chat".into()),
         ..Default::default()
     });
-    // They need their owner to do something: one works on, the other's script waits.
+    // They need their owner to do something: one works on, the other's script waited and has ended.
     let mut flagged = session("mini-1", 15, "device tests", app, SessionState::Working);
     flagged.info.status = Some(SessionStatus::Busy);
     flagged.info.needs_you = Some(NeedsYou {
@@ -489,6 +489,7 @@ fn snapshot() -> Snapshot {
         source: FlagSource::Shell,
         shell_id: Some("b1".into()),
         since: T - 40 * MIN,
+        ended: true,
         ..NeedsYou::default()
     });
 

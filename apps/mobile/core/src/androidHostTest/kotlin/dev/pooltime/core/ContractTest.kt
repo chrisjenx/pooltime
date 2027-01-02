@@ -141,9 +141,7 @@ class ContractTest {
     )
 
     /** The app reads these, and the server never sends them: each has an issue, which is to take it out again. */
-    private val notSent = setOf(
-        "NeedsYou.ended", // https://github.com/chrisjenx/pooltime/issues/993
-    )
+    private val notSent = emptySet<String>()
 
     /** What an answer must have. A new one here is read by no app against a server from before it. */
     private val required = sortedSetOf(

@@ -1071,7 +1071,8 @@ impl Registry {
     }
 
     /// The oldest of these shell waits of `session_id` that the owner didn't dismiss. One whose
-    /// shell has ended doesn't come up now, but stays if it showed.
+    /// shell has ended doesn't come up now, but stays if it showed and none runs: views count no
+    /// ended one, so it must not stand in front of one that still waits.
     fn shells_flag(&self, session_id: &str, waits: &[ShellWait]) -> Option<NeedsYou> {
         let dismissed = self.dismissed_shells.get(session_id);
         let shown = self.shown_shells.get(session_id);
@@ -1094,7 +1095,7 @@ impl Registry {
                         .map(|(_, until)| *until),
                 })
             })
-            .min_by(|a, b| (a.since, &a.shell_id).cmp(&(b.since, &b.shell_id)))
+            .min_by(|a, b| (a.ended, a.since, &a.shell_id).cmp(&(b.ended, b.since, &b.shell_id)))
     }
 
     /// Note which shells' flags the sessions show. Those of every machine: a report may bring the
@@ -3653,6 +3654,32 @@ mod tests {
         assert_eq!(shown(&r), b1(false), "it still runs");
         r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
         assert_eq!(shown(&r), None);
+    }
+
+    #[test]
+    fn views_are_told_that_a_flag_s_shell_ended() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let sent = |r: &mut Registry| {
+            let v: serde_json::Value = serde_json::from_str(&r.snapshot_json(t0)).unwrap();
+            v["sessions"][0]["needs_you"].clone()
+        };
+        r.report("a", waiting(vec![wait("b1", 10)]), t0);
+        assert_eq!(sent(&mut r).get("ended"), None, "{}", sent(&mut r));
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(sent(&mut r)["ended"], true, "{}", sent(&mut r));
+    }
+
+    #[test]
+    fn a_running_shell_s_flag_shows_before_an_ended_one() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let shown = |r: &Registry| flag(r, t0).map(|f| (f.shell_id.unwrap_or_default(), f.ended));
+        r.report("a", waiting(vec![wait("b1", 10), wait("b2", 20)]), t0);
+        assert_eq!(shown(&r), Some(("b1".to_owned(), false)));
+        // Views count no ended one, so it must not stand in front of one that still waits.
+        r.report("a", waiting(vec![over(wait("b1", 10)), wait("b2", 20)]), t0);
+        assert_eq!(shown(&r), Some(("b2".to_owned(), false)));
     }
 
     #[test]

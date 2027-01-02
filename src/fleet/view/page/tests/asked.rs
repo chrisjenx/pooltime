@@ -199,6 +199,24 @@ fn picked(s: &Send) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn a_flag_whose_script_ended_is_not_asked_for() {
+    let mut sent = able();
+    sent.sessions[0].info.needs_you = Some(crate::fleet::proto::NeedsYou {
+        what: "Plug in your iPhone".into(),
+        since: 5,
+        ended: true,
+        ..Default::default()
+    });
+    // As a view has it: read from the server's answer.
+    let read: Snapshot = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+    let need = crate::fleet::view::page::need::Need::of(&read.sessions[0].info);
+    assert!(
+        !matches!(need, Some(crate::fleet::view::page::need::Need::Flag(_))),
+        "{need:?}"
+    );
+}
+
+#[test]
 fn a_dialog_is_read_when_it_opens_and_answered_with_what_was_shown() {
     let mut f = able();
     at_dialog(

@@ -132,7 +132,7 @@ fun flagBlocks(s: FleetSession): Boolean {
 fun stillWorking(s: FleetSession): Boolean = s.needsYou != null && !asks(s) && !flagBlocks(s)
 
 /** Whether [a] and [b] are one flag, which may have come to block its session meanwhile. */
-fun sameFlag(a: NeedsYou, b: NeedsYou): Boolean = a.copy(blocked = false) == b.copy(blocked = false)
+fun sameFlag(a: NeedsYou, b: NeedsYou): Boolean = a.copy(blocked = false, ended = false) == b.copy(blocked = false, ended = false)
 
 /**
  * Its turn ended (Claude Code says `done`) but work it started (subagents, background shells, MCP
