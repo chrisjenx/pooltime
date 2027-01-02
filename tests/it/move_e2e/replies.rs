@@ -470,6 +470,63 @@ async fn e2e_words_to_a_plan_whose_process_is_gone_wake_the_session() {
     assert!(!t.contains("User has approved your plan"), "{t}");
 }
 
+/// Claude Code starts a session whose process crashed anew, but without the message it was started with
+/// (#880): a reply that woke it is given to it again, and once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_reply_whose_process_crashes_as_it_wakes_still_arrives() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let s = rig.start_session(&worktree(&rig, "woken")).await;
+    let text = "WAKE-UP-AND-GO-ON";
+    let typed = |r: &Rig| {
+        let t = r.laptop.transcript(&s.sid);
+        t.map_or(0, |t| typed(&t, text))
+    };
+    rig.laptop.cli.stop_session(&s.sid).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (answer, ()) = tokio::join!(
+        reply(&rig, &s.sid, json!({"text": text, "send_id": "crash"})),
+        async { tokio::task::block_in_place(|| rig.laptop.crash_next(&s.sid)) },
+    );
+    assert_eq!(answer.1["result"]["ok"], json!(true), "{}", answer.1);
+    assert_eq!(typed(&rig), 0, "it was read before its process was killed");
+    rig.wait("the reply", rig::SESSION_WAIT, async |r| {
+        (typed(r) == 1).then_some(())
+    })
+    .await;
+    // Once, also a while later.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(typed(&rig), 1);
+}
+
+/// The same, and its user writes again before the session is back: what they said first never comes last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_lost_reply_never_comes_after_a_newer_one() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let s = rig.start_session(&worktree(&rig, "twice")).await;
+    let typed = |r: &Rig, text: &str| {
+        let t = r.laptop.transcript(&s.sid);
+        t.map_or(0, |t| typed(&t, text))
+    };
+    let (first, second) = ("FIRST-DELETE-IT", "SECOND-KEEP-IT");
+    rig.laptop.cli.stop_session(&s.sid).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::join!(
+        reply(&rig, &s.sid, json!({"text": first, "send_id": "first"})),
+        async { tokio::task::block_in_place(|| rig.laptop.crash_next(&s.sid)) },
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, out) = reply(&rig, &s.sid, json!({"text": second, "send_id": "second"})).await;
+    assert_eq!(out["result"]["ok"], json!(true), "{out}");
+    rig.wait("the second", rig::SESSION_WAIT, async |r| {
+        (typed(r, second) == 1).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!((typed(&rig, first), typed(&rig, second)), (0, 1));
+}
+
 /// The answer of `fleet_answer` from a session on the laptop: whether it failed, and its words.
 async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {

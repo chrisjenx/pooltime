@@ -916,7 +916,9 @@ impl ClaudeCli {
         } else {
             let canonical = self.canonical_id(session_id).await;
             super::lock::refuse_if_moving(&[session_id, &canonical])?;
-            Some(super::lock::take(&canonical)?)
+            let lock = super::lock::take(&canonical)?;
+            super::lost::newer(&canonical);
+            Some(lock)
         };
         let (_, _, cwd, transcript) = self.rewind_target(session_id).await?;
         let point = self
