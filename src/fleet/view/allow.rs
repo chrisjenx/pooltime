@@ -535,6 +535,14 @@ fn wants(tool: &str) -> (&'static str, bool) {
     }
 }
 
+/// What a session wants that calls `tool`: `wants to run a command`.
+pub(super) fn wants_to(tool: &str) -> String {
+    match wants(tool) {
+        (what, false) => format!("wants to {what}"),
+        (what, true) => format!("wants to {what} {}", shown(tool)),
+    }
+}
+
 fn nth(n: u32) -> String {
     let end = match (n % 10, n % 100) {
         (1, r) if r != 11 => "st",
@@ -1914,10 +1922,7 @@ impl App {
     /// What the session wants, once it was read: `wants to run a command`.
     pub(super) fn ask_wants(&self, id: &str) -> Option<String> {
         let p = &self.ask_there(id)?.call()?.prompt;
-        Some(match wants(&p.tool) {
-            (what, false) => format!("wants to {what}"),
-            (what, true) => format!("wants to {what} {}", shown(&p.tool)),
-        })
+        Some(wants_to(&p.tool))
     }
 
     /// What is picked under it.

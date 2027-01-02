@@ -8,15 +8,18 @@
 //! only what that has, or what is on its way there.
 
 mod asked;
+mod back;
 mod chat;
 mod data;
 mod draw;
 mod keys;
 mod levels;
 mod message;
+mod need;
 mod pictures;
 mod press;
 mod rows;
+mod said;
 mod script;
 mod setup;
 #[cfg(test)]
@@ -31,6 +34,7 @@ use tokio::sync::watch;
 
 use super::allow::Choice;
 use super::app::{within, Action, App};
+use super::images::Images;
 use super::input::Input;
 use super::model::RowId;
 use crate::fleet::list::levels::{Area, Level};
@@ -39,13 +43,15 @@ use crate::fleet::list::{Question, Running};
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
-pub(super) use asked::{came, title_of, Came};
+pub(super) use asked::{came, title_of, Came, Given};
 pub use asked::{tried_again, Asks, Reply};
 pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read, Waits};
 pub(super) use draw::{layout, paint, Layout};
+pub(super) use need::{asks as need_asks, guards, is_cut, label, Last, Lost, Need, Shut, Way};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use press::Ask as PressAsk;
+pub(super) use said::{compose, NotSent, Pictures, Queue};
 pub use setup::Ask as SetupAsk;
 pub(super) use web::{FromWeb, Here};
 
@@ -81,6 +87,7 @@ pub enum Do {
         about: Option<u64>,
         /// What they say is missing there, of something finished.
         missing: bool,
+        pictures: Option<Pictures>,
     },
     Drop {
         list: String,
@@ -115,6 +122,8 @@ pub enum Key {
     Dialog(String, String),
     /// A session's permission prompt, by both ids too.
     Prompt(String, String),
+    /// What a session waits for that no dialog asks, by the session's id.
+    Need(String, Need),
     /// Something of a session's that only the session itself can be told.
     Session(String),
 }
@@ -124,7 +133,7 @@ impl Key {
     pub fn session(&self) -> Option<&str> {
         match self {
             Key::Asked(_) | Key::Change(_) => None,
-            Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Session(s) => Some(s),
+            Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Need(s, _) | Key::Session(s) => Some(s),
         }
     }
 }
@@ -380,6 +389,16 @@ struct Said {
     stood: Option<State>,
     /// The server has it: in the list of this `rev`.
     kept: Option<u64>,
+    pictures: Option<Pictures>,
+}
+
+/// Words that didn't arrive, under the id they had.
+#[derive(Debug)]
+struct Unsent {
+    text: String,
+    about: Option<u64>,
+    send_id: String,
+    pictures: Option<Pictures>,
 }
 
 /// What is asked of the server.
@@ -413,14 +432,14 @@ pub struct Lists {
     /// Until then nothing is asked for: the last answer was none.
     again: Option<Instant>,
     left: Option<Left>,
-    /// The dialogs that are over for the owner, as long as the fleet's list still has them.
-    given: HashSet<String>,
+    /// What is over for the owner, as long as the fleet's list still has it, or until then.
+    given: HashMap<Key, Option<Instant>>,
     /// The sessions that were answered here just now.
     just: HashMap<String, (Instant, Option<String>)>,
     /// The answers to prompts on their way, by the prompt's id.
     prompts: HashMap<String, Pressed>,
     /// The answers on their way from the browser, by their ids, whose dialogs are among `given` only for them.
-    web: HashSet<String>,
+    web: HashMap<String, Key>,
 }
 
 /// An answer to a permission prompt on its way.
@@ -444,8 +463,8 @@ struct Digit {
 struct Words {
     field: Input,
     own: HashMap<Key, Input>,
-    /// The dialogs that were read, by their id, with what was picked in each.
-    asks: HashMap<String, Asks>,
+    /// What was read of what sessions ask, with what was picked in each.
+    asks: HashMap<Key, Asks>,
     tell: HashMap<u64, Input>,
     /// Rules for an area, and the most that may be spent.
     rules: HashMap<Area, Input>,
@@ -457,8 +476,10 @@ struct Words {
     /// The requests of which what is written in `tell` is missing, each with the group it stood in then.
     lacks: HashMap<u64, State>,
     said: Vec<Said>,
-    /// Words that didn't arrive, under the id they had: they may be there after all.
-    retry: Vec<(String, Option<u64>, String)>,
+    /// Words that didn't arrive: they may be there after all.
+    retry: Vec<Unsent>,
+    /// The pictures whose tags stand in `field` (`None`) and in `tell`.
+    pictures: HashMap<Option<u64>, Images>,
     /// Why something was not taken.
     failed: Option<String>,
 }
@@ -512,10 +533,10 @@ struct Page {
     setting: BTreeMap<Area, levels::Setting>,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
-    /// How reading the dialogs goes that aren't read yet.
-    reading: HashMap<String, asked::Reading>,
-    /// What each prompt that was read wants, by its id.
-    titles: HashMap<String, String>,
+    /// How reading what sessions ask goes, where that isn't read yet.
+    reading: HashMap<Key, asked::Reading>,
+    /// What each that was read asks, in a line.
+    titles: HashMap<Key, String>,
     /// What became of the dialogs and prompts answered here: whether it is the owner's answer, and it.
     told: HashMap<Key, (bool, String)>,
     /// What was copied last, and when.
@@ -544,6 +565,11 @@ struct Page {
     other: Option<Instant>,
     /// When the last `enter` came.
     entered: Option<Instant>,
+    /// When the last `→` came that opened something, or that one held down; from when that is on the
+    /// screen, and whether it is.
+    arrow: Option<(Instant, bool)>,
+    /// The last `←`, as long as the next one may be the same held down.
+    back: Option<back::Back>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, State)>>>,
@@ -644,6 +670,8 @@ impl Page {
             began: None,
             other: None,
             entered: None,
+            arrow: None,
+            back: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
             to_itself: false,
@@ -672,10 +700,7 @@ impl Page {
     }
 
     fn asks(&self, key: &Key) -> Option<&Asks> {
-        match key {
-            Key::Dialog(_, id) => self.words.asks.get(id),
-            _ => None,
-        }
+        self.words.asks.get(key)
     }
 
     /// What the cursor picks under the prompt `key`.
@@ -740,10 +765,7 @@ impl Page {
     }
 
     fn asks_mut(&mut self, key: &Key) -> Option<&mut Asks> {
-        match key {
-            Key::Dialog(_, id) => self.words.asks.get_mut(id),
-            _ => None,
-        }
+        self.words.asks.get_mut(key)
     }
 
     /// What opens the question `key` in the browser, to answer it there. A permission prompt never does.
@@ -759,6 +781,10 @@ impl Page {
                 dialog: dialog.clone(),
                 of: None,
             }),
+            Key::Need(session, need) => Some(Of::Need {
+                session: session.clone(),
+                need: need.clone(),
+            }),
             Key::Prompt(..) | Key::Session(_) | Key::Change(_) => None,
         }
     }
@@ -769,6 +795,11 @@ impl Page {
 }
 
 impl App {
+    /// The list of the page that is open.
+    pub(in crate::fleet::view) fn page_list(&self) -> Option<String> {
+        self.lists.page.as_ref().map(|p| p.list.clone())
+    }
+
     /// Whether the page of a list is what the view shows.
     pub fn on_page(&self) -> bool {
         self.lists.page.is_some()
@@ -777,7 +808,7 @@ impl App {
     /// Nothing of the page's is open or on its way.
     pub(super) fn page_settled(&self) -> bool {
         let l = &self.lists;
-        let open = |id: &str| self.dialog_listed(id);
+        let open = |k: &Key| self.still_listed(k);
         let words = l.words.values().any(|w| !w.none(open));
         l.page.is_none() && l.held.is_empty() && l.left.is_none() && !words
     }
@@ -1075,6 +1106,7 @@ impl App {
     /// The fleet or the list changed: questions that are new get a row, below the others.
     pub(super) fn page_sync(&mut self) {
         self.dialogs_renamed();
+        self.needs_renamed();
         let Some(p) = &self.lists.page else {
             return;
         };
@@ -1142,11 +1174,8 @@ impl App {
             }
         }
         // Those whose row went with the page they were on.
-        let gone = |id: &&String| {
-            let row = |r: &Row| matches!(&r.key, Key::Dialog(_, d) if d == *id);
-            !p.rows.iter().any(row) && !self.dialog_listed(id)
-        };
-        let gone: Vec<String> = p.words.asks.keys().filter(gone).cloned().collect();
+        let gone = |k: &&Key| !p.rows.iter().any(|r| r.key == **k) && !self.still_listed(k);
+        let gone: Vec<Key> = p.words.asks.keys().filter(gone).cloned().collect();
         // Of another question only once that is in nobody's way.
         let quiet = p.words.field.is_empty() && (p.open_question().is_none() || closes.is_some());
         let now = |k: &Key| closes.as_ref() == Some(k) || p.elsewhere.as_ref() == Some(k);
@@ -1155,11 +1184,9 @@ impl App {
         lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
         let p = self.lists.page.as_mut().expect("it is open");
         let mut left = Vec::new();
-        for id in gone {
-            let of = |k: &&Key| matches!(k, Key::Dialog(_, d) if *d == id);
-            let key = p.words.own.keys().find(of).cloned();
-            let own = key.and_then(|k| p.words.own.remove(&k)).map(|i| i.text);
-            left.push(all_of(p.words.asks.remove(&id), own));
+        for key in gone {
+            let own = p.words.own.remove(&key).map(|i| i.text);
+            left.push(all_of(p.words.asks.remove(&key), own));
         }
         if closes.is_some() {
             p.close_question();
@@ -1172,11 +1199,7 @@ impl App {
         }
         for key in lost.iter().rev() {
             let own = p.words.own.remove(key).map(|i| i.text);
-            let asks = match key {
-                Key::Dialog(_, id) => p.words.asks.remove(id),
-                _ => None,
-            };
-            left.push(all_of(asks, own));
+            left.push(all_of(p.words.asks.remove(key), own));
         }
         left.retain(|t| !t.is_empty());
         for text in &left {
@@ -1243,10 +1266,10 @@ impl App {
             Key::Asked(n) => return read.whole.questions.get(n).is_some_and(|q| q.taken()),
             Key::Change(_) => return false,
             Key::Prompt(_, id) if self.lists.prompts.contains_key(id) => return false,
-            Key::Session(s) | Key::Dialog(s, _) | Key::Prompt(s, _) => s,
+            Key::Session(s) | Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Need(s, _) => s,
         };
         if let Some((own, _)) = p.told.get(&r.key) {
-            return *own;
+            return *own && !self.unread_there(&r.key);
         }
         // It goes on, so somebody answered it there. Of one that ended or is away that isn't known.
         let there = data::session(self, session).is_some_and(|s| s.offline_since.is_none());
@@ -1284,7 +1307,8 @@ impl App {
         let at = after.and_then(|k| p.rows.iter().position(|r| r.key == *k));
         let from = at.map_or(0, |i| i + 1);
         let order = p.rows[from..].iter().chain(&p.rows[..from]);
-        let mut waits = order.filter(|r| self.waits(&r.key));
+        let away = |k: &Key| matches!(self.shut_now(k), Some(Shut::Offline(_)));
+        let mut waits = order.filter(|r| self.waits(&r.key) && !away(&r.key));
         let next = waits.next().map(|r| r.key.clone());
         let Some(key) = next else {
             return false;
@@ -1302,6 +1326,10 @@ impl App {
             p.scripts.was_opened(*n);
         }
         p.unfolded.remove(&Fold::Wrote);
+        // What its session wrote may be another thing by now.
+        if let (Key::Need(..), Some(a)) = (&key, p.words.asks.get_mut(&key)) {
+            a.was_opened();
+        }
         p.at = first;
         p.open = Some(Open::Question(key));
         p.came_up = Some(now);
@@ -1429,12 +1457,18 @@ impl App {
         sure
     }
 
-    /// What the page shows is on the screen: a second `enter` counts only from then on.
+    /// What the page shows is on the screen: a second `enter`, `→` or `←` counts only from then on.
     pub(super) fn page_shown(&mut self, now: Instant) {
         if let Some(p) = &mut self.lists.page {
             let shown = std::mem::replace(&mut p.sure_shown, p.sure.is_some());
             if let Some((_, at)) = p.sure.as_mut().filter(|_| !shown) {
                 *at = now;
+            }
+            if let Some(arrow @ (_, false)) = &mut p.arrow {
+                *arrow = (now, true);
+            }
+            if let Some(back) = &mut p.back {
+                back.on_screen(now);
             }
         }
     }
@@ -1681,20 +1715,37 @@ impl App {
                 words.said.remove(i);
                 return;
             }
-            Err(e) => match retry::refused(&e) {
-                Some(r) => r.message.clone(),
-                None => "the fleet server doesn't answer".into(),
+            Err(e) => match (e.downcast_ref::<NotSent>(), retry::refused(&e)) {
+                (Some(n), _) => n.0.clone(),
+                (None, Some(r)) => r.message.clone(),
+                (None, None) => "the fleet server doesn't answer".into(),
             },
         };
-        let s = words.said.remove(i);
+        let mut s = words.said.remove(i);
         // Back to where it was typed, before anything typed there since.
         let input = match s.about {
             Some(r) => words.tell.entry(r).or_default(),
             None => &mut words.field,
         };
+        if let Some(with) = &mut s.pictures {
+            let there = words.pictures.entry(s.about).or_default();
+            if input.is_empty() {
+                there.clear();
+            }
+            // Those pasted since have numbers of their own.
+            let images = std::mem::take(&mut with.images);
+            let (text, images) = super::images::after(s.text, images, there);
+            there.extend(images.iter().cloned());
+            (s.text, with.images) = (text, images);
+        }
         put_back(input, &s.text);
         words.lacks.extend(s.about.zip(s.stood));
-        words.retry.push((s.text, s.about, s.send_id));
+        words.retry.push(Unsent {
+            text: s.text,
+            about: s.about,
+            send_id: s.send_id,
+            pictures: s.pictures,
+        });
         let title = self.page_read().and_then(|r| {
             let r = r.whole.requests.get(&s.about?)?;
             Some(super::model::plain(&r.title))
@@ -1724,6 +1775,15 @@ impl App {
             let text =
                 format!("Your assistant didn't get what you wrote: {why}. It is on its list");
             self.set_status(text, true, now);
+        }
+    }
+
+    /// Those words went with their pictures as `text`: sent again, they go as that.
+    pub(super) fn said_wrote(&mut self, list: &str, send_id: &str, text: String) {
+        let said = &mut self.words_of(list).said;
+        let its = said.iter_mut().find(|s| s.send_id == send_id);
+        if let Some(with) = its.and_then(|s| s.pictures.as_mut()) {
+            with.wrote = Some(text);
         }
     }
 
@@ -1786,19 +1846,17 @@ impl Words {
         if let Some(own) = self.own.remove(was) {
             self.own.insert(key.clone(), own);
         }
-        if let (Key::Dialog(_, old), Key::Dialog(_, id)) = (was, key) {
-            if let Some(asks) = self.asks.remove(old) {
-                self.asks.insert(id.clone(), asks);
-            }
+        if let Some(asks) = self.asks.remove(was) {
+            self.asks.insert(key.clone(), asks);
         }
     }
 
     /// Nothing is written there, nor on its way.
-    fn none(&self, open: impl Fn(&str) -> bool) -> bool {
+    fn none(&self, open: impl Fn(&Key) -> bool) -> bool {
         let rules = self.rules.values().chain([&self.limit]);
         let mut all = self.own.values().chain(self.tell.values()).chain(rules);
         // What was only picked in a dialog that is over is of no use any more.
-        let kept = |(id, a): (&String, &Asks)| match open(id) {
+        let kept = |(key, a): (&Key, &Asks)| match open(key) {
             true => a.begun_any(),
             false => !a.written(false).is_empty(),
         };
@@ -1815,16 +1873,16 @@ impl Words {
     /// The list has `messages`: what was thought lost and is among them did arrive.
     fn arrived<'a>(&mut self, messages: impl Iterator<Item = &'a str> + Clone) {
         let there = |id: &str| messages.clone().any(|key| key.ends_with(&format!(":{id}")));
-        for (text, about, id) in std::mem::take(&mut self.retry) {
-            if !there(&id) {
-                self.retry.push((text, about, id));
+        for unsent in std::mem::take(&mut self.retry) {
+            if !there(&unsent.send_id) {
+                self.retry.push(unsent);
                 continue;
             }
-            let input = match about {
+            let input = match unsent.about {
                 Some(n) => self.tell.get_mut(&n),
                 None => Some(&mut self.field),
             };
-            if let Some(i) = input.filter(|i| i.text == text) {
+            if let Some(i) = input.filter(|i| i.text == unsent.text) {
                 *i = Input::default();
                 self.failed = None;
             }
@@ -1833,12 +1891,12 @@ impl Words {
 
     /// Whether something that didn't arrive still stands where it was typed.
     fn unsent(&self) -> bool {
-        self.retry.iter().any(|(text, about, _)| {
-            let input = match about {
-                Some(n) => self.tell.get(n),
+        self.retry.iter().any(|unsent| {
+            let input = match unsent.about {
+                Some(n) => self.tell.get(&n),
                 None => Some(&self.field),
             };
-            input.is_some_and(|i| i.text.contains(text.as_str()))
+            input.is_some_and(|i| i.text.contains(unsent.text.as_str()))
         })
     }
 }

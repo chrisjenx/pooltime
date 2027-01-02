@@ -89,36 +89,31 @@ struct BranchScan {
 }
 
 impl BranchScan {
-    /// Open PRs (or none yet) change soon; merged or closed ones, and failures, rarely. A failure
+    /// None yet can change soon, and asking again is free; once there is one, another is rare, and asking
+    /// counts ([`super::gh_rest`]). How that one stands is asked by its number. A failure
     /// under another sign-in than `signin` is asked again at once.
     fn stale(&self, signin: Option<&Secret>) -> bool {
         if self.failed && self.signin.as_ref() != signin {
             return true;
         }
-        let live = self.prs.is_empty()
-            || self
-                .prs
-                .iter()
-                .any(|p| p.state == "OPEN" || p.state == "DRAFT");
-        let every = if live && !self.failed {
+        let every = if self.prs.is_empty() && !self.failed {
             BRANCH_RECHECK
         } else {
-            BRANCH_RECHECK_SETTLED
+            BRANCH_RECHECK_FOUND
         };
         self.checked.elapsed() >= every
     }
 }
 
 const BRANCH_RECHECK: Duration = Duration::from_secs(120);
-const BRANCH_RECHECK_SETTLED: Duration = Duration::from_secs(600);
+const BRANCH_RECHECK_FOUND: Duration = Duration::from_secs(600);
 
 fn gh_branch_prs(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Vec<BranchPr>> {
     branch_prs_by(Path::new("gh"), repo, branch, signin)
 }
 
-/// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while they stay as
-/// they are ([`super::gh_rest`]): every session's branch is asked about every other minute. One from a
-/// fork's branch is found only by its link in the transcript.
+/// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while there are none
+/// ([`super::gh_rest`]). One from a fork's branch is found only by its link in the transcript.
 fn branch_prs_by(
     gh: &Path,
     repo: &str,
@@ -159,6 +154,8 @@ struct FileScan {
     runs_at: Option<u64>,
     /// Who sent the newest prompt: `human` (the owner) or `peer` (another session).
     turn_origin: Option<&'static str>,
+    /// [`SessionInfo::user_wrote_at`].
+    user_wrote_at: Option<u64>,
 }
 
 impl PrScanner {
@@ -328,6 +325,7 @@ impl PrScanner {
             info.compacted_at = scan.compacted_at;
             info.runs_at = scan.runs_at;
             info.turn_origin = scan.turn_origin.map(str::to_owned);
+            info.user_wrote_at = scan.user_wrote_at;
             if scan.urls.is_empty() {
                 continue;
             }
@@ -556,6 +554,8 @@ impl FileScan {
                         if let Some(origin) = prompt_origin(&line) {
                             self.turn_origin = Some(origin);
                         }
+                        let wrote = super::typed::wrote_at(&line);
+                        self.user_wrote_at = self.user_wrote_at.max(wrote);
                     }
                 }
             }
@@ -921,6 +921,32 @@ mod tests {
             origin(&PrScanner::with_lookup(|_, _, _| None)).as_deref(),
             Some("peer")
         );
+    }
+
+    #[test]
+    fn when_the_owner_last_wrote_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let said = |id: &str, kind: &str, at: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "uuid": id, "timestamp": at, "origin": {"kind": kind},
+                    "promptSource": "typed", "message": {"role": "user", "content": "It is plugged in"}})
+            )
+        };
+        let scanner = PrScanner::with_lookup(|_, _, _| None);
+        let wrote = || {
+            let mut s = sessions(&path);
+            scanner.apply(dir.path(), &mut s);
+            s[0].0.user_wrote_at
+        };
+        assert_eq!(wrote(), None);
+        append(&path, &said("a", "human", "1970-01-01T00:00:05Z"));
+        assert_eq!(wrote(), Some(5000));
+        append(&path, &said("b", "peer", "1970-01-01T00:00:07Z"));
+        assert_eq!(wrote(), Some(5000), "another session's");
+        append(&path, &said("c", "human", "1970-01-01T00:00:09Z"));
+        assert_eq!(wrote(), Some(9000));
     }
 
     #[test]
@@ -1296,6 +1322,25 @@ mod tests {
             signin: None,
         };
         assert!(!failed.stale(None));
+        // None yet: soon again, which is free. Once there is one: later.
+        let asked = |prs: Vec<BranchPr>, ago: u64| BranchScan {
+            checked: Instant::now()
+                .checked_sub(Duration::from_secs(ago))
+                .unwrap(),
+            failed: false,
+            prs,
+            signin: None,
+        };
+        let open = || {
+            vec![BranchPr {
+                state: "OPEN".into(),
+                ..BranchPr::default()
+            }]
+        };
+        assert!(!asked(vec![], 100).stale(None));
+        assert!(asked(vec![], 130).stale(None));
+        assert!(!asked(open(), 500).stale(None));
+        assert!(asked(open(), 610).stale(None));
         assert!(failed.stale(Some(&Secret::new("made-up-1"))));
     }
 

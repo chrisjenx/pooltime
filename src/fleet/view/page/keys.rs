@@ -6,21 +6,24 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 
 use super::super::allow::Choice;
-use super::super::app::{edit_op, is_newline, within, Action, App};
+use super::super::app::{
+    edit_op, image_file, is_newline, put_image, referenced, within, Action, App,
+};
 use super::super::input::Input;
 use super::super::model::plain;
 use super::super::ui::input_room;
 use super::levels::SAYS;
 use super::rows::{first_of_more, Builder, NoTurn};
 use super::{
-    asked, attach, data, pictures, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open, Page, Read,
-    Said, Spot, Stroke, TOO_SOON,
+    asked, attach, data, pictures, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open, Page,
+    Pictures, Read, Said, Spot, Stroke, Unsent, TOO_SOON,
 };
 use crate::fleet::list::levels::{Area, Level};
 use crate::fleet::list::state::State;
 use crate::fleet::list::{Answer, Running, MAX_TEXT};
 use crate::fleet::prompt::MAX_WORDS;
 use crate::util::now_ms;
+use std::path::PathBuf;
 
 /// Within this long a second Esc clears what is typed.
 const ESC_TWICE: Duration = Duration::from_millis(1500);
@@ -52,10 +55,11 @@ impl Page {
     pub(super) fn options(&self, key: &Key) -> Option<usize> {
         match key {
             Key::Asked(n) => Some(self.read.as_ref()?.whole.questions.get(n)?.options.len()),
-            Key::Dialog(..) => Some(self.asks(key).filter(|a| a.whole())?.options()),
+            Key::Dialog(..) | Key::Need(..) | Key::Session(_) => {
+                Some(self.asks(key).filter(|a| a.whole())?.options())
+            }
             Key::Change(_) => Some(SAYS.len()),
             Key::Prompt(..) => Some(1),
-            Key::Session(_) => None,
         }
     }
 
@@ -197,6 +201,7 @@ impl Page {
             let opens = opens.clone().filter(|_| !short);
             first
                 .into_iter()
+                .filter(|w| !w.is_empty())
                 .chain(opens)
                 .chain([chat.clone()])
                 .collect()
@@ -204,6 +209,7 @@ impl Page {
         let choose = |k: &Key| {
             let n = self.options(k).unwrap_or(0) + 1;
             match n {
+                _ if self.options(k).is_none() => String::new(),
                 n if self.several(k) && n > 1 => format!("1–{} to tick", n - 1),
                 1 if short => "1, enter: answer".to_owned(),
                 1 => "1, then enter, to answer".to_owned(),
@@ -217,6 +223,9 @@ impl Page {
             None => choose(&Key::Change(*n)),
         };
         match &self.at {
+            Spot::Pictures(Key::Session(_)) => {
+                with(vec!["enter to answer it in your browser".into()])
+            }
             Spot::Pictures(k) => with(vec![
                 say("enter to see the pictures", "enter: pictures"),
                 choose(k),
@@ -227,7 +236,9 @@ impl Page {
                 choose(k),
             ]),
             Spot::Choice(Key::Prompt(_, id), _) => with(app.ask_says(id)),
-            Spot::Question(Key::Prompt(_, id)) if self.open_question().is_some() => {
+            Spot::Question(Key::Prompt(_, id))
+                if self.open_question().is_some() && !self.folded(app) =>
+            {
                 match app.ask_says(id) {
                     says if says.is_empty() => with(Vec::new()),
                     says => with(says),
@@ -248,12 +259,20 @@ impl Page {
                         let q = app.question(*q);
                         q.and_then(|q| Some(plain(&q.options.get(n - 1)?.label)))
                     }
-                    _ => self.asks(k).and_then(|a| a.label(*n)).map(plain),
+                    _ => self.asks(k).and_then(|a| a.label(*n)).map(|l| plain(&l)),
                 };
                 let label = label.unwrap_or_default();
                 let label = super::super::model::truncate(&label, if short { 24 } else { 40 });
-                let first = format!("enter to answer: {label}");
+                let first = match k {
+                    Key::Need(..) => format!("enter sends: {label}"),
+                    _ => format!("enter to answer: {label}"),
+                };
                 match later(k, String::new()) {
+                    // That it goes to the session, and the way there, matters more than the chat.
+                    _ if matches!(k, Key::Need(..)) => match opens.filter(|_| !short) {
+                        Some(opens) => vec![first, opens],
+                        None => vec![first, chat],
+                    },
                     l if l.is_empty() => with(vec![first]),
                     l => vec![first, l],
                 }
@@ -309,7 +328,10 @@ impl Page {
             Spot::Question(k @ Key::Change(_))
                 if app.waits(k) && self.open_question() != Some(k) =>
             {
-                vec![say("enter to see what would change", "enter: see it"), chat]
+                vec![
+                    say("→ or enter to see what would change", "→ or enter: see it"),
+                    chat,
+                ]
             }
             Spot::Read(..) => vec!["↓ for the rest of it".into(), chat],
             Spot::Back(_) => vec!["enter to take it back".into(), chat],
@@ -458,9 +480,7 @@ impl Page {
             Spot::Request(n) if self.can_press(app, *n) => self.press_says(app, *n, short),
             Spot::Request(_) => {
                 let part = say("opt+↑↓ next part", "opt+↑↓ part");
-                let opens = opens.clone().filter(|_| !short);
-                let all = [Some("enter opens it".into()), opens, Some(part), Some(chat)];
-                all.into_iter().flatten().collect()
+                vec!["→ or enter opens it".into(), part, chat]
             }
             Spot::On(..) => vec!["enter to open the session".into(), chat],
             Spot::Link(..) => vec!["enter to open it in your browser".into(), chat],
@@ -480,7 +500,7 @@ impl Page {
                 };
                 vec![says.into(), chat]
             }
-            Spot::Question(_) => with(vec!["enter opens it".into()]),
+            Spot::Question(_) => vec!["→ or enter opens it".into(), chat],
             Spot::Fold(f) => {
                 let says = match self.unfolded.contains(f) {
                     true => "enter closes it",
@@ -561,6 +581,22 @@ impl Page {
                 None => say("← or esc: back to your sessions", "← esc: sessions"),
             },
         }
+    }
+
+    /// Whether the cursor is on a question or request that `→` opens first. What they answered or closed
+    /// is none: `enter` takes that back.
+    pub(super) fn folded(&self, app: &App) -> bool {
+        let open = match &self.at {
+            Spot::Question(k) if app.waits(k) => Open::Question(k.clone()),
+            Spot::Request(n) if !self.words.fine.contains_key(n) => {
+                let read = self.read.as_ref();
+                let parent = read.and_then(|r| r.whole.requests.get(n)?.parent);
+                Open::Request(parent.unwrap_or(*n))
+            }
+            _ => return false,
+        };
+        // What was found is none of it open.
+        self.find.is_some() || self.open != Some(open)
     }
 
     /// Whether the open request `n` has a line that leads to the session `→` opens.
@@ -804,20 +840,67 @@ impl App {
         if self.page().setting_up().is_some() {
             return self.setup_paste(text);
         }
+        if let Some(path) = image_file(text) {
+            let typing = self.page().typing();
+            if matches!(typing, Typing::Field | Typing::Tell(_) | Typing::Own(_)) {
+                return self.page_image(path, now);
+            }
+        }
         self.prompt_before();
-        self.typed_beside(now);
+        self.page_pasting(now);
         let p = self.page();
-        (p.sure, p.entered) = (None, None);
-        let own = matches!(p.typing(), Typing::Own(_));
-        let digits = p.digit_over(!own);
-        digits.chars().for_each(|d| p.input().insert(d));
-        p.words.failed = None;
-        p.view.loose.set(false);
         p.input().paste(text, false);
         if p.find.is_some() {
             p.at = Spot::Nowhere;
         }
         self.prompt_follow();
+    }
+
+    /// A picture was pasted or dropped, or Ctrl+V read one: it goes into words for the assistant.
+    pub(in crate::fleet::view) fn page_image(&mut self, path: PathBuf, now: Instant) {
+        if self.reads_script() || self.page().setting_up().is_some() {
+            self.page().note("a picture can't go in here", now);
+            return;
+        }
+        let why = match self.page().typing() {
+            Typing::Field | Typing::Tell(_) => None,
+            Typing::Own(Key::Prompt(..)) => Some("only words can go with a Deny"),
+            Typing::Own(Key::Change(_)) => Some("a picture can't go in this answer"),
+            Typing::Own(_) => {
+                Some("no picture in this answer yet: ctrl+p answers in the browser, with pictures")
+            }
+            Typing::Find | Typing::Rule(_) | Typing::Limit => Some("a picture can't go in here"),
+        };
+        if let Some(why) = why {
+            self.page().note(why, now);
+            return;
+        }
+        self.prompt_before();
+        self.page_pasting(now);
+        let p = self.page();
+        let about = match p.typing() {
+            Typing::Tell(n) => Some(n),
+            _ => None,
+        };
+        let images = p.words.pictures.entry(about).or_default();
+        let input = match about {
+            Some(n) => p.words.tell.entry(n).or_default(),
+            None => &mut p.words.field,
+        };
+        put_image(input, images, path);
+        self.prompt_follow();
+    }
+
+    /// Before something pasted goes where the owner types.
+    fn page_pasting(&mut self, now: Instant) {
+        self.typed_beside(now);
+        let p = self.page();
+        (p.sure, p.entered, p.arrow) = (None, None, None);
+        let own = matches!(p.typing(), Typing::Own(_));
+        let digits = p.digit_over(!own);
+        digits.chars().for_each(|d| p.input().insert(d));
+        p.words.failed = None;
+        p.view.loose.set(false);
     }
 
     /// Something is typed. With an open prompt it goes into the field, but on Deny, and takes a picked
@@ -843,6 +926,9 @@ impl App {
         at: Option<Spot>,
         now: Instant,
     ) -> Action {
+        if matches!(kind, MouseEventKind::Down(_)) {
+            self.page().back = None;
+        }
         if self.reads_script() {
             self.reader_mouse(kind);
             return Action::None;
@@ -870,7 +956,8 @@ impl App {
                     return Action::None;
                 };
                 let p = self.page();
-                (p.stroke, p.began) = (Stroke::Click, None);
+                (p.stroke, p.began, p.arrow) = (Stroke::Click, None, None);
+
                 if p.at != spot {
                     p.sure = None;
                 }
@@ -1003,6 +1090,9 @@ impl App {
             // After another key the next `enter` is none that is held down.
             p.entered = None;
         }
+        if key.code != KeyCode::Right {
+            p.arrow = None;
+        }
         // A second `enter` is one only right after the first.
         let unsure = p.sure.take();
         if key.code == KeyCode::Char('c') && ctrl {
@@ -1015,6 +1105,9 @@ impl App {
             };
         }
         p.note = None;
+        if ctrl && key.code == KeyCode::Char('v') {
+            return Action::PasteImage;
+        }
         match key.code {
             KeyCode::Enter if !is_newline(key) => p.sure = unsure,
             KeyCode::Esc | KeyCode::Left if unsure.is_some() => return Action::None,
@@ -1052,7 +1145,10 @@ impl App {
                 }
             },
             KeyCode::Char('p') if ctrl => {
-                let of = p.open_question().cloned().and_then(|k| p.in_browser(&k));
+                let key = p.open_question().cloned();
+                let of = key.as_ref().and_then(|k| p.in_browser(k));
+                let of = of.or_else(|| self.on_board(&key?));
+                let p = self.page();
                 match of {
                     Some(of) => {
                         p.note("opening it in your browser…", now);
@@ -1117,13 +1213,7 @@ impl App {
             KeyCode::Esc => return self.page_esc(twice, now),
             KeyCode::Left if !typed && !ctrl && !alt => return self.page_esc(twice, now),
             KeyCode::Enter => return self.page_enter(now),
-            KeyCode::Right if !typed => {
-                let to = self.lists.page.as_ref().and_then(|p| p.leads_to(self));
-                return match to {
-                    Some((id, _)) => self.attach_there(&id, now),
-                    None => Action::None,
-                };
-            }
+            KeyCode::Right if !typed => return self.page_right(now),
             KeyCode::Char(c) if !ctrl && !alt => {
                 let began = began.filter(|_| !typed);
                 if began.clone().is_some_and(|b| p.began_to_say(b, c, now)) {
@@ -1290,6 +1380,39 @@ impl App {
         true
     }
 
+    /// Was it `→` that opened the page, it goes into no session while it is held down.
+    pub(in crate::fleet::view) fn arrow_opened_page(&mut self, now: Instant) {
+        if let Some(p) = &mut self.lists.page {
+            p.arrow = Some((now, false));
+        }
+    }
+
+    /// `→` opens what is folded under the cursor, and goes into its session once that is open.
+    fn page_right(&mut self, now: Instant) -> Action {
+        let p = self.lists.page.as_ref().expect("a page is open");
+        if within(p.arrow.map(|(at, _)| at), now, super::HELD_DOWN) {
+            // The one that opened it, held down.
+            self.page().arrow = Some((now, false));
+            return Action::None;
+        }
+        if !p.folded(self) {
+            let to = p.leads_to(self);
+            return to.map_or(Action::None, |(id, _)| self.attach_there(&id, now));
+        }
+        let at = p.at.clone();
+        let p = self.page();
+        (p.digit, p.arrow) = (None, Some((now, false)));
+        match at {
+            Spot::Question(key) => self.enter_question(key, now),
+            Spot::Request(n) => {
+                self.enter_request(n);
+                self.page().follow = true;
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
     /// Open the session that the cursor leads to, but not with a key that was for a row that just went.
     fn attach_there(&mut self, id: &str, now: Instant) -> Action {
         let p = self.page();
@@ -1418,8 +1541,22 @@ impl App {
             }
             _ => None,
         };
+        // Pictures go into the assistant's folder: without its session the words stay.
+        let images = p.words.pictures.get(&about).cloned().unwrap_or_default();
+        let images = referenced(&text, images);
+        let list = p.list.clone();
+        let read = self.page_read().filter(|_| !images.is_empty());
+        let to = read.and_then(|r| data::assistant(self, r));
+        let to = to.map(|s| s.info.session_id.clone());
+        let p = self.page();
+        if to.is_none() && !images.is_empty() {
+            let why = "Not sent: the assistant's session isn't there to take a picture.";
+            p.words.failed = Some(why.into());
+            return Action::None;
+        }
         p.words.failed = None;
         p.input().clear();
+        p.words.pictures.remove(&about);
         // The next `enter` is not to allow what was behind those words.
         p.not_on_allow();
         let missing = about.is_some_and(|n| p.lacks(n));
@@ -1434,10 +1571,30 @@ impl App {
         }
         // Words that may have arrived go under the id they had: they are kept once.
         let retry = &mut p.words.retry;
-        let again = retry.iter().position(|(t, a, _)| *t == text && *a == about);
-        let send_id = match again {
-            Some(i) => retry.remove(i).2,
-            None => crate::util::random_hex(16),
+        let same = |u: &Unsent| {
+            let had = u.pictures.as_ref().map_or(&[][..], |w| &w.images);
+            u.text == text && u.about == about && had == images
+        };
+        let again = retry.iter().position(same).map(|i| retry.remove(i));
+        let pictures = to.map(|to| Pictures {
+            images,
+            wrote: None,
+            to,
+        });
+        let (send_id, pictures) = match (again, pictures) {
+            (Some(u), Some(new)) => match u.pictures {
+                // Their paths are in the folder of the session that it was then.
+                Some(was) if was.wrote.is_some() && was.to != new.to => {
+                    (crate::util::random_hex(16), Some(new))
+                }
+                Some(was) => {
+                    let wrote = was.wrote;
+                    (u.send_id, Some(Pictures { wrote, ..new }))
+                }
+                None => (u.send_id, Some(new)),
+            },
+            (Some(u), None) => (u.send_id, None),
+            (None, new) => (crate::util::random_hex(16), new),
         };
         p.words.said.push(Said {
             send_id: send_id.clone(),
@@ -1446,13 +1603,15 @@ impl App {
             missing,
             stood,
             kept: None,
+            pictures: pictures.clone(),
         });
         Action::Page(Do::Say {
-            list: p.list.clone(),
+            list,
             text,
             send_id,
             about,
             missing,
+            pictures,
         })
     }
 
@@ -1479,7 +1638,14 @@ impl App {
             Spot::Steps => {}
             Spot::Question(key) => self.enter_question(key, now),
             Spot::Pictures(Key::Asked(n)) => return self.see(n, now),
-            Spot::Pictures(key @ Key::Dialog(..)) => return self.see_waiting(&key, now),
+            Spot::Pictures(key @ (Key::Dialog(..) | Key::Need(..))) => {
+                return self.see_waiting(&key, now)
+            }
+            Spot::Pictures(key @ Key::Session(_)) => {
+                let of = self.on_board(&key);
+                self.page().note("opening it in your browser…", now);
+                return of.map_or(Action::None, Action::Answer);
+            }
             Spot::All(key) => {
                 let p = self.page();
                 p.all.insert(key.clone());
@@ -1496,7 +1662,7 @@ impl App {
                 let c = if n == 1 { Choice::Allow } else { Choice::Deny };
                 return self.prompt_press(&id, c, false, now);
             }
-            Spot::Choice(key @ Key::Dialog(..), n) => {
+            Spot::Choice(key @ (Key::Dialog(..) | Key::Need(..)), n) => {
                 let p = self.page();
                 let own = p.typing() != Typing::Field;
                 let ticks = p.asks(&key).and_then(|a| a.ticks()).cloned();
@@ -1677,6 +1843,7 @@ impl App {
             let its = matches!(key, Key::Asked(n) if answered(n) || self.held(&key).is_some());
             if its {
                 let text = match self.held(&key) {
+                    Some(h) if h.tried.is_some() => "it may be there already, and is tried again",
                     Some(_) => "it is on its way: enter again",
                     None => "the assistant has your answer: write below what is different",
                 };
@@ -1691,7 +1858,7 @@ impl App {
         let list = self.page().list.clone();
         let held = &mut self.lists.held;
         let i = held.iter().position(|h| h.key == key && h.list == list);
-        if let (Some(i), Key::Dialog(..)) = (i, &key) {
+        if let (Some(i), Key::Dialog(..) | Key::Need(..)) = (i, &key) {
             let h = held.remove(i);
             self.dialog_back(h);
         } else if let Some(words) = i.map(|i| held.remove(i)).and_then(|h| h.words.or(h.draft)) {
@@ -1734,6 +1901,20 @@ impl App {
         p.dropping = None;
         p.view.loose.set(false);
         p.at = Spot::Request(top);
+    }
+
+    /// What opens the questions on its own board in the browser, where that is what the session of `key` waits
+    /// with.
+    pub(super) fn on_board(&self, key: &Key) -> Option<super::super::ask_page::Of> {
+        let Key::Session(id) = key else {
+            return None;
+        };
+        let s = data::session(self, id).filter(|s| s.offline_since.is_none())?;
+        let asks = super::super::model::board_asks(&s.info) > 0 && !self.asks_itself(s);
+        asks.then(|| super::super::ask_page::Of::Board {
+            session: s.info.session_id.clone(),
+            id: None,
+        })
     }
 
     /// The question `key`, which waits, with what belongs to it, in the browser: it can be answered there.

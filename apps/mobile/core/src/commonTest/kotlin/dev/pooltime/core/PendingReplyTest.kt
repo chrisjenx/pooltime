@@ -283,7 +283,7 @@ class PendingReplyTest {
         send("Also rename the tab")
         settle(60_000)
         assertEquals(0, sent.size)
-        assertEquals(Delivery.Waiting(WaitsOn.Question), kept.single().kept!!.delivery)
+        assertEquals(Delivery.Waiting(WaitsOn.Question("Which color?")), kept.single().kept!!.delivery)
         // With a hook beside it each takes its pick, and a message still is no answer.
         session = unwritten(2, hook = true)
         again()
@@ -358,15 +358,27 @@ class PendingReplyTest {
     }
 
     @Test
-    fun aMessageDoesNotAnswerAQuestionThatOpenedMeanwhile() = rig(session = """"state":"blocked","dialog_hook":"t9"""") {
+    fun aMessageDoesNotAnswerAQuestionThatOpenedMeanwhile() = rig(session = """"state":"blocked","dialog_hook":"t9","needs":"answer: Which color?"""") {
         send("Also rename the tab")
         settle(60_000)
         assertEquals(0, sent.size)
-        assertEquals(Delivery.Waiting(WaitsOn.Question), kept.single().kept!!.delivery)
+        assertEquals(Delivery.Waiting(WaitsOn.Question("Which color?")), kept.single().kept!!.delivery)
         session = """"state":"working""""
         again()
         assertEquals("Also rename the tab", sent.single()["text"]!!.jsonPrimitive.content)
-        assertNull(sent.single()["dialog"])
+        // It waited for a question: it says that it answers none.
+        assertEquals("", sent.single()["dialog"]!!.jsonPrimitive.content)
+    }
+
+    /** With no question to show, nobody can have meant it as the answer: it goes at once, and as none. */
+    @Test
+    fun oneForASessionThatIsOnlyMarkedAsWaitingGoesAtOnceAsNoAnswer() = rig(session = """"state":"blocked","status":"waiting","dialog_hook":"t9"""") {
+        // The screen is on: it knows what the session does as the message is written.
+        scope.backgroundScope.launch { vm.ui.collect {} }
+        settle()
+        send("Also rename the tab")
+        settle()
+        assertEquals("", sent.single()["dialog"]!!.jsonPrimitive.content)
     }
 
     @Test

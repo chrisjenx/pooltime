@@ -290,7 +290,7 @@ impl Page {
         };
         let opens = match self.open == Some(Open::Request(n)) {
             true => say("↓ for what else you can do", "↓ more"),
-            false => say("enter opens it", "enter: open"),
+            false => say("→ or enter opens it", "→ or enter: open"),
         };
         vec![
             format!("{fine}{more}"),

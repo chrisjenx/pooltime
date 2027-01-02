@@ -28,6 +28,7 @@ use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use super::push::watch::info_busy;
 use super::told_news::{Doing, Told};
+use crate::fleet::list::listed::Listed;
 use crate::fleet::proto::{
     capability, server_capability, ActivityKind, AlertsWith, Automated, Command, CommandResult,
     FlagSource, FleetSession, Job, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry,
@@ -327,10 +328,15 @@ pub struct Registry {
     alerts: HashMap<String, AlertsWith>,
     /// The sessions of assistants that were stopped ([`Registry::set_alerts`]).
     let_go: HashSet<String>,
+    /// What sessions need that stands on an assistant's list, and whose that is ([`Registry::set_listed`]).
+    listed: HashMap<String, Vec<(Listed, With)>>,
     /// The flags agents raised for their sessions, by session id.
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
     news: HashMap<String, Told>,
+    /// When words that are not their owner's last went to the sessions as if typed there
+    /// ([`Registry::passed_on`]).
+    passed_on: HashMap<String, u64>,
     /// What sessions are for, by their ids ([`SessionInfo::job`]).
     jobs: HashMap<String, Job>,
     /// Those whose news is another than was last written down ([`Registry::news_changed`]).
@@ -420,6 +426,11 @@ pub struct KnownMachine {
     pub report: MachineReport,
 }
 
+/// How long after words were passed on to a session they may land there, as it may have to start first; and
+/// how far the clock of its machine may be behind for them to be known.
+const PASSED_LANDS: u64 = 2 * 60 * 1000;
+const PASSED_CLOCKS: u64 = 10 * 1000;
+
 /// The one of `rows` that `id` names, by its id or another one it goes by
 /// ([`SessionInfo::other_ids`]): `$CLAUDE_CODE_SESSION_ID` is the conversation it runs, not
 /// always the id it is reported under. A session's own id wins, also that of one of `offline`
@@ -484,8 +495,10 @@ impl Registry {
             paused: HashSet::new(),
             alerts: HashMap::new(),
             let_go: HashSet::new(),
+            listed: HashMap::new(),
             needs_you: HashMap::new(),
             news: HashMap::new(),
+            passed_on: HashMap::new(),
             jobs: HashMap::new(),
             news_changed: HashSet::new(),
             dismissed_shells: HashMap::new(),
@@ -684,6 +697,16 @@ impl Registry {
         changed
     }
 
+    /// What sessions need that their assistant asks on its list: it stands there. Whether that changed.
+    pub fn set_listed(&mut self, listed: HashMap<String, Vec<(Listed, With)>>) -> bool {
+        let changed = self.listed != listed;
+        if changed {
+            self.listed = listed;
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
+    }
+
     /// The sessions whose waits the alerts of `which` lists tell of.
     pub fn alerts_of(&self, which: impl Fn(&str) -> bool) -> Vec<String> {
         let its = self.alerts.iter().filter(|(_, a)| which(&a.list));
@@ -821,6 +844,25 @@ impl Registry {
         self.needs_you.get(session_id)
     }
 
+    /// Words of pooltime's, a command's or another session's go to `session_id` at `now_ms`. Its transcript
+    /// has them as typed by its owner.
+    pub fn passed_on(&mut self, session_id: &str, now_ms: u64) {
+        self.passed_on.insert(session_id.to_owned(), now_ms);
+    }
+
+    /// When the owner of `s` last wrote to it, as far as its machine and this server know: not what was
+    /// passed on right before then.
+    pub fn owner_wrote_at(&self, s: &SessionInfo) -> Option<u64> {
+        let passed = self.passed_on.get(&s.session_id);
+        let its = |at: &u64| {
+            passed.is_some_and(|p| {
+                let (from, to) = (p.saturating_sub(PASSED_CLOCKS), p + PASSED_LANDS);
+                (from..to).contains(at)
+            })
+        };
+        s.user_wrote_at.filter(|at| !its(at))
+    }
+
     /// Show no flag for this shell of `session_id` any more.
     pub fn dismiss_shell(&mut self, session_id: &str, shell_id: &str) {
         self.dismissed_shells
@@ -904,6 +946,7 @@ impl Registry {
         self.needs_you.remove(session_id);
         self.news.remove(session_id);
         self.news_changed.remove(session_id);
+        self.passed_on.remove(session_id);
         self.dismissed_shells.remove(session_id);
         self.told_flags.remove(session_id);
         self.shown_shells.remove(session_id);
@@ -929,8 +972,10 @@ impl Registry {
         let waits = std::mem::take(&mut info.shell_waits);
         let (flag, has_flag) = self.flag(info, &waits, boards);
         info.needs_you = flag;
+        info.alerts_with = self.alerts.get(&info.session_id).cloned();
         info.with = match covers::asks(info) {
-            true => covers::question(info, boards, self.dialog_age(&info.session_id, now)),
+            true => covers::question(info, boards, self.dialog_age(&info.session_id, now))
+                .or_else(|| self.text_listed(info)),
             false => has_flag,
         };
         info.guessed = covers::guessed(info);
@@ -944,7 +989,6 @@ impl Registry {
         info.handed_over = is_theirs && tag.is_some();
         info.automated = tag.filter(|_| !is_theirs).cloned();
         info.own_again = is_theirs || (for_owner && self.let_go.contains(&info.session_id));
-        info.alerts_with = self.alerts.get(&info.session_id).cloned();
         // What the assistant itself only wrote is its owner's to answer.
         let itself = |a: &AlertsWith| a.session == info.session_id;
         let settles = covers::only_for_owner(info)
@@ -971,6 +1015,21 @@ impl Registry {
         }
     }
 
+    /// Whose list has what `s` only wrote. Not for one whose assistant answers that anyway: how long it waits
+    /// for that is counted ([`covers::for_assistant`]).
+    fn text_listed(&self, s: &SessionInfo) -> Option<With> {
+        let all = self.listed.get(&s.session_id)?;
+        let Some(covers::Wait::Text(line)) = covers::wait(s) else {
+            return None;
+        };
+        if !covers::read_in_text(s) || covers::for_assistant(s) {
+            return None;
+        }
+        let began = self.asking.get(&s.session_id).and_then(|a| a.at);
+        let its = all.iter().find(|(l, _)| l.is_text(&line, began));
+        its.map(|(_, with)| with.clone())
+    }
+
     /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms), and
     /// whether it saw that begin.
     pub fn asks_since(&self, id: &str) -> Option<(u64, bool)> {
@@ -986,7 +1045,13 @@ impl Registry {
         boards: &[covers::Board],
     ) -> (Option<NeedsYou>, Option<With>) {
         let raised = self.agents_flag(&s.session_id);
-        let with = (raised.as_ref()).and_then(|f| covers::flag(s, f, boards));
+        let on_list = |f: &NeedsYou| {
+            let mut all = self.listed.get(&s.session_id)?.iter();
+            all.find(|(l, _)| l.need.is_flag(f))
+                .map(|(_, with)| with.clone())
+        };
+        let with =
+            (raised.as_ref()).and_then(|f| covers::flag(s, f, boards).or_else(|| on_list(f)));
         let shows = raised
             .filter(|_| with.is_none())
             .or_else(|| self.shells_flag(&s.session_id, waits));
@@ -1762,6 +1827,15 @@ impl Registry {
 
     pub fn holder(&self, session_id: &str, now: Instant) -> Option<String> {
         self.session(session_id, now).map(|s| s.machine)
+    }
+
+    /// When another machine than `machine` holds `session_id` now: whether it lists the session
+    /// itself (`false`: a move has only just given it to it). Copies no row, unlike
+    /// [`Self::holder`]: it is asked for every batch a view is sent.
+    pub fn held_away_from(&self, session_id: &str, machine: &str, now: Instant) -> Option<bool> {
+        (self.rows(now).iter())
+            .find(|r| r.info.session_id == session_id && r.machine != machine)
+            .map(|r| !r.handed)
     }
 
     /// `session_id`'s row as views see it, with the machine holding it.

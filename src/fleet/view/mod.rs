@@ -49,8 +49,10 @@ use crossterm::event::{
     EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
+use crossterm::style::Print;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+    LeaveAlternateScreen, SetTitle,
 };
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
@@ -141,11 +143,18 @@ enum Msg {
         dialog: String,
         got: Result<Box<pooltime_plugin::Peek>, String>,
     },
+    /// What a session wrote that waits without a dialog, or why that couldn't be read.
+    NeedRead {
+        key: page::Key,
+        got: Result<Box<pooltime_plugin::Peek>, String>,
+    },
     /// What came of words for an assistant.
     ListSaid {
         list: String,
         send_id: String,
         got: anyhow::Result<u64>,
+        /// The words as they went, where pictures went with them.
+        wrote: Option<String>,
     },
     /// What came of something else done on a list's page; none: it went well.
     ListTold(Option<String>),
@@ -165,7 +174,7 @@ enum Msg {
     /// What came of something on the way to an assistant.
     Start(start::Came),
     /// From a question's page in the browser.
-    Web(ask_page::Tell),
+    Web(Box<ask_page::Tell>),
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -174,6 +183,13 @@ enum Msg {
         new: Option<Box<app::Started>>,
     },
 }
+
+/// The window's title in the list. A session gives the window its own.
+const TITLE: &str = "pooltime view";
+/// Has the terminal remember the window's title.
+const KEEP_TITLE: &str = "\x1b[22;0t";
+/// The title it remembered; none, in a terminal that remembers none.
+const GIVE_TITLE_BACK: &str = "\x1b]0;\x07\x1b[23;0t";
 
 /// Puts the terminal back however the loop ends.
 struct Screen;
@@ -208,8 +224,9 @@ impl Screen {
         // Entering it again would clear what the version before left up.
         let kept = upgrade::take_screen();
         if !kept {
-            execute!(out, EnterAlternateScreen)?;
+            execute!(out, EnterAlternateScreen, Print(KEEP_TITLE))?;
         }
+        execute!(out, SetTitle(TITLE))?;
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
         if kept {
@@ -251,7 +268,12 @@ impl Drop for Screen {
     fn drop(&mut self) {
         reset_modes();
         let _ = leave_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            Print(GIVE_TITLE_BACK),
+            LeaveAlternateScreen,
+            cursor::Show
+        );
     }
 }
 
@@ -335,7 +357,7 @@ pub async fn run(
         let tx = std::sync::Mutex::new(tx.clone());
         let tell = move |what| {
             let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = tx.send(Msg::Web(what));
+            let _ = tx.send(Msg::Web(Box::new(what)));
         };
         ask_page::Pages::new(client.clone(), links, listed, fleet_dir.to_path_buf(), tell)
     });
@@ -511,6 +533,8 @@ fn ui_loop(
     let mut places = coalesce::Coalescer::default();
     // The owner's answers, replies and dismissed flags on their way: the end waits for them.
     let mut answers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Words for assistants.
+    let mut said = page::Queue::default();
     let res = ui_turns(
         &mut app,
         &client,
@@ -519,6 +543,7 @@ fn ui_loop(
         &rx,
         &mut places,
         &mut answers,
+        &mut said,
         restart,
     );
     let now = Instant::now();
@@ -554,6 +579,14 @@ fn ui_loop(
             .await
         });
     }
+    let uploads = said.slow();
+    if !uploads.is_empty() {
+        ending::allow(UPLOADS_END);
+        let _ = writeln!(io::stderr(), "Sending your picture to your assistant…");
+        let _ = rt.block_on(async {
+            tokio::time::timeout(UPLOADS_END, futures_util::future::join_all(uploads)).await
+        });
+    }
     // What came of them, for the lines printed once the screen is restored.
     drain(&mut app, &mut places, &rx, now);
     let end = End {
@@ -569,6 +602,9 @@ fn ui_loop(
     };
     (end, res)
 }
+
+/// How long the end of the view waits for pictures on their way.
+const UPLOADS_END: Duration = Duration::from_secs(60);
 
 /// What starting the view again on a newer version takes ([`upgrade`]).
 struct Restart {
@@ -628,6 +664,7 @@ fn ui_turns(
     rx: &Inbox,
     places: &mut coalesce::Coalescer,
     answers: &mut Vec<tokio::task::JoinHandle<()>>,
+    said: &mut page::Queue,
     restart: &Restart,
 ) -> anyhow::Result<()> {
     let (_screen, mut term) = Screen::enter()?;
@@ -670,7 +707,8 @@ fn ui_turns(
         let mut wait = if app.has_linked() {
             Duration::ZERO
         } else {
-            FRAME
+            let left = app.left_waits(Instant::now());
+            left.map_or(FRAME, |left| left.min(FRAME))
         };
         // Whether an event since the frame may have moved what is on screen.
         let mut moved = false;
@@ -691,6 +729,9 @@ fn ui_turns(
         }
         app.begun.tell(app.answers_begun(), client, rt);
         let now = Instant::now();
+        if action == Action::None {
+            app.left_due(now);
+        }
         // Before `drain`, which then takes in all that they had to say.
         let idle = rt.idle();
         if drain(app, places, rx, now) | std::mem::take(&mut spent) {
@@ -698,6 +739,9 @@ fn ui_turns(
         }
         if let Some(pages) = &app.pages {
             pages.here(|| app.answered_here());
+            if let Some((list, all)) = pages.goes_on().then(|| app.waiting_here()).flatten() {
+                pages.waiting(&list, all);
+            }
         }
         app.unreadable = client.unreadable();
         let quiet = now.duration_since(last_input);
@@ -742,6 +786,15 @@ fn ui_turns(
                     dialog,
                     got,
                 });
+            });
+        }
+
+        if let Some(key) = app.need_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let got = c.peek_shown(key.session().unwrap_or_default()).await;
+                let got = got.map(Box::new).map_err(|e| route::in_words(&e));
+                let _ = tx.send(Msg::NeedRead { key, got });
             });
         }
 
@@ -953,11 +1006,29 @@ fn ui_turns(
                 send_id,
                 about,
                 missing,
+                pictures,
             }) => {
                 let (c, tx) = (client.clone(), tx.clone());
-                answers.push(rt.spawn(async move {
-                    let got = c.list_say(&list, &text, &send_id, about, missing).await;
-                    let _ = tx.send(Msg::ListSaid { list, send_id, got });
+                let has = pictures.is_some();
+                let its = list.clone();
+                answers.extend(said.push(rt, &its, has, async move {
+                    let text = match &pictures {
+                        Some(with) => page::compose(&c, &text, with).await,
+                        None => Ok(text),
+                    };
+                    let (got, wrote) = match text {
+                        Ok(text) => {
+                            let got = c.list_say(&list, &text, &send_id, about, missing).await;
+                            (got, pictures.map(|_| text))
+                        }
+                        Err(e) => (Err(e.into()), None),
+                    };
+                    let _ = tx.send(Msg::ListSaid {
+                        list,
+                        send_id,
+                        got,
+                        wrote,
+                    });
                 }));
             }
             Action::Page(page::Do::Press(ask)) => answers.push(send_press(rt, client, tx, ask)),
@@ -1005,7 +1076,7 @@ fn ui_turns(
                 });
             }
             Action::Answer(of) => match &app.pages {
-                Some(pages) => pages.open(of),
+                Some(pages) => pages.open(of, app.page_list()),
                 None => app.set_status("The question's page can't be opened here.", true, now),
             },
             Action::Page(page::Do::Copy(n, text)) => match clipboard::copy(&text) {
@@ -1060,6 +1131,11 @@ fn ui_turns(
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
+            // A page in the browser hears nothing of this view while a session has the screen.
+            if let Some(pages) = &app.pages {
+                pages.here(|| app.answered_here());
+                pages.away();
+            }
             let chat = app.chat(&s);
             let reads = chat.as_ref().map(|c| rt.spawn(c.follow(client.clone())));
             let end = away(app, |app| {
@@ -1234,7 +1310,7 @@ fn send_answer(
                     (got, again)
                 }
                 Some(reply) => {
-                    let got = c.answer_dialog(reply, s.tried.map(|t| t.elapsed())).await;
+                    let got = c.answer_session(reply, s.tried.map(|t| t.elapsed())).await;
                     let maybe = got.as_ref().err().and_then(page::tried_again);
                     if maybe == Some(true) {
                         s.tried.get_or_insert(asked);
@@ -1584,20 +1660,33 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 dialog,
                 got,
             } => app.dialog_read(&session, &dialog, got.map(|p| *p), now),
-            Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
+            Msg::NeedRead { key, got } => app.need_read(&key, got.map(|p| *p), now),
+            Msg::ListSaid {
+                list,
+                send_id,
+                got,
+                wrote,
+            } => {
+                if let Some(text) = wrote {
+                    app.said_wrote(&list, &send_id, text);
+                }
+                app.said_sent(&list, &send_id, got, now);
+            }
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::ListPressed { ask, got } => app.pressed(&ask, got, now),
             Msg::ListNotSet { area, why } => app.not_set(area, why, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Start(came) => app.start_came(came, now),
-            Msg::Web(ask_page::Tell::Trouble(text)) => app.set_status(text, true, now),
-            Msg::Web(ask_page::Tell::Goes(a)) => app.web_goes(a),
-            Msg::Web(ask_page::Tell::Waits { id, back }) => app.web_waits(&id, back),
-            Msg::Web(ask_page::Tell::Again { id }) => app.web_again(&id),
-            Msg::Web(ask_page::Tell::Back(a)) => app.web_back(&a),
-            Msg::Web(ask_page::Tell::Arrived { who, answer, rev }) => {
-                app.web_arrived(&who, answer, rev, now);
-            }
+            Msg::Web(what) => match *what {
+                ask_page::Tell::Trouble(text) => app.set_status(text, true, now),
+                ask_page::Tell::Goes(a) => app.web_goes(a),
+                ask_page::Tell::Waits { id, back } => app.web_waits(&id, back),
+                ask_page::Tell::Again { id } => app.web_again(&id),
+                ask_page::Tell::Back(a) => app.web_back(&a),
+                ask_page::Tell::Arrived { who, answer, rev } => {
+                    app.web_arrived(&who, answer, rev, now);
+                }
+            },
             Msg::Started {
                 client_ref,
                 text,
@@ -1966,7 +2055,12 @@ fn attach_session(
         Ok(relay::End::Exited(text) | relay::End::Ended(text)) if quick => Some(text),
         _ => None,
     };
-    execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        SetTitle(TITLE),
+        Clear(ClearType::All)
+    )?;
     enable_raw_mode()?;
     enhance_keys(true);
     // The session turned bracketed paste and mouse reporting off on its way out.

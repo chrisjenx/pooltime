@@ -1,4 +1,5 @@
-// The page of one question (docs/superpowers/specs/2026-12-31-answer-on-page-design.md). What a session wrote only ever
+// The page of a question, which goes on to the next one that waits where it was opened from an assistant's page
+// (docs/superpowers/specs/2026-12-31-answer-on-page-design.md). What a session wrote only ever
 // becomes text here: nothing below makes HTML out of a string.
 'use strict';
 const { port, key } = JSON.parse(document.getElementById('with').textContent);
@@ -23,6 +24,13 @@ let before; // what was in the fields when they began to
 let pressed; // what Send was pressed for
 let mine; // the answer from here that arrived last: what was given, and how the list has it once that is read
 let base; // what stands in the fields without being unsent: what was sent, or the answer to change
+// Each question that the page was shown has its step, and an answer names the one that it is for.
+let step = 0, turn = 0;
+let stack; // what else waits; without it the page has its one question
+const left = new Map(); // what was in the fields of the steps that are not on the screen
+let went; // this one was left with its answer on its way
+let advance = false; // Send was pressed here: on to the next once the answer is on its way
+let wants; // the step whose answer they want to change
 
 const el = (name, props = {}, ...inside) => {
   const { on, ...rest } = props;
@@ -32,10 +40,10 @@ const el = (name, props = {}, ...inside) => {
   return e;
 };
 
-async function call(what, body, type) {
+async function call(what, body, type, at = step) {
   const r = await fetch(`http://127.0.0.1:${port}/${what}`, {
     method: 'POST', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
-    headers: { 'x-pooltime-key': key, 'x-pooltime-page': page, 'content-type': type ?? 'application/json' },
+    headers: { 'x-pooltime-key': key, 'x-pooltime-page': page, 'x-pooltime-step': String(at), 'content-type': type ?? 'application/json' },
     body: type ? body : JSON.stringify(body ?? {}),
   });
   if (!r.ok) throw Object.assign(new Error((await r.text()).slice(0, 300)), { status: r.status });
@@ -161,7 +169,7 @@ function one(q, i) {
     el('button', { type: 'button', className: 'quiet', on: { click: () => file.click() } }, 'choose them')));
   g.hint = () => {
     const picked = [...g.picked].map(n => q.options[n - 1].label).join(', ');
-    words.placeholder = !q.options.length ? 'Your answer' : picked ? `Add to “${picked}” (optional)` : 'Or write your own answer';
+    words.placeholder = !q.options.length ? 'Your answer' : q.alone ? 'Or write what should be different' : picked ? `Add to “${picked}” (optional)` : 'Or write your own answer';
   };
   g.hint();
   const thumbs = () => {
@@ -220,8 +228,10 @@ const unsent = () => given.some(full) && !(base && same(given, base));
 let button, said;
 function changed() {
   typed = Date.now();
-  button.disabled = !given.every(full) || (changing && !unsent());
-  said.textContent = '';
+  // A yes with words beside it would be no yes.
+  const mixed = ask.questions.find((q, i) => q.alone && given[i].picked.size && (given[i].words.trim() || given[i].pictures.length));
+  button.disabled = !given.every(full) || (changing && !unsent()) || !!mixed;
+  said.textContent = mixed ? `“${mixed.options[[...given[ask.questions.indexOf(mixed)].picked][0] - 1].label}” goes alone: take it back, or what you added.` : '';
   for (const g of given) g.hint();
 }
 
@@ -258,6 +268,49 @@ function changes() {
 const card = (kind, title, ...inside) => el('section', { className: `card ${kind}`, role: 'status' }, typeof title === 'string' ? el('h2', {}, title) : title, ...inside);
 // Those that only the view can carry out go when it is gone.
 const does = (what, click) => el('button', { type: 'button', className: 'asks', on: { click } }, what);
+// A press on what only just came up was meant for something else.
+const press = click => e => { if (e.isTrusted && !sending && !soon()) click(); };
+// Each draw puts them where they are, and what else waits changes them without drawing anew.
+const above = el('div'), foot = el('div');
+let lined = 0;
+const quoted = said => ` · “${said}”`;
+function row(l) {
+  const [kind, title, what, click] = {
+    sent: ['', `✓ ${l.who} has your answer`, l.change && 'Change it', () => { wants = l.step; move('go', { to: l.step }); }],
+    sending: ['warn', `Sending to ${l.who} …`],
+    waiting: ['warn', `Not there yet, trying again: ${l.who}`, l.back && 'Take back',
+      () => call('back', {}, undefined, l.step).then(() => move('go', { to: l.step }), err => err.status === undefined && lost())],
+    failed: ['warn', `Your answer to ${l.who} was not sent`, 'Go to it', () => move('go', { to: l.step })],
+    unsure: ['warn', `Your answer to ${l.who} may have arrived before another one`, 'Go to it', () => move('go', { to: l.step })],
+  }[l.state];
+  return el('div', { className: `done ${kind}`, role: 'status' }, el('span', {}, el('b', {}, title), quoted(l.said)), what && !gone && does(what, press(click)));
+}
+function around() {
+  if (!stack) return;
+  // What moves what is under it takes no press at once.
+  if (stack.lines.length !== lined) [lined, since] = [stack.lines.length, performance.now()];
+  const { more, end } = stack;
+  above.replaceChildren(...[...stack.lines.map(row), !end && more && el('p', { className: 'dim' }, `${more} more ${more > 1 ? 'wait' : 'waits'} after this one`)].filter(Boolean));
+  const moves = !gone && !['open', 'sending', 'loading'].includes(drawn) && more;
+  foot.replaceChildren(...(moves ? [el('div', { className: 'go' }, el('button', { type: 'button', className: 'send asks', on: { click: press(() => move('next', {})) } }, 'Next question'))] : []));
+}
+function finished() {
+  const { more, skipped, only } = stack;
+  const waits = skipped.length || only.length;
+  return [
+    more ? card('', `${more} more ${more > 1 ? 'wait' : 'waits'}`) : card('sent', '✓ That was the last one', el('p', {}, 'Nothing else waits for an answer on this page.')),
+    waits ? card('', 'Still waiting',
+      skipped.flatMap(s => [el('p', {}, `You skipped: “${s.title}”`), el('div', { className: 'go' }, does('Show it', press(() => move('go', { to: s.step }))))]),
+      only.length ? el('p', {}, `Only in pooltime view: ${only.map(t => `“${t}”`).join(', ')}.`) : null) : null,
+  ].filter(Boolean);
+}
+async function move(what, body) {
+  try {
+    take(await (await call(what, body)).json());
+  } catch (err) {
+    if (err.status === undefined || err.status === 403) lost();
+  }
+}
 const head = (title, more) => el('div', { className: 'head' }, el('h2', {}, title), more);
 function toCopy(all) {
   const words = all.map(g => g.words.trim()).filter(Boolean).join('\n\n');
@@ -286,8 +339,9 @@ function keep() {
 }
 function draw(now) {
   const has = !!ask?.answer && !changing && now.state === 'open';
-  const state = gone ? 'gone' : has ? 'answered' : now.state, why = [now.why, now.said, now.read, has].join();
-  if (state === drawn && why === whyDrawn) return;
+  const state = gone ? 'gone' : stack?.end ? 'end' : has ? 'answered' : !ask && now.state === 'open' ? 'loading' : now.state;
+  const why = [now.why, now.said, now.read, has, state === 'end' && JSON.stringify([stack.more, stack.skipped, stack.only])].join();
+  if (state === drawn && why === whyDrawn) return around();
   whyDrawn = why;
   if (state !== drawn) since = performance.now();
   drawn = state;
@@ -299,8 +353,11 @@ function draw(now) {
       said = el('span', { className: 'dim', role: 'status' });
       const keys = el('span', { className: 'dim keys' }, /Mac/.test(navigator.platform) ? '⌘ Enter' : 'Ctrl Enter');
       return [changing && el('p', { className: 'changes' }, changes()), ...ask.questions.map(one),
-        el('div', { className: 'go' }, button, keys, changing && el('button', { type: 'button', className: 'quiet', on: { click: keep } }, 'Keep my old answer'), said)].filter(Boolean);
+        el('div', { className: 'go' }, button, keys, changing && el('button', { type: 'button', className: 'quiet', on: { click: keep } }, 'Keep my old answer'), said,
+          stack && !changing && el('button', { type: 'button', className: 'quiet skip asks', on: { click: press(() => move('next', { skip: true })) } }, 'Skip for now'))].filter(Boolean);
     },
+    loading: () => [card('', 'It can’t be shown yet')],
+    end: finished,
     terminal: () => [...asked(), card('over', 'Answer it in pooltime view', el('p', {}, now.why ?? ''), ...kept())],
     sending: () => [...asked(), card('way', 'Sending …', ...answers(pressed ?? given))],
     waiting: () => [...asked(), card('way', now.back ? head('Not there yet, trying again', does('Take back', back)) : 'Checking whether it arrived', el('p', {}, now.why ?? ''), ...answers(pressed ?? given))],
@@ -314,11 +371,13 @@ function draw(now) {
       ? card('over', 'Your answer may not have arrived', el('p', {}, 'This page is cut off from pooltime view. Look at the question there.'), ...answers(pressed ?? given), toCopy(pressed ?? given))
       : card('over', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.'), ...kept())],
   }[state]();
-  const framed = ask && (ask.wrote || ask.run || ask.pictures.length);
-  const asks = ask && (!framed || ask.by) && el('p', { className: 'dim' }, `${ask.who} asks`, framed ? where(ask) : null);
-  main.replaceChildren(...[framed && wrote(), asks].filter(Boolean), ...below);
+  const shown = state !== 'end' && ask;
+  const framed = shown && (ask.wrote || ask.run || ask.pictures.length);
+  const asks = shown && (!framed || ask.by) && el('p', { className: 'dim' }, `${ask.who} asks`, framed ? where(ask) : null);
+  main.replaceChildren(...[stack && above, framed && wrote(), asks].filter(Boolean), ...below, ...(stack ? [foot] : []));
+  around();
   if (state === 'open') changed(), (typed = 0);
-  document.title = ({ sent: '✓ ', answered: '✓ ', there: '✓ ', over: '– ', gone: '– ' }[state] ?? '') + (ask?.questions[0].text ?? 'A question');
+  document.title = state === 'end' ? '✓ Nothing more waits' : ({ sent: '✓ ', answered: '✓ ', there: '✓ ', over: '– ', gone: '– ' }[state] ?? '') + (ask?.questions[0].text ?? 'A question');
 }
 
 // ---- sending: only on a real press, and not on one that was meant for something else ----
@@ -334,6 +393,7 @@ async function send(e) {
   // The question can change while its pictures are on their way: the press was for this one.
   const { version } = ask;
   sending = true;
+  advance = !!stack;
   pressed = copy(given);
   draw({ state: 'sending' });
   try {
@@ -350,7 +410,7 @@ async function send(e) {
     if (err.status && err.status !== 403) out = false;
     if (err.status === undefined || err.status === 403) return lost();
     if (!sending) return;
-    sending = false;
+    sending = advance = false;
     draw({ state: 'open' });
     said.textContent = err.message;
   }
@@ -365,17 +425,40 @@ function lost() {
   // Another program could have the port by now: it is told nothing more.
   gone = true;
   // What was said of an answer that arrived is still so.
-  if (['sent', 'answered', 'there'].includes(drawn)) for (const b of main.querySelectorAll('.asks')) b.remove();
+  if (['sent', 'answered', 'there', 'end'].includes(drawn)) for (const b of main.querySelectorAll('.asks')) b.remove();
   else if (ask) draw({});
   else main.replaceChildren(card('', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.')));
 }
-function take({ ask: asks, note, ...now }) {
+// What is in the fields stays with its step.
+function enter(to) {
+  left.set(step, { ask, given, base, mine, changing, before, went: sending || drawn === 'sending' || drawn === 'waiting' || advance });
+  const d = left.get(to) ?? {};
+  left.delete(to);
+  ({ ask = null, given = [], base, mine, changing = false, before, went } = d);
+  [step, pressed, heard, sending, out, advance, drawn, typed] = [to, undefined, undefined, false, false, false, '', 0];
+}
+function take({ ask: asks, note, maybe, ...now }) {
+  if (now.stack) {
+    // Of a step that the page has left since.
+    if (now.turn < turn) return;
+    turn = now.turn;
+    stack = now.stack;
+    if (now.step !== step) enter(now.step);
+  }
   const other = asks && asks.version !== ask?.version;
   // The view hasn't heard of the press yet.
   if (sending && now.state === 'open' && !note && !other) return;
   heard = now;
   sending = false;
   out = ['sending', 'waiting'].includes(now.state);
+  // Left with its answer on the way: it went only where the view says so.
+  if (went && now.state === 'open' && !now.ours) went = false;
+  if (went && now.ours && (now.state === 'answered' || (now.state === 'open' && (asks ?? ask)?.answer))) {
+    mine = { given: copy(given) };
+    base = mine.given;
+    for (const p of given.flatMap(g => g.pictures)) p.id = undefined;
+  }
+  if (now.state === 'sent' || now.state === 'answered') went = false;
   if (now.state === 'sent') {
     [mine, changing] = [{ given: pressed ?? copy(given) }, false];
     given = copy(mine.given);
@@ -384,14 +467,19 @@ function take({ ask: asks, note, ...now }) {
   }
   const first = !ask, was = ask;
   if (asks) ask = asks;
+  // What may have arrived is not unsent.
+  if (maybe) [base, changing] = [copy(given), false];
   if (now.state !== 'sent' && mine?.text === undefined && ask?.answer && mine) mine.text = fits(mine.given, ask.answer) ? ask.answer.text : null;
+  // The answer is on its way: the next one comes up in the place of what became of it.
+  if (advance && !stack.end && ['sent', 'waiting'].includes(now.state)) return void move('next', {});
+  if (advance && now.state !== 'sending') advance = false;
   if (other) {
     // What was written stays, and what was picked where it still says the same.
     const still = (q, i) => was?.questions[i]?.text === q.text;
     const picks = (q, i) => JSON.stringify(was.questions[i].options) === JSON.stringify(q.options);
     const had = given.flatMap(g => g.pictures), kept = base && same(given, base);
     given = asks.questions.map((q, i) => (still(q, i) ? { ...given[i], picked: picks(q, i) ? given[i].picked : new Set() } : { picked: new Set(), words: '', pictures: [] }));
-    if (kept) base = copy(given);
+    if (kept || maybe) base = copy(given);
     drop(had.filter(p => !given.some(g => g.pictures.includes(p))));
     const at = document.activeElement, field = [...main.querySelectorAll('textarea')].indexOf(at);
     const where = field >= 0 && [at.selectionStart, at.selectionEnd];
@@ -411,6 +499,10 @@ function take({ ask: asks, note, ...now }) {
     if (!first && drawn === 'open') said.textContent = only ? 'You gave another answer meanwhile: look at it again.' : 'The question changed: look at it again.';
   } else draw(now);
   if (note && drawn === 'open') said.textContent = note;
+  if (wants === step && drawn === 'answered' && !now.read) {
+    wants = undefined;
+    change();
+  }
 }
 // The view answers as soon as there is something else to say than what it said last, or after a while.
 async function look() {
@@ -423,9 +515,13 @@ async function look() {
     wait = 2000;
     if (!ask) main.replaceChildren(card('', 'It can’t be shown yet', el('p', {}, e.message)));
   }
-  if (!gone && !heard?.last) setTimeout(look, wait);
+  // More can come to wait.
+  if (!gone && (stack || !heard?.last)) setTimeout(look, wait);
 }
 // Only as the view opened it: another page could lay something over it, or lead the owner to it at the moment of a press.
 if (self === top && !opener) look();
 else lost();
-addEventListener('beforeunload', e => { if ((drawn === 'open' && unsent()) || (sending && !out)) e.preventDefault(); });
+const kepts = d => !d.went && d.given.some(full) && !(d.base && same(d.given, d.base));
+addEventListener('beforeunload', e => {
+  if ((drawn === 'open' && unsent()) || (sending && !out) || [...left.values()].some(kepts) || stack?.lines.some(l => l.state === 'failed')) e.preventDefault();
+});

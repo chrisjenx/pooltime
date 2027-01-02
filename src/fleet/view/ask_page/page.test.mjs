@@ -25,10 +25,10 @@ const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
 
 /// The page, whose view answers a call by `view[what](body)`.
 async function open(view, { opener = null, framed = false } = {}) {
-  const main = new El('main'), body = new El('body'), calls = [], timers = [], on = {};
+  const main = new El('main'), body = new El('body'), calls = [], at = [], timers = [], on = {}, keys = [];
   let clock = 0;
   const document = {
-    body, addEventListener() {}, createElement: n => new El(n), querySelector: () => main,
+    body, addEventListener: (what, f) => what === 'keydown' && keys.push(f), createElement: n => new El(n), querySelector: () => main,
     getElementById: () => ({ textContent: '{"port": 9, "key": "k"}' }),
   };
   const g = {
@@ -37,6 +37,7 @@ async function open(view, { opener = null, framed = false } = {}) {
     addEventListener: (what, f) => (on[what] ??= []).push(f),
     fetch: async (url, o) => {
       const what = url.split('/').at(-1), sent = typeof o.body === 'string' ? JSON.parse(o.body) : o.body;
+      at.push([what, +o.headers['x-pooltime-step']]);
       calls.push([what, sent]);
       const got = await view[what](sent);
       return { ok: !got?.status, status: got?.status ?? 200, json: async () => got, text: async () => got?.why ?? '', blob: async () => ({}) };
@@ -48,7 +49,9 @@ async function open(view, { opener = null, framed = false } = {}) {
   await settle();
   const press = async (e, isTrusted = true) => { for (const f of e.on.click) f({ isTrusted, target: e }); await settle(); };
   return {
-    main, calls, press, wait: ms => (clock += ms),
+    main, calls, at, press, wait: ms => (clock += ms),
+    enter: async (repeat = false) => { for (const f of keys) f({ key: 'Enter', metaKey: true, repeat, isTrusted: true }); await settle(); },
+    moves: () => calls.filter(([w]) => w === 'next' || w === 'go').map(([w, b]) => [w, b]),
     poll: async () => { for (const f of timers.splice(0)) f(); await settle(); },
     send: isTrusted => press(main.querySelector('.send'), isTrusted),
     pick: n => { const i = main.querySelectorAll('input').filter(i => i.type !== 'file'); i[n].checked = true; i[n].on.click[0](); },
@@ -363,12 +366,190 @@ const tests = {
     assert.match(r.main.textContent, /has your answer.*Yes/s);
     assert.ok(!r.button('Change it'));
   },
+  async 'the yes to a plan goes alone'() {
+    const now = asks('v1', 'A plan');
+    Object.assign(now.ask.questions[0], { alone: true });
+    const p = await open({ now: () => now, answer: () => ({ state: 'sent' }) });
+    assert.equal(p.main.querySelector('textarea').placeholder, 'Or write what should be different');
+    p.pick(0);
+    assert.ok(!p.main.querySelector('.send').disabled);
+    p.write('and test it');
+    assert.ok(p.main.querySelector('.send').disabled);
+    assert.match(p.main.textContent, /goes alone/);
+    p.write('');
+    assert.ok(!p.main.querySelector('.send').disabled);
+    p.wait(2000);
+    await p.send();
+    assert.equal(p.sent().length, 1);
+  },
   async 'no text takes long'() {
     const p = await open({ now: () => asks('v1', '?', { wrote: '`'.repeat(40000) + '['.repeat(40000) + '[a]('.repeat(9000) }) });
     const t = performance.now();
     assert.ok(p.main.textContent.length > 100000 && performance.now() - t < 2000);
   },
 };
+// ---- a page that goes on to what else waits ----
+
+const among = (step, more, told = {}, stack = {}) => ({ ...told, step, turn: told.turn ?? step, stack: { more, lines: [], end: false, skipped: [], only: [], ...stack } });
+const line = (more = {}) => ({ step: 0, who: 'Shop: cards', said: 'Yes', state: 'sent', back: false, change: false, ...more });
+const first = () => among(0, 1, asks('v1', 'Build it?'));
+const second = (stack = {}) => among(1, 0, asks('v2', 'Which colour?'), { lines: [line()], ...stack });
+
+Object.assign(tests, {
+  async 'after an answer the next question is there, and takes nothing at once'() {
+    let now = first();
+    const p = await open({ now: () => now, answer: () => (now = among(0, 1, { state: 'sent' })), next: () => (now = second()) });
+    assert.match(p.main.textContent, /1 more waits after this one/);
+    assert.ok(p.button('Skip for now'));
+    p.pick(0);
+    p.wait(2000);
+    await p.send();
+    assert.deepEqual(p.moves(), [['next', {}]]);
+    assert.match(p.main.textContent, /✓ Shop: cards has your answer · “Yes”.*Which colour\?/s);
+    assert.ok(!/more waits/.test(p.main.textContent));
+    // A double click, a held Enter, a second Enter.
+    assert.ok(p.main.querySelector('.send').disabled, 'nothing is picked for it');
+    await p.enter();
+    p.pick(1);
+    await p.send();
+    await p.enter(true);
+    await p.press(p.button('Skip for now'));
+    assert.equal(p.sent().length, 1);
+    assert.deepEqual(p.moves(), [['next', {}]]);
+    p.wait(2000);
+    await p.enter(true);
+    assert.equal(p.sent().length, 1, 'held down');
+    await p.enter();
+    assert.deepEqual(p.sent()[1], { version: 'v2', answers: [{ picked: [2], words: '', pictures: [] }] });
+    assert.deepEqual(p.at.filter(([w]) => w === 'answer').map(([, n]) => n), [0, 1]);
+  },
+  async 'one that is over on the screen says so and stays, until they go on'() {
+    let now = first();
+    const p = await open({ now: () => now, next: () => (now = second()) });
+    p.write('but later');
+    now = among(0, 1, { state: 'over', why: 'It was answered in its session.' });
+    await p.poll();
+    await p.poll();
+    assert.match(p.main.textContent, /This question is over.*answered in its session.*but later/s);
+    assert.deepEqual(p.moves(), []);
+    p.wait(2000);
+    await p.press(p.button('Next question'));
+    assert.match(p.main.textContent, /Which colour\?/);
+    assert.equal(p.main.querySelector('textarea').value, '');
+    assert.ok(p.leaves(), 'the words of the first one are still there');
+  },
+  async 'a late word from the question before changes nothing'() {
+    let now = first();
+    const p = await open({ now: () => now, answer: () => (now = among(0, 1, { state: 'sent' })), next: () => (now = second()) });
+    p.pick(0);
+    p.wait(2000);
+    await p.send();
+    now = among(0, 1, { state: 'sent', turn: 0 });
+    await p.poll();
+    assert.match(p.main.textContent, /Which colour\?/);
+  },
+  async 'the last one says so, and what is still waiting'() {
+    const skipped = [{ step: 0, title: 'Send it Friday?' }];
+    const end = among(1, 0, { state: 'sent', turn: 2 }, { end: true, lines: [line({ step: 1, said: 'Blue', change: true })], skipped, only: ['Shop wants to run a command'] });
+    let now = second();
+    const p = await open({ now: () => now, answer: () => (now = among(1, 0, { state: 'sent', turn: 1 }, { lines: [line()] })), next: () => (now = end), go: () => (now = among(0, 0, { ...asks('v1', 'Send it Friday?'), turn: 3 })) });
+    p.pick(0);
+    p.wait(2000);
+    await p.send();
+    assert.match(p.main.textContent, /has your answer · “Blue”.*Change it.*That was the last one.*You skipped: “Send it Friday\?”.*Only in pooltime view: “Shop wants to run a command”/s);
+    assert.equal(p.main.querySelector('.send'), null);
+    await p.enter();
+    assert.equal(p.sent().length, 1);
+    p.wait(2000);
+    await p.press(p.button('Show it'));
+    assert.deepEqual(p.moves().at(-1), ['go', { to: 0 }]);
+    assert.match(p.main.textContent, /Send it Friday\?/);
+    assert.ok(p.main.querySelector('.send'));
+  },
+  async 'an earlier answer can be taken back, changed, and is said to have failed'() {
+    const back = { state: 'waiting', why: 'Away.', back: true };
+    let now = first();
+    const view = {
+      now: () => now, answer: () => (now = among(0, 1, back)), next: () => (now = second({ lines: [line({ state: 'waiting', back: true })] })),
+      back: () => now, go: () => (now = among(0, 1, { ...asks('v1', 'Build it?'), turn: 2 })),
+    };
+    const p = await open(view);
+    p.pick(0);
+    p.write('in green');
+    p.wait(2000);
+    await p.send();
+    assert.match(p.main.textContent, /Not there yet, trying again.*in green|Not there yet, trying again.*“Yes”/s);
+    p.wait(2000);
+    await p.press(p.button('Take back'));
+    assert.deepEqual(p.at.find(([w]) => w === 'back'), ['back', 0]);
+    assert.match(p.main.textContent, /Build it\?/);
+    assert.equal(p.main.querySelector('textarea').value, 'in green');
+    // It failed instead, which the line says in amber and leads back to.
+    let later = first();
+    const q = await open({ now: () => later, answer: () => (later = among(0, 1, { state: 'sent' })), next: () => (later = second()), go: () => (later = among(0, 1, { state: 'open', turn: 2, note: 'Not sent: no.' })) });
+    q.pick(0);
+    q.wait(2000);
+    await q.send();
+    later = second({ lines: [line({ state: 'failed' })] });
+    await q.poll();
+    assert.match(q.main.textContent, /Your answer to Shop: cards was not sent · “Yes”/);
+    assert.ok(q.leaves());
+    q.wait(2000);
+    await q.press(q.button('Go to it'));
+    assert.match(q.main.textContent, /Build it\?.*Not sent: no\./s);
+  },
+  async 'Change it goes back and opens the answer to be changed'() {
+    let now = first();
+    const p = await open({
+      now: () => now, answer: () => (now = among(0, 1, { state: 'sent' })), next: () => (now = second({ lines: [line({ change: true })] })),
+      go: () => (now = among(0, 1, { ...asks('v3', 'Build it?', has(1, 'Yes')), turn: 2 })),
+    });
+    p.pick(0);
+    p.wait(2000);
+    await p.send();
+    p.wait(2000);
+    await p.press(p.button('Change it'));
+    assert.match(p.main.textContent, /You answered “Yes”\. Send replaces that\./);
+  },
+});
+
+tests['an answer that may have arrived is not listed as unsent'] = async () => {
+  let now = asks('v1', 'Build it?');
+  const p = await open({ now: () => now, answer: () => (now = { state: 'waiting', why: 'No reply.', back: false }) });
+  p.pick(0);
+  p.write('in green');
+  p.wait(2000);
+  await p.send();
+  now = { ...asks('v2', 'Build it?', has(2, 'No')), maybe: true, note: 'It may have arrived.' };
+  await p.poll();
+  assert.match(p.main.textContent, /No/);
+  assert.ok(!/Not sent|in green/.test(p.main.textContent), p.main.textContent);
+  assert.ok(!p.leaves());
+};
+
+tests['back on one whose answer did not go, the words are still unsent'] = async () => {
+  for (const change of [false, true]) {
+    const had = change ? has(2, 'No') : {};
+    let now = among(0, 1, asks('v1', 'Build it?', had));
+    const p = await open({
+      now: () => now, answer: () => (now = among(0, 1, { state: 'waiting', why: 'Away.', back: true, ours: true })),
+      next: () => (now = second({ lines: [line({ state: 'failed' })] })),
+      go: () => (now = among(0, 1, { ...asks('v3', 'Build it?', has(1, 'Never mind')), turn: 2, ours: false })),
+    });
+    if (change) { p.wait(2000); await p.press(p.button('Change it')); }
+    p.write('MY WORDS');
+    p.wait(2000);
+    await p.send();
+    p.wait(2000);
+    await p.press(p.button('Go to it'));
+    const seen = p.main.textContent + (p.main.querySelector('textarea')?.value ?? '');
+    assert.match(seen, /MY WORDS/, `change: ${change}`);
+    // In the field again where they were changing an answer, else beside the one that is there, to copy.
+    if (change) assert.ok(p.leaves());
+    else assert.match(seen, /Not sent:/);
+  }
+};
+
 const began = performance.now();
 for (const [name, t] of Object.entries(tests)) {
   await t().catch(e => { throw new Error(`${name}: ${e.stack}`); });

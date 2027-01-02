@@ -55,6 +55,9 @@ const TRAIL_MAX: usize = 10;
 /// its dispatch's `client_ref`.
 pub const STARTING_ID: &str = "\u{2}starting";
 
+/// Said of a key for the session under the cursor while the list shows none.
+const NONE_PICKED: &str = "no session is picked while you type a task: esc esc clears it";
+
 /// Whether `id` is a starting row's.
 pub fn is_starting(id: &str) -> bool {
     id.starts_with(STARTING_ID)
@@ -338,7 +341,7 @@ impl Awaited {
 }
 
 /// Add the image at `path` to what is typed in `input`, whose images are `images`.
-fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
+pub(super) fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
     if input.is_empty() {
         images.clear();
     }
@@ -851,7 +854,7 @@ impl App {
             .unwrap_or_else(|| id.to_owned())
     }
 
-    /// `p`: all profiles → each profile → all profiles.
+    /// `opt+p`: all profiles → each profile → all profiles.
     pub(super) fn cycle_profile(&mut self) {
         let all = self.profiles();
         let next = match self.profile.id() {
@@ -1629,6 +1632,9 @@ impl App {
             }),
             End::Exited(_) | End::Ended(_) => None,
         };
+        if *end == End::Returned {
+            self.left_led_here(Instant::now());
+        }
     }
 
     /// Whether [`App::open_linked`] has a session to open: until then what is typed is dropped,
@@ -1650,7 +1656,7 @@ impl App {
         };
         let why = match self.linkable(&id) {
             Some(s) if !self.profile.matches(&s.info) => {
-                "that session is in a profile not shown here (p changes it)"
+                "that session is in a profile not shown here (opt+p changes it)"
             }
             Some(s) => {
                 let s = s.clone();
@@ -1884,6 +1890,7 @@ impl App {
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
         // Most terminals paste a line's end as Enter sends it.
         let text = &text.replace("\r\n", "\n").replace('\r', "\n");
+        self.left_waiting_goes(now);
         if self.on_start() {
             self.start_paste(text);
             return Action::None;
@@ -1918,6 +1925,9 @@ impl App {
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
+        if self.on_page() {
+            return self.page_image(path, now);
+        }
         if let Some((input, images)) = self.reply_of_rest(now) {
             return put_image(input, images, path);
         }
@@ -2181,6 +2191,9 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if self.swallow.is_none() && self.left_before(&key, now) {
+            return Action::None;
+        }
         if self.on_page() || self.on_start() {
             let quit =
                 key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL);
@@ -2195,6 +2208,9 @@ impl App {
         self.ask_before(key, now);
         let empty = self.reply.is_empty();
         let action = self.key(key, now);
+        if key.code == KeyCode::Right {
+            self.arrow_opened_page(now);
+        }
         self.reply_begins(empty);
         self.reply_done();
         self.ask_after(key);
@@ -2646,8 +2662,37 @@ impl App {
         if self.arrow_in_text(key) {
             return Action::None;
         }
+        // Also over the machines, whose header names the profile too. Not out of an open box: what it
+        // is about could leave the list.
+        let plain = !ctrl && !alt && self.input.is_empty() && !self.finding;
+        let switches = match key.code {
+            KeyCode::Char('p') => alt && !ctrl,
+            // What a Mac terminal types for opt+p unless it is told otherwise. The cost: a task can't
+            // start with this Greek letter where there are profiles to switch between.
+            KeyCode::Char('π') => plain && self.profiles().len() > 1,
+            _ => false,
+        };
+        if switches && !self.peek {
+            if self.profiles().len() > 1 {
+                self.cycle_profile();
+            }
+            return Action::None;
+        }
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, second_esc);
+        }
+        // No row shows the cursor while a task is typed: nobody sees which session such a key would change.
+        let on_a_session = match key.code {
+            KeyCode::Char('x' | 't' | 'r' | 'l' | 'g' | 'p') => ctrl,
+            KeyCode::Char('a' | 'd') => alt,
+            _ => false,
+        };
+        if on_a_session {
+            if !self.input.is_empty() && !self.finding {
+                self.set_status(NONE_PICKED, false, now);
+                return Action::None;
+            }
+            self.status.take_if(|s| s.text == NONE_PICKED);
         }
         match key.code {
             KeyCode::Tab if self.ask.is_some() && self.input.is_empty() && !self.finding => {
@@ -2746,17 +2791,6 @@ impl App {
             }
             KeyCode::Char('?') if self.input.is_empty() && !self.finding => {
                 self.help = !self.help;
-                Action::None
-            }
-            // With nothing to switch between it is a letter as any other.
-            KeyCode::Char('p')
-                if !ctrl
-                    && !alt
-                    && self.input.is_empty()
-                    && !self.finding
-                    && self.profiles().len() > 1 =>
-            {
-                self.cycle_profile();
                 Action::None
             }
             _ => {
@@ -3100,7 +3134,7 @@ impl App {
     }
 
     /// Machines that can take a new session, in fleet order.
-    fn placeable(&self) -> Vec<String> {
+    pub(super) fn placeable(&self) -> Vec<String> {
         self.snap
             .machines
             .iter()
@@ -4043,7 +4077,7 @@ pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
 /// The image file `text` names, when it is one path (as a terminal pastes a dropped file:
 /// maybe quoted, spaces maybe escaped) to an existing image.
-fn image_file(text: &str) -> Option<PathBuf> {
+pub(super) fn image_file(text: &str) -> Option<PathBuf> {
     let t = text.trim();
     let t = t
         .strip_prefix('\'')

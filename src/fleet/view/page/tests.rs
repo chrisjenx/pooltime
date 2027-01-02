@@ -6,19 +6,23 @@ use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 
+mod arrow;
 mod asked;
 mod at_once;
+mod back;
 mod behind;
 mod drawn;
 mod jump;
 mod leaves;
 mod levels;
+mod paste;
 mod press;
 mod scripts;
 pub(in crate::fleet::view) mod setup;
 pub(in crate::fleet::view) mod shots;
 mod stands;
 mod web;
+mod whole;
 
 use super::*;
 use crate::fleet::proto::{MachineInfo, SessionInfo, SessionState, SessionStatus, Snapshot};
@@ -438,6 +442,7 @@ impl Page_ {
 
     /// Press `code` a while after the last key, and draw.
     fn key(&mut self, code: KeyCode) -> Action {
+        self.app.page_shown(self.now);
         self.now += Duration::from_secs(2);
         self.quick(code)
     }
@@ -730,6 +735,7 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
         send_id,
         about,
         missing: false,
+        pictures: None,
     }) = p.key(KeyCode::Enter)
     else {
         panic!("it was not sent");
@@ -866,7 +872,7 @@ fn the_chat_and_the_sessions_open_and_the_page_is_still_there() {
     // What a session waits for is answered there, and the page says so.
     p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Session("s-images".into()));
     p.key(KeyCode::Enter);
-    p.has("You can't pick this one here: → opens its session, pick there.");
+    p.has("You can say yes only in the session: pooltime on the fleet server is too old");
     assert!(p.says().starts_with("→ opens the session images"));
     assert_eq!(opened(p.quick(KeyCode::Right)), "s-images");
     let mut now = fleet();
@@ -961,7 +967,7 @@ fn left_goes_back_to_the_sessions_a_step_at_a_time() {
     assert!(p.page().open_question().is_some());
     p.quick(KeyCode::Left);
     assert!(p.app.on_page() && p.page().open_question().is_none());
-    p.quick(KeyCode::Left);
+    p.key(KeyCode::Left);
     assert!(!p.app.on_page());
     let own = p.app.snap.sessions[0].info.session_id.clone();
     assert_eq!(p.app.selected, Some(RowId::Session(own)));

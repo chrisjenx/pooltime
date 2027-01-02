@@ -154,7 +154,7 @@ fn info_reads_flags_env_and_answer() {
         .to_string(),
     )
     .unwrap();
-    let got = info("sid-info", Some(&job), Some(&t), None);
+    let got = info("sid-info", Some(&job), Some(&t), None, Some(5));
     assert_eq!(
         got,
         ModelInfo {
@@ -166,15 +166,22 @@ fn info_reads_flags_env_and_answer() {
             pending: None,
             context_tokens: Some(4321),
             tuned: None,
+            picked: Some(5),
         }
     );
-    assert_eq!(info("sid-none", None, None, None), ModelInfo::default());
+    assert_eq!(
+        info("sid-none", None, None, None, None),
+        ModelInfo::default()
+    );
     let flags = ["--launch-model-request", "default", "--model", "claude-x"];
     let job = JobState {
         respawn_flags: flags.map(str::to_owned).to_vec(),
         ..Default::default()
     };
-    assert_eq!(info("sid-none", Some(&job), None, None).model_flag, None);
+    assert_eq!(
+        info("sid-none", Some(&job), None, None, None).model_flag,
+        None
+    );
 }
 
 /// A fake `claude`: logs its argv, serves `agents.json`, fails `stop` of job `boom`.

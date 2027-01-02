@@ -976,9 +976,12 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
         let text = if !app.connected {
             "  connecting to the fleet server…"
         } else if app.filter().is_empty() {
-            match app.snap.machines.iter().any(|m| m.online) {
-                true => "  no sessions yet: describe a task below to start one",
-                false => NO_MACHINE,
+            if !app.snap.machines.iter().any(|m| m.online) {
+                NO_MACHINE
+            } else if app.placeable().is_empty() {
+                "  no sessions yet: no machine that is online takes new ones"
+            } else {
+                "  no sessions yet: describe a task below to start one"
             }
         } else {
             "  nothing matches"
@@ -1216,7 +1219,7 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         _ => "opt+a to mark automated",
     };
     let extra = [
-        (app.profiles().len() > 1, "p to switch profiles"),
+        (app.profiles().len() > 1, "opt+p to switch profiles"),
         (app.can_move(), "ctrl+g to move"),
         (app.can_respawn(), "ctrl+l to respawn"),
         (app.can_automate(), automated),

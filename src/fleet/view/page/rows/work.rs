@@ -12,6 +12,7 @@ use super::super::super::app::within;
 use super::super::super::model::{age, plain, summary, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, GREEN, RED};
+use super::super::said::shown;
 use super::super::{data, press, Fold, Open, Spot};
 use super::decides::fill;
 use super::{
@@ -148,11 +149,11 @@ impl Builder<'_> {
     }
 
     /// Whether request `n` stands where it was only for what they write there.
-    pub(super) fn only_stays(&self, n: u64) -> bool {
+    pub(in super::super) fn only_stays(&self, n: u64) -> bool {
         self.page.stays_in(n).is_some() && !self.waits_for_yes(n)
     }
 
-    pub(super) fn at_state(&self, state: State) -> Vec<u64> {
+    pub(in super::super) fn at_state(&self, state: State) -> Vec<u64> {
         let all = self.groups.iter().filter(|(_, s)| *s == state);
         all.map(|(n, _)| *n).collect()
     }
@@ -606,7 +607,7 @@ impl Builder<'_> {
                 true => String::new(),
                 false => "   not read by the assistant yet".into(),
             };
-            let words = white(format!("“{}”", plain(m.text.trim())));
+            let words = white(format!("“{}”", plain(shown(&m.text).trim())));
             self.inside("You wrote", vec![words, small(state)], &head);
             for o in &m.left_out {
                 let why = plain(o.why.trim());

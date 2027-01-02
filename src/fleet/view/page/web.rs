@@ -10,7 +10,11 @@ use pooltime_plugin::Question;
 use tokio::sync::watch;
 
 use super::super::app::App;
+use super::super::ask_page::Waiting;
+use super::super::model::plain;
+use super::rows::Builder;
 use super::{Asks, Go, Held, HeldState, Key, Reply, Send};
+use crate::fleet::list::state::State;
 
 /// An answer from a page in the browser.
 #[derive(Clone, Debug)]
@@ -51,10 +55,8 @@ impl App {
         let open = self.lists.page.as_ref().map(|p| p.list.clone());
         let Some(list) = a.list.or(open) else {
             // No page is open: one that opens now is not to ask for it.
-            if let Key::Dialog(_, id) = a.key {
-                if self.lists.given.insert(id) {
-                    self.lists.web.insert(a.id);
-                }
+            if a.key.session().is_some() && self.lists.given.insert(a.key.clone(), None).is_none() {
+                self.lists.web.insert(a.id, a.key);
             }
             return;
         };
@@ -124,8 +126,8 @@ impl App {
     pub(in crate::fleet::view) fn web_back(&mut self, a: &FromWeb) {
         let its = |h: &Held| h.web.as_ref() == Some(&a.id);
         self.lists.held.retain(|h| !its(h));
-        if let (true, Key::Dialog(_, id)) = (self.lists.web.remove(&a.id), &a.key) {
-            self.lists.given.remove(id);
+        if let Some(key) = self.lists.web.remove(&a.id) {
+            self.lists.given.remove(&key);
         }
         self.page_sync();
     }
@@ -148,15 +150,17 @@ impl App {
         let Some(a) = a else {
             return;
         };
-        self.lists.web.remove(&a.id);
+        // It may go by another key by now.
+        let given = self.lists.web.remove(&a.id);
         let Some((list, key)) = self
             .held_web(&a.id)
             .map(|h| (h.list.clone(), h.key.clone()))
         else {
-            if let Key::Dialog(_, id) = &a.key {
-                self.lists.given.insert(id.clone());
+            let key = given.unwrap_or(a.key);
+            if key.session().is_some() {
+                self.lists.give(key.clone(), a.reply.as_ref(), now);
                 let asks = (a.reply.as_ref()).map(|r| Asks::new(&r.session, a.questions, true));
-                self.lists.answered(&a.key, asks.as_ref(), now);
+                self.lists.answered(&key, asks.as_ref(), now);
             }
             return self.lists_changed();
         };
@@ -174,6 +178,52 @@ impl App {
         self.answer_sent(&sent, Ok(rev), now);
     }
 
+    /// What stands under "Needs you" on the assistant's page that is open, in its order, with the list of that
+    /// page: where a page in the browser goes on to.
+    pub(in crate::fleet::view) fn waiting_here(&self) -> Option<(String, Vec<Waiting>)> {
+        let p = self.lists.page.as_ref()?;
+        let read = p.read.as_ref()?;
+        let open = |k: &Key| self.waits(k) && self.held(k).is_none();
+        let mut all = Vec::new();
+        for r in p.rows.iter().filter(|r| open(&r.key)) {
+            // One whose machine is away can't be answered before that is back.
+            let away = matches!(self.shut_now(&r.key), Some(super::Shut::Offline(_)));
+            // Not a board's: its row is the session's, whatever it asks, so its next question would not be told
+            // from the one just answered.
+            let of = p.in_browser(&r.key);
+            all.push(Waiting {
+                key: Some(r.key.clone()),
+                of: of.filter(|_| !away),
+                title: r.title.clone(),
+            });
+        }
+        let only = |title: String| Waiting {
+            key: None,
+            of: None,
+            title,
+        };
+        for n in p.changes.iter().filter(|n| open(&Key::Change(**n))) {
+            let title = read.whole.changes.get(n).map(|c| plain(&c.why));
+            all.extend(title.map(only));
+        }
+        let mut b = Builder::new(self, p, read, (100, 100, 50), Instant::now(), {
+            let since = crate::util::now_ms().saturating_sub(read.at);
+            read.now.saturating_add(since)
+        });
+        b.counts();
+        let over = |n: &u64| p.is_settled(*n) || b.only_stays(*n);
+        for n in b.at_state(State::Pass).into_iter().filter(|n| !over(n)) {
+            let title = read.whole.requests.get(&n).map(|r| plain(&r.title));
+            all.extend(title.map(only));
+        }
+        match b.at_state(State::Close).iter().filter(|n| !over(n)).count() {
+            0 => {}
+            1 => all.push(only("A finished request to close".into())),
+            n => all.push(only(format!("{n} finished requests to close"))),
+        }
+        Some((p.list.clone(), all))
+    }
+
     /// What was answered here and the fleet may not have yet.
     pub(in crate::fleet::view) fn answered_here(&self) -> Vec<Here> {
         let l = &self.lists;
@@ -189,14 +239,12 @@ impl App {
             }
         });
         let told = l.page.iter().flat_map(|p| &p.told);
-        let told = told.filter_map(|(key, (own, said))| {
-            let given = matches!(key, Key::Dialog(_, id) if l.given.contains(id));
-            (*own && given).then(|| Here {
-                list: None,
-                key: key.clone(),
-                said: said.clone(),
-                arrived: true,
-            })
+        let given = told.filter(|(key, (own, _))| *own && l.given.contains_key(*key));
+        let told = given.map(|(key, (_, said))| Here {
+            list: None,
+            key: key.clone(),
+            said: said.clone(),
+            arrived: true,
         });
         held.chain(told).collect()
     }

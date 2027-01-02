@@ -93,6 +93,14 @@ button.send:disabled { background: var(--line); color: var(--muted); cursor: def
 main > .go { position: sticky; bottom: 0; margin: 18px -20px 0; padding: 12px 20px; background: var(--bg); border-top: 1px solid var(--line); }
 .go [role=status] { color: var(--warn); font-size: 15px; font-weight: 600; }
 
+/* A page that goes on: the answers before, and what else waits. */
+.done { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--ok-bg); border: 1px solid var(--ok); border-radius: 10px; padding: 8px 14px; margin: 0 0 10px; font-size: 15px; }
+.done b { color: var(--ok); }
+.done.warn { background: var(--warn-bg); border-color: var(--warn); }
+.done.warn b { color: var(--warn); }
+.done button { flex: none; padding: 3px 10px; }
+.go .skip { margin-left: auto; }
+
 /* What became of it. */
 .card { border-radius: 12px; padding: 16px 18px; margin: 20px 0; border: 1px solid var(--line); background: var(--panel); }
 .card.way { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }

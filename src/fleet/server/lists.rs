@@ -15,7 +15,7 @@ mod takeover;
 pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
 pub(super) use lives::{asks, listed, standing, Known};
-pub(super) use news::{assistants, at_work, is_ours};
+pub(super) use news::{assistants, at_work, in_turn, is_ours};
 pub use takeover::{TakenOver, Wish};
 
 use std::collections::BTreeMap;
@@ -222,6 +222,17 @@ impl ListStore {
         let read =
             |(h, about, _): (Head, String, String)| Some((h, serde_json::from_str(&about).ok()?));
         Ok(kept.filter_map(read).collect())
+    }
+
+    /// Whether the owner answered the flag raised at `since` on one of the lists.
+    pub fn flag_answered(&self, since: u64) -> Result<bool, ListError> {
+        for (h, _) in self.all()? {
+            // One that this build can't read hides no flag either.
+            if self.read(&h.id).is_ok_and(|(_, l)| l.flag_answered(since)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether [`ListStore::all`] leaves one out that it can't read.

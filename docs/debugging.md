@@ -75,6 +75,15 @@ but not yet expired keeps using it while its token host does not resolve. The lo
 warning per host when its lookups start failing and one when it answers again; a host failing for
 10 minutes shows in `pooltime doctor` (`dns <host>`) and the dashboard banner.
 
+`refresh:network:<kind>` and `refresh:server:<5xx>` mean an account's token host could not be
+reached or failed. That passes, so a request no other account can serve gets a retryable 502
+`Could not refresh the account's access token (…)`, not a 401: Claude Code takes a 401 as its own
+sign-in having ended and asks for a new one. `refresh:invalid_grant` means the account's sign-in was
+refused (it turns `needs_login`). If that is the last answer of a request in which another account
+answered with a 429 or a 5xx, the client gets that one, and the refused refresh shows among the
+request's attempts. If another account of the provider was at its limit already, the client gets the
+503 that every request gets while no account is usable. Otherwise it gets a 401.
+
 Response headers worth knowing:
 
 | Header | Meaning |

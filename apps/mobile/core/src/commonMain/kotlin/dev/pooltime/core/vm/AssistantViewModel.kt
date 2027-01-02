@@ -18,6 +18,12 @@ import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.lists.ListQuestion
 import dev.pooltime.core.lists.Lists
 import dev.pooltime.core.lists.Told
+import dev.pooltime.core.lists.turnBox
+import dev.pooltime.core.lists.held
+import dev.pooltime.core.lists.Turns
+import dev.pooltime.core.lists.TurnBox
+import dev.pooltime.core.lists.Turn
+import dev.pooltime.core.lists.Running
 import dev.pooltime.core.lists.assistants
 import dev.pooltime.core.lists.questions
 import dev.pooltime.core.markdown.withoutMarks
@@ -57,6 +63,8 @@ data class AssistantUi(
     val sent: String? = null,
     /** Counts the times that words were put in the field for [shown] from somewhere else. */
     val put: Int = 0,
+    /** What the menu offers of [shown]: pause, resume, turn off. */
+    val turnBox: TurnBox? = null,
 ) {
     /** A question is open. */
     val asking: Boolean get() = board.current != null
@@ -77,6 +85,7 @@ class AssistantViewModel(
     private val answers: ListAnswers,
     private val pictures: BoardPictures,
     private val profiles: ProfileFilterStore,
+    private val turns: Turns,
     /** Counts ms, whatever the wall clock does. */
     private val ticks: () -> Long = TimeSource.Monotonic.markNow().let { { it.elapsedNow().inWholeMilliseconds } },
 ) : ViewModel() {
@@ -90,6 +99,8 @@ class AssistantViewModel(
 
     /** The list whose page it is. */
     private var page: String? = null
+    /** [page]'s assistant was turned off. */
+    private var over = false
 
     /** The open question: `shop/Q7`. */
     private var open: String? = null
@@ -112,7 +123,7 @@ class AssistantViewModel(
 
     init {
         refresh()
-        viewModelScope.launch { merge(answers.state, lists.state, fleet).collect { refresh() } }
+        viewModelScope.launch { merge(answers.state, lists.state, fleet, turns.state).collect { refresh() } }
     }
 
     /** The screen is there: the lists are asked for often until [left]. */
@@ -124,7 +135,7 @@ class AssistantViewModel(
         // Until the sessions are there nobody knows which profiles there are: then the picked one counts.
         val filter = fleet.value.snapshot?.let { effectiveFilter(profiles.current(), profileCounts(it)) } ?: profiles.current()
         // From what is known this moment: [dev.pooltime.core.lists.Assistants] may come after the lists.
-        return assistants(lists.state.value.lists, answers.state.value, fleet.value.snapshot).filter { it.list.id == page || it.goesBy(first) || filter.matches(it.list.profile) }
+        return assistants(held(lists.state.value.lists, turns.state.value.going), answers.state.value, fleet.value.snapshot).filter { it.list.id == page || it.goesBy(first) || filter.matches(it.list.profile) }
     }
 
     private fun items(all: List<Assistant>): List<BoardItem> {
@@ -175,6 +186,13 @@ class AssistantViewModel(
         val read = lists.state.value
         val all = all()
         if (page == null) page = all.firstOrNull { it.goesBy(first) }?.list?.id
+        // Turned off: there is no page of it any more.
+        if (!answering && !over && read.loaded && page != null && held(read.lists, turns.state.value.going).none { it.id == page && (it.running == Running.On || it.running == Running.Paused) }) {
+            over = true
+            ended.trySend(Unit)
+        }
+        // It stays as it was while the screen goes.
+        if (over) return
         val items = items(all)
         if (answering && !began && read.loaded && fleet.value.snapshot != null) {
             began = true
@@ -222,6 +240,7 @@ class AssistantViewModel(
             told = told.filter { it.list == shown?.list?.id },
             sent = sent?.takeIf { it.list == shown?.list?.id }?.text,
             put = put,
+            turnBox = shown?.list?.let { turnBox(it, fleet.value.snapshot, turns.state.value.going[it.id]) },
         )
     }
 
@@ -331,6 +350,9 @@ class AssistantViewModel(
         put++
         refresh()
     }
+
+    /** Turn [list]'s assistant, which the menu was opened for. */
+    fun turn(list: String, to: Turn): Boolean = _ui.value.turnBox?.takeIf { it.list == list }?.let { turns.turn(it, to) } == true
 
     fun noticed() {
         notice = null

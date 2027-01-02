@@ -1,5 +1,65 @@
 # Changelog
 
+## [1.96.0](https://github.com/chrisjenx/pooltime/compare/v1.95.0...v1.96.0) (2027-01-01)
+
+
+### Features
+
+* **app:** pause an assistant or turn it off from the phone ([#929](https://github.com/chrisjenx/pooltime/issues/929)) ([a876a6c](https://github.com/chrisjenx/pooltime/commit/a876a6cbcd4c38afcff6399ef34f2d1969f6ef67))
+* **view:** the answer page goes on to the next question that waits ([#932](https://github.com/chrisjenx/pooltime/issues/932)) ([c381e18](https://github.com/chrisjenx/pooltime/commit/c381e185e3505391bd6b0a1d1b2cb6a267f7a10c)), refs [#856](https://github.com/chrisjenx/pooltime/issues/856)
+
+
+### Bug Fixes
+
+* **fleet:** a session that does nothing no longer counts as waiting at a question ([#925](https://github.com/chrisjenx/pooltime/issues/925)) ([7fd6f15](https://github.com/chrisjenx/pooltime/commit/7fd6f159aa2b2991983d91e8a6b4c35bed255326))
+* **fleet:** looking up pull requests stays free in a busy repository ([#931](https://github.com/chrisjenx/pooltime/issues/931)) ([20ac906](https://github.com/chrisjenx/pooltime/commit/20ac9064458ed02453d936ed40ec74f177d186e4))
+* **fleet:** the cleanup no longer loses work that git overlooks, or that comes up right before a removal ([#909](https://github.com/chrisjenx/pooltime/issues/909)) ([d35d3d7](https://github.com/chrisjenx/pooltime/commit/d35d3d7282d5e6baf428fa44ae469cb9cd8762a5)), refs [#907](https://github.com/chrisjenx/pooltime/issues/907)
+* **fleet:** the list and conversations follow the new server after the pool restarts ([#921](https://github.com/chrisjenx/pooltime/issues/921)) ([87071ff](https://github.com/chrisjenx/pooltime/commit/87071ff86eaca9ae30344fe5d5802bf954e041d2)), refs [#916](https://github.com/chrisjenx/pooltime/issues/916)
+* usage of a short journal, repeated billing alerts and Codex's cached tokens on an account's card ([#903](https://github.com/chrisjenx/pooltime/issues/903)) ([24cdc4c](https://github.com/chrisjenx/pooltime/commit/24cdc4c69ef4f1af2bfe8c6c50046f096e702ab8)), refs [#808](https://github.com/chrisjenx/pooltime/issues/808) [#815](https://github.com/chrisjenx/pooltime/issues/815) [#816](https://github.com/chrisjenx/pooltime/issues/816)
+
+## [1.95.0](https://github.com/chrisjenx/pooltime/compare/v1.94.0...v1.95.0) (2027-01-01)
+
+
+### Features
+
+* **view:** → on a closed question or request opens it, the next one goes into its session ([#875](https://github.com/chrisjenx/pooltime/issues/875)) ([75da582](https://github.com/chrisjenx/pooltime/commit/75da582253fecd800aa8b4a757e2d7a846f424f3))
+* **view:** a session's whole question on an assistant's page, answered there ([#897](https://github.com/chrisjenx/pooltime/issues/897)) ([ad1b9cc](https://github.com/chrisjenx/pooltime/commit/ad1b9ccb021c762e49ba630735ff167e6e1c92d1))
+
+
+### Bug Fixes
+
+* **fleet:** a notification on your phone goes once it is over, also after an update or restart of the server ([924eb14](https://github.com/chrisjenx/pooltime/commit/924eb14164868919a60b2113f7a99ae28aa34493))
+* **fleet:** a session that forgot to take its "Needs you" down is told so, once, after you wrote to it ([d016469](https://github.com/chrisjenx/pooltime/commit/d01646950fe2d55aada857d3e8fa813e8e2d2d01))
+* **fleet:** sessions and assistants are told how to write a job and to start it on a small model ([#919](https://github.com/chrisjenx/pooltime/issues/919)) ([082a97e](https://github.com/chrisjenx/pooltime/commit/082a97e76da618fd74d1eafee7c4f14de88f2e93))
+* **fleet:** what a session wrote is no second question beside the one on its assistant's list ([0992c94](https://github.com/chrisjenx/pooltime/commit/0992c9443dd13175601e96d1e4f872adff5579f5))
+* **pool:** a passing sign-in refresh failure no longer makes Claude Code ask to sign in ([#894](https://github.com/chrisjenx/pooltime/issues/894)) ([66d81b8](https://github.com/chrisjenx/pooltime/commit/66d81b8bb0e96447d403a2654f033db889a8557c)), refs [#810](https://github.com/chrisjenx/pooltime/issues/810)
+* **pool:** an ended sign-in no longer hides that another account only waits for its limit ([#905](https://github.com/chrisjenx/pooltime/issues/905)) ([96af01b](https://github.com/chrisjenx/pooltime/commit/96af01b8b723297b77b0a49f0b56c98064644b7a))
+* **view:** ← held down on an assistant's page goes back one step only ([#895](https://github.com/chrisjenx/pooltime/issues/895)) ([e96b8e9](https://github.com/chrisjenx/pooltime/commit/e96b8e949844c2c2e47b9b275d9f7a8c76258b17))
+* **view:** a file path broken over lines in a question is one link to the whole file ([#893](https://github.com/chrisjenx/pooltime/issues/893)) ([365d2b2](https://github.com/chrisjenx/pooltime/commit/365d2b2af2853f6cda8d90713de9698dbdb76b2a))
+* **view:** opt+p switches the profile, so a task can start with p ([#904](https://github.com/chrisjenx/pooltime/issues/904)) ([070c88e](https://github.com/chrisjenx/pooltime/commit/070c88e04716b42401c06091b97a64d1c9f26fb4)), refs [#836](https://github.com/chrisjenx/pooltime/issues/836)
+
+## [1.94.0](https://github.com/chrisjenx/pooltime/compare/v1.93.0...v1.94.0) (2027-01-01)
+
+
+### Features
+
+* **fleet:** one state for each request of an assistant's list, and a press that closes a finished one ([#807](https://github.com/chrisjenx/pooltime/issues/807)) ([6f31454](https://github.com/chrisjenx/pooltime/commit/6f314541b231704fece291fd796a1db5279addd6))
+* **view:** an answer goes at once, and a finished request is closed with one key ([#850](https://github.com/chrisjenx/pooltime/issues/850)) ([02b199c](https://github.com/chrisjenx/pooltime/commit/02b199ccfc4f81969cda7f7cd395a83334460e1b))
+* **view:** an assistant's page shows each request once, by what happens with it ([#835](https://github.com/chrisjenx/pooltime/issues/835)) ([66ad238](https://github.com/chrisjenx/pooltime/commit/66ad23860477513ebf8dd2611d5222abed91ae43))
+* **view:** an assistant's settings and sessions have a page of their own ([#809](https://github.com/chrisjenx/pooltime/issues/809)) ([240e3b4](https://github.com/chrisjenx/pooltime/commit/240e3b4f6ef18d7b68c33ce4f80e3e976a2530bc))
+
+
+### Bug Fixes
+
+* **fleet:** "Needs you" for a script goes soon after the script ended ([133b60c](https://github.com/chrisjenx/pooltime/commit/133b60cd2f4be0bbb8f9fd7a550b60f9bdad4ba1))
+* **fleet:** "Needs you" on an assistant goes within seconds once it is over ([133b60c](https://github.com/chrisjenx/pooltime/commit/133b60cd2f4be0bbb8f9fd7a550b60f9bdad4ba1))
+* **fleet:** a move no longer waits 10 minutes and fails when Claude Code never notes that the session is done ([411717b](https://github.com/chrisjenx/pooltime/commit/411717b7bbf3f5ec366bcd4fadfad3f0221fce21))
+* **fleet:** a session made read-only right after its start stays so ([#852](https://github.com/chrisjenx/pooltime/issues/852)) ([2936374](https://github.com/chrisjenx/pooltime/commit/29363748fe7ff10967a0482bfa532ce3ebe99f30))
+* **fleet:** a session that was moved, or resumed after a power cut, gets its first message also when its process crashed before it had read it ([411717b](https://github.com/chrisjenx/pooltime/commit/411717b7bbf3f5ec366bcd4fadfad3f0221fce21))
+* **fleet:** an answer that arrived is no longer reported as unsure ([#889](https://github.com/chrisjenx/pooltime/issues/889)) ([2849689](https://github.com/chrisjenx/pooltime/commit/2849689afc5196d696a49e19c1999067286b32ce))
+* **fleet:** an assistant that works is no longer said not to react to its news ([133b60c](https://github.com/chrisjenx/pooltime/commit/133b60cd2f4be0bbb8f9fd7a550b60f9bdad4ba1))
+* **fleet:** sessions no longer use up GitHub's hourly limits ([#886](https://github.com/chrisjenx/pooltime/issues/886)) ([33b97f5](https://github.com/chrisjenx/pooltime/commit/33b97f5192543c47369b2ecca2a79e1145c111c1))
+
 ## [1.93.0](https://github.com/chrisjenx/pooltime/compare/v1.92.0...v1.93.0) (2027-01-01)
 
 

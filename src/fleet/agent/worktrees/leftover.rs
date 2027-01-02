@@ -38,6 +38,34 @@ pub(super) fn copy_of_main(wt: &Path, main: &Path, file: &Path) -> bool {
     apart && same() == Some(true)
 }
 
+/// `file`, in the worktree `wt`, is the same, byte for byte, as one further up, which a build packed:
+/// `app/build/assets/.env` of `app/assets/.env` or `app/.env`. That one is judged by itself.
+pub(super) fn copy_of_outer(wt: &Path, file: &Path) -> bool {
+    let plain =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() <= COPY_MAX);
+    let (Ok(rel), Ok(real)) = (file.strip_prefix(wt), wt.canonicalize()) else {
+        return false;
+    };
+    if !plain(file) {
+        return false;
+    }
+    let names: Vec<_> = rel.iter().collect();
+    // Without some of the folders that lead to it. No link may lead to it: that isn't another file.
+    let mut outer = (0..names.len()).flat_map(|from| {
+        let names = &names;
+        (from + 1..names.len()).map(move |to| -> std::path::PathBuf {
+            names[..from].iter().chain(&names[to..]).collect()
+        })
+    });
+    outer.any(|rel| {
+        let other = wt.join(&rel);
+        is_local_file(&rel.to_string_lossy())
+            && plain(&other)
+            && other.canonicalize().is_ok_and(|p| p == real.join(&rel))
+            && matches!((std::fs::read(file), std::fs::read(&other)), (Ok(a), Ok(b)) if a == b)
+    })
+}
+
 /// `path`, which git doesn't track in the worktree `wt`, is nothing but that. False when it can't
 /// be told.
 pub(super) fn only_leftovers(wt: &Path, main: &Path, path: &Path, budget: &mut Budget) -> bool {

@@ -153,7 +153,7 @@ fn answered(rig: &Rig) -> Option<String> {
     })
 }
 
-async fn reply(rig: &Rig, sid: &str, body: Value) -> (u16, Value) {
+pub(super) async fn reply(rig: &Rig, sid: &str, body: Value) -> (u16, Value) {
     let path = format!("/fleet/v1/sessions/{sid}/reply");
     let r = rig
         .view

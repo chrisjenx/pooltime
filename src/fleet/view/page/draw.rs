@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::super::allow::Drawn;
 use super::super::app::{within, App};
+use super::super::images;
 use super::super::input::Input;
 use super::super::ui::{grey, AMBER, LAVENDER, RED};
 use super::keys::Typing;
@@ -455,7 +456,9 @@ fn written(input: &Input, width: usize) -> (Vec<Line<'static>>, (usize, usize)) 
     let lines = rows.iter().enumerate().map(|(i, (a, b))| {
         let lead = if i == 0 { "❯ " } else { "  " };
         let text: String = chars[*a..*b].iter().collect();
-        Line::from(vec![Span::styled(lead, grey()), Span::raw(text)])
+        let mut spans = vec![Span::styled(lead, grey())];
+        spans.extend(images::tag_spans(&text, Style::new()));
+        Line::from(spans)
     });
     (lines.collect(), (line, 2 + cursor - rows[line].0))
 }
@@ -488,15 +491,35 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'stati
     let (long, short) = (page.keys_say(app, false), page.keys_say(app, true));
     // In between, only what stands last is shortened: the first says what `enter` does.
     let mut some = long.clone();
-    some.retain(|w| !w.starts_with("→") || long[0] == *w);
+    let arrow = (1..some.len()).find(|i| some[*i].starts_with("→ opens"));
+    arrow.map(|i| some.remove(i));
     if let (true, Some(last), Some(brief)) = (some.len() > 1, some.last_mut(), short.last()) {
         last.clone_from(brief);
     }
+    // Then the one before it too, where `→ or enter` takes more room.
+    let mut less = some.clone();
+    let opens = less.iter().any(|w| w == "→ or enter opens it");
+    if opens && less.len() > 2 && less.len() == short.len() {
+        let i = less.len() - 2;
+        less[i].clone_from(&short[i]);
+    }
+    // Before `→` goes unsaid, it is said without the session's name.
+    let brief = arrow.map(|i| {
+        let mut all = some.clone();
+        all.insert(i, "→ its session".into());
+        (all, esc.1.clone())
+    });
     let fewer = (1..=short.len())
         .rev()
         .map(|n| (short[..n].to_vec(), esc.1.clone()));
-    let tiers = [(long, esc.0), (some, esc.1.clone())]
+    // Where the way into the session stands last, it stays.
+    let way = long.last().is_some_and(|w| w.starts_with("→"));
+    let whole = way.then(|| (long.clone(), esc.1.clone()));
+    let tiers = [(long, esc.0)]
         .into_iter()
+        .chain(whole)
+        .chain(brief)
+        .chain([(some, esc.1.clone()), (less, esc.1.clone())])
         .chain(fewer);
     for (left, right) in tiers {
         let left = format!("  {}", left.join(" · "));

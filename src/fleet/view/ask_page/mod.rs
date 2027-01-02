@@ -8,6 +8,7 @@
 //! in the view its page shows in turn ([`Pages::here`]).
 
 mod question;
+mod stack;
 #[cfg(test)]
 mod tests;
 
@@ -27,8 +28,10 @@ use serde_json::json;
 use sha2::Digest;
 use tokio::sync::watch;
 
-pub use question::Of;
+pub use question::{visible, Of};
 use question::{Given, Loaded, Picture, Read, To, Way};
+use stack::Tab;
+pub use stack::Waiting;
 
 use super::client::Client;
 use super::links::Links;
@@ -45,6 +48,8 @@ const PAGE: &str = include_str!("page.html");
 const FILE: &str = ".page.tmp-";
 const KEY: &str = "x-pooltime-key";
 const WHO: &str = "x-pooltime-page";
+/// Which of the questions that the page was shown a call is about.
+const STEP: &str = "x-pooltime-step";
 
 /// A page takes no answer sooner after it came up (page.js says so first). Where two had the file, the key has
 /// ended by then.
@@ -61,6 +66,8 @@ const AGAIN: Duration = if cfg!(test) {
 } else {
     page::AGAIN
 };
+/// How long a page still goes by what was answered in the view, once the view says nothing more of it.
+const AWAY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 /// A page in which something was written this lately is in use.
 const IN_USE: Duration = Duration::from_secs(600);
 /// How long what the page sends may take to arrive.
@@ -109,21 +116,21 @@ struct Inner {
     listed: Listed,
     port: tokio::sync::OnceCell<u16>,
     /// By the SHA-256 of their keys.
-    open: Mutex<HashMap<String, Arc<Page>>>,
+    open: Mutex<HashMap<String, Arc<Tab>>>,
+    /// What waits on the assistants' pages, by their lists.
+    stacks: Mutex<HashMap<String, Vec<Waiting>>>,
 }
 
+/// One question of a page in the browser.
 struct Page {
-    file: PathBuf,
     of: tokio::sync::Mutex<Of>,
     now: Mutex<Now>,
     /// Something of `now` is another: the page hears of it at once.
-    turned: watch::Sender<()>,
+    turned: Arc<watch::Sender<()>>,
 }
 
 #[derive(Default)]
 struct Now {
-    /// The page that has the key.
-    by: Option<String>,
     came_up: Option<Instant>,
     /// A second page came with the key: nothing that is still on its way with it counts.
     ended: bool,
@@ -133,6 +140,10 @@ struct Now {
     /// What the owner answered in the view just now, and what that was when it was over there.
     here: Option<Here>,
     was_here: Option<String>,
+    /// Since when the view says nothing of it.
+    away: Option<Instant>,
+    /// The answer from here may have arrived, and another one is there. Said once.
+    maybe: bool,
     /// Said once, beside Send.
     note: Option<String>,
     pictures: Vec<(String, Picture)>,
@@ -142,6 +153,12 @@ struct Now {
     turn: u64,
     /// The id of the last answer, for the view.
     way: Option<String>,
+    /// What was answered from here, and when.
+    said: Option<(String, Instant)>,
+    /// That answer did not go.
+    failed: bool,
+    /// It may have arrived before the answer that is there now.
+    unsure: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -161,6 +178,14 @@ enum Is {
 }
 
 impl Page {
+    fn new(of: Of, turned: Arc<watch::Sender<()>>) -> Arc<Page> {
+        Arc::new(Page {
+            of: tokio::sync::Mutex::new(of),
+            now: Mutex::default(),
+            turned,
+        })
+    }
+
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -181,6 +206,14 @@ impl Now {
         }
     }
 
+    /// What the view said is believed only for a while, once it says nothing more.
+    fn gone_by(&mut self) {
+        if self.away.is_some_and(|t| t.elapsed() >= AWAY) {
+            let was = self.here.take().filter(|h| h.arrived);
+            (self.was_here, self.away, self.read_at) = (was.map(|h| h.said), None, None);
+        }
+    }
+
     /// What was read of the question, while no answer is on its way.
     fn take(&mut self, read: Read) {
         let was = self.was_here.take();
@@ -198,7 +231,7 @@ impl Now {
         let can = matches!(self.is, Is::Waiting(_, true));
         if can {
             self.turn += 1;
-            (self.is, self.read_at) = (Is::Open, None);
+            (self.is, self.read_at, self.said) = (Is::Open, None, None);
         }
         can
     }
@@ -238,6 +271,9 @@ impl Now {
         }
         if let Some(note) = self.note.take() {
             out["note"] = json!(note);
+        }
+        if std::mem::take(&mut self.maybe) {
+            out["maybe"] = json!(true);
         }
         out
     }
@@ -303,6 +339,7 @@ impl Pages {
             listed,
             port: tokio::sync::OnceCell::new(),
             open: Mutex::default(),
+            stacks: Mutex::default(),
         }))
     }
 
@@ -310,15 +347,25 @@ impl Pages {
         (self.0.tell)(Tell::Trouble(text.into()));
     }
 
-    fn all(&self) -> MutexGuard<'_, HashMap<String, Arc<Page>>> {
+    fn all(&self) -> MutexGuard<'_, HashMap<String, Arc<Tab>>> {
         self.0.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Open the page of `of` in the browser, without waiting for it.
-    pub fn open(&self, of: Of) {
+    fn stacks(&self) -> MutexGuard<'_, HashMap<String, Vec<Waiting>>> {
+        self.0.stacks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every question of every page.
+    fn slots(&self) -> Vec<Arc<Page>> {
+        self.all().values().flat_map(|t| t.pages()).collect()
+    }
+
+    /// Open the page of `of` in the browser, without waiting for it. Opened from the assistant's page of
+    /// `list`, it goes on to what else waits there.
+    pub fn open(&self, of: Of, list: Option<String>) {
         let pages = self.clone();
         self.0.rt.spawn(async move {
-            let made = match pages.make(of).await {
+            let made = match pages.make(of, list).await {
                 Ok((key, file)) => {
                     let url = format!("file://{}", file.display());
                     let opened =
@@ -344,7 +391,7 @@ impl Pages {
     }
 
     /// A page for `of`: its key, and its file.
-    async fn make(&self, of: Of) -> std::io::Result<(String, PathBuf)> {
+    async fn make(&self, of: Of, list: Option<String>) -> std::io::Result<(String, PathBuf)> {
         let port = *self.0.port.get_or_try_init(|| self.listen()).await?;
         let key = crate::util::random_hex(32);
         let file = self
@@ -356,18 +403,19 @@ impl Pages {
         tokio::task::spawn_blocking(write)
             .await
             .map_err(std::io::Error::other)??;
-        let one = Arc::new(Page {
-            file: file.clone(),
-            of: tokio::sync::Mutex::new(of),
-            now: Mutex::default(),
-            turned: watch::Sender::default(),
-        });
+        let one = Tab::new(file.clone(), list, of);
         self.all().insert(hashed(&key), one.clone());
         // One that no page came up for ends.
         let (pages, its) = (Arc::downgrade(&self.0), hashed(&key));
         self.0.rt.spawn(async move {
             tokio::time::sleep(COMES_UP).await;
-            if let Some(pages) = pages.upgrade().filter(|_| one.now().by.is_none()) {
+            let none = || {
+                one.by
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none()
+            };
+            if let Some(pages) = pages.upgrade().filter(|_| none()) {
                 let pages = Pages(pages);
                 if pages.all().remove(&its).is_none() {
                     return;
@@ -413,10 +461,13 @@ impl Pages {
             let got = got.ok().and_then(Result::ok);
             let its = got.and_then(|(b, _)| question::Board::of(&b, at.clone()).ok());
             match its.and_then(|b| b.with_page(&path)) {
-                Some(id) => pages.open(Of::Board {
-                    session: at.1,
-                    id: Some(id),
-                }),
+                Some(id) => {
+                    let of = Of::Board {
+                        session: at.1,
+                        id: Some(id),
+                    };
+                    pages.open(of, None)
+                }
                 None => {
                     let open = move || crate::cli::client::open_browser(&url);
                     let _ = tokio::task::spawn_blocking(open).await;
@@ -432,7 +483,7 @@ impl Pages {
             let n = p.now();
             n.on_its_way() || super::app::within(n.typed, now, IN_USE)
         };
-        !self.all().values().any(used)
+        !self.slots().iter().any(used)
     }
 
     /// The view ends. Done when nothing is on its way.
@@ -444,26 +495,32 @@ impl Pages {
 
     /// Remove the files of pages that didn't come up: with the view they have nobody to call.
     pub fn tidy(&self) {
-        for p in self.all().values().filter(|p| p.now().by.is_none()) {
-            let _ = std::fs::remove_file(&p.file);
+        let none = |t: &&Arc<Tab>| {
+            t.by.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        };
+        for t in self.all().values().filter(none) {
+            let _ = std::fs::remove_file(&t.file);
         }
     }
 
     /// Whether [`Self::end`] has something to wait for.
     pub fn going(&self) -> bool {
-        self.all().values().any(|p| p.now().on_its_way())
+        self.slots().iter().any(|p| p.now().on_its_way())
     }
 
     /// What the owner has answered in the view by now, and the fleet may not know yet: a page of such a
     /// question says so, and takes no other answer meanwhile.
     pub fn here(&self, all: impl FnOnce() -> Vec<Here>) {
-        let open: Vec<Arc<Page>> = self.all().values().cloned().collect();
+        let open = self.slots();
         if open.is_empty() {
             return;
         }
         let all = all();
         for page in open {
             let mut n = page.now();
+            n.away = None;
             let key = n.it.as_ref().and_then(Loaded::key);
             let its = |h: &&Here| key.as_ref().is_some_and(|(l, k)| h.is(*l, k));
             let here = all.iter().find(its).cloned();
@@ -479,9 +536,19 @@ impl Pages {
         }
     }
 
+    /// The view shows a session now, and says no more of what was answered in it until it is back.
+    pub fn away(&self) {
+        for page in self.slots() {
+            let mut n = page.now();
+            if n.here.is_some() {
+                n.away.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
     /// The owner takes the answer `id` back in the view. `false`: it goes just now.
     pub fn take_back(&self, id: &str) -> bool {
-        let all: Vec<Arc<Page>> = self.all().values().cloned().collect();
+        let all = self.slots();
         let its = |p: &Arc<Page>| p.now().way.as_deref() == Some(id);
         // Without its page it goes nowhere any more.
         all.into_iter().find(its).is_none_or(|page| {
@@ -497,17 +564,30 @@ impl Pages {
     }
 
     /// Wait until the page has something else to say than `is`, at most [`EVERY`].
-    async fn news(&self, page: &Page, has: &Has) -> anyhow::Result<()> {
-        let (mut turned, mut listed) = (page.turned.subscribe(), self.0.listed.clone());
+    async fn news(&self, tab: &Tab, has: &Has) -> anyhow::Result<()> {
+        let (mut turned, mut listed) = (tab.turned.subscribe(), self.0.listed.clone());
         let until = tokio::time::Instant::now() + EVERY;
         let other = || {
-            let n = page.now();
-            let version = n.it.as_ref().map(|i| &i.ask.version);
-            has.is.as_ref() != Some(&n.stands()) || has.version.as_ref() != version
+            let mut version = None;
+            let is = self.among(tab, |n| {
+                version = n.it.as_ref().map(|i| i.ask.version.clone());
+                n.stands()
+            });
+            has.is.as_ref() != Some(&is) || has.version != version
         };
         loop {
             if other() {
                 return Ok(());
+            }
+            let page = &tab.current();
+            // An earlier answer on a list may be read by now.
+            if tab.list.is_some() {
+                for earlier in tab.pages() {
+                    let said = earlier.now().said.is_some();
+                    if said && !Arc::ptr_eq(&earlier, page) {
+                        let _ = self.refresh(&earlier, &|| false).await;
+                    }
+                }
             }
             self.refresh(page, &other).await?;
             if other() {
@@ -542,7 +622,8 @@ impl Pages {
     ) -> anyhow::Result<()> {
         let mut of = page.of.lock().await;
         let due = {
-            let n = page.now();
+            let mut n = page.now();
+            n.gone_by();
             let done = n.ended || n.is_last() || n.on_its_way() || n.here.is_some();
             !done && !super::app::within(n.read_at, Instant::now(), EVERY)
         };
@@ -624,6 +705,8 @@ impl Pages {
         }
         n.turn += 1;
         n.is = Is::Sending;
+        (n.said, n.failed, n.unsure) =
+            (Some((says(&it, &a.answers), Instant::now())), false, false);
         let (pages, its, turn) = (self.clone(), page.clone(), n.turn);
         let way = Way::new(pictures.len());
         let goes = it.answer(&a.answers, &way);
@@ -677,11 +760,20 @@ impl Pages {
                 Err(Stop::Unwanted) => break,
                 Err(Stop::Now(read)) => {
                     let mut read = Some(*read);
+                    // One that was tried may be what was read before the other came.
+                    let maybe = way.tried.is_some();
                     is(&mut |n| {
                         n.is = Is::Open;
                         read.take().into_iter().for_each(|r| n.take(r));
-                        n.note = Some("Not sent: the question changed. Look at it again.".into());
+                        (n.maybe, n.unsure) = (maybe, maybe);
+                        n.note = Some(match maybe {
+                            true => "Your answer from here may have arrived before what is there now. Look at it.".into(),
+                            false => "Not sent: the question changed. Look at it again.".into(),
+                        });
                     });
+                    if maybe {
+                        return it.answer(given, &way).map(Tell::Back);
+                    }
                     break;
                 }
                 Err(Stop::Came(Came::Taken)) => (Is::Sent, Some(0)),
@@ -736,6 +828,8 @@ impl Pages {
                 rev,
             });
         }
+        // Not one that was taken back.
+        is(&mut |n| n.failed = true);
         it.answer(given, &way).map(Tell::Back)
     }
 
@@ -812,6 +906,29 @@ impl Pages {
     }
 }
 
+/// What `given` says of `it`, in short.
+fn says(it: &Loaded, given: &[Given]) -> String {
+    let one = |(g, q): (&Given, &question::One)| {
+        let labels = g
+            .picked
+            .iter()
+            .filter_map(|n| q.options.get(n.checked_sub(1)?));
+        let mut all: Vec<&str> = labels.map(|o| o.label.as_str()).collect();
+        all.push(g.words.trim());
+        all.retain(|w| !w.is_empty());
+        match all.is_empty() {
+            true => "a picture".to_owned(),
+            false => all.join(" — "),
+        }
+    };
+    let all: Vec<String> = given.iter().zip(&it.ask.questions).map(one).collect();
+    let all = question::visible(&all.join("; "));
+    match all.chars().count() > 80 {
+        true => format!("{}…", all.chars().take(80).collect::<String>()),
+        false => all,
+    }
+}
+
 /// Why a try ended without the answer being taken.
 enum Stop {
     /// The question is another one now, or over.
@@ -873,7 +990,7 @@ async fn call(
     let mut res = match method {
         Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
         Method::POST => match answered(&pages, uri.path(), &headers, body).await {
-            Ok((_, page)) if page.now().ended => StatusCode::FORBIDDEN.into_response(),
+            Ok((_, tab)) if tab.current().now().ended => StatusCode::FORBIDDEN.into_response(),
             Ok((r, _)) => r,
             Err((status, why)) => (status, why).into_response(),
         },
@@ -884,7 +1001,7 @@ async fn call(
         ("access-control-allow-methods", "POST"),
         (
             "access-control-allow-headers",
-            "content-type, x-pooltime-key, x-pooltime-page",
+            "content-type, x-pooltime-key, x-pooltime-page, x-pooltime-step",
         ),
         ("cache-control", "no-store"),
         ("x-content-type-options", "nosniff"),
@@ -901,30 +1018,27 @@ async fn answered(
     path: &str,
     headers: &HeaderMap,
     body: Body,
-) -> Result<(Response, Arc<Page>), Refusal> {
+) -> Result<(Response, Arc<Tab>), Refusal> {
     let of = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let none = || (StatusCode::FORBIDDEN, String::new());
     let key = hashed(of(KEY).ok_or_else(none)?);
-    let page = pages.all().get(&key).cloned().ok_or_else(none)?;
+    let tab = pages.all().get(&key).cloned().ok_or_else(none)?;
     let who = of(WHO)
         .filter(|w| (8..=64).contains(&w.len()))
         .ok_or_else(none)?;
     let first = {
-        let mut n = page.now();
-        match &n.by {
+        let mut by = tab.by.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*by {
             Some(by) if by == who => false,
             None => {
-                (n.by, n.came_up) = (Some(who.to_owned()), Some(Instant::now()));
+                *by = Some(who.to_owned());
+                tab.current().now().came_up = Some(Instant::now());
                 true
             }
             // Two had the file: nothing that came with this key counts any more.
             Some(_) => {
-                n.turn += 1;
-                n.ended = true;
-                let sent = matches!(n.is, Is::Sent | Is::Sending | Is::Waiting(_, false));
-                n.is = Is::Over(String::new());
-                drop(n);
-                page.turned.send_replace(());
+                drop(by);
+                let sent = tab.end();
                 pages.all().remove(&key);
                 pages.say(match sent {
                     true => "A question's page was opened twice, and an answer may be out: look at the question.",
@@ -935,9 +1049,10 @@ async fn answered(
         }
     };
     if first {
-        let file = page.file.clone();
+        let file = tab.file.clone();
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(file)).await;
     }
+    let step = of(STEP).and_then(|s| s.parse().ok()).unwrap_or(0);
     // Read only now: nobody without the key makes the view hold anything.
     let most = match path {
         "/picture" => LARGEST + 1,
@@ -948,33 +1063,66 @@ async fn answered(
         StatusCode::PAYLOAD_TOO_LARGE,
         "That is too large.".to_owned(),
     ))?;
-    let done = told(pages, &page, path, &body).await?;
-    Ok((done, page))
+    let done = told(pages, &tab, step, path, &body).await?;
+    Ok((done, tab))
 }
 
 /// What a call to `path` gets, of a page that has its key.
 async fn told(
     pages: &Pages,
-    page: &Arc<Page>,
+    tab: &Tab,
+    step: usize,
     path: &str,
     body: &bytes::Bytes,
 ) -> Result<Response, Refusal> {
     let bad = || (StatusCode::BAD_REQUEST, "That can't be read.".to_owned());
+    // What is given goes to the question on the screen; the rest is about one that was there.
+    let gone = || (StatusCode::NOT_FOUND, "that question is gone".to_owned());
+    let moved = || {
+        let why = "Not sent: the page has moved on. Look at it again.";
+        (StatusCode::CONFLICT, why.to_owned())
+    };
+    let page = match path {
+        "/answer" | "/picture" => tab.on_screen(step).ok_or_else(moved)?,
+        "/shown" | "/drop" | "/back" => tab.page(step).ok_or_else(gone)?,
+        _ => tab.current(),
+    };
+    let page = &page;
+    // How the question on the screen stands, among the others.
+    let now = |has: Option<&str>| axum::Json(pages.among(tab, |n| n.told(has))).into_response();
     match path {
         "/now" => {
             let has: Has = serde_json::from_slice(body).map_err(|_| bad())?;
-            if has.typed {
+            if has.typed && tab.on_screen(step).is_some() {
                 page.now().typed = Some(Instant::now());
                 pages.begun(page);
             }
             let wait = |e: anyhow::Error| (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}"));
             match has.is {
-                Some(_) => pages.news(page, &has).await,
+                Some(_) => pages.news(tab, &has).await,
                 None => pages.refresh(page, &|| false).await,
             }
             .map_err(wait)?;
-            let told = page.now().told(has.version.as_deref());
-            Ok(axum::Json(told).into_response())
+            Ok(now(has.version.as_deref()))
+        }
+        "/next" => {
+            #[derive(Deserialize)]
+            struct How {
+                #[serde(default)]
+                skip: bool,
+            }
+            let how: How = serde_json::from_slice(body).map_err(|_| bad())?;
+            pages.next(tab, step, how.skip).await;
+            Ok(now(None))
+        }
+        "/go" => {
+            #[derive(Deserialize)]
+            struct Which {
+                to: usize,
+            }
+            let w: Which = serde_json::from_slice(body).map_err(|_| bad())?;
+            pages.show(tab, step, w.to).await;
+            Ok(now(None))
         }
         "/shown" => {
             #[derive(Deserialize)]
@@ -1047,16 +1195,13 @@ async fn told(
             let mut turned = page.turned.subscribe();
             let done = turned.wait_for(|_| page.now().is != Is::Sending);
             let _ = tokio::time::timeout(COMES_OF_IT, done).await;
-            let told = page.now().told(None);
-            Ok(axum::Json(told).into_response())
+            Ok(now(None))
         }
         "/back" => {
-            let mut n = page.now();
-            n.back();
-            let told = n.told(None);
-            drop(n);
+            page.now().back();
+            let told = now(None);
             page.turned.send_replace(());
-            Ok(axum::Json(told).into_response())
+            Ok(told)
         }
         _ => Err((StatusCode::NOT_FOUND, String::new())),
     }

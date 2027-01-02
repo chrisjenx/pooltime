@@ -81,6 +81,7 @@ impl ClaudeCli {
                     p.last = last.map(|l| LastMessage {
                         id: l.id,
                         text: redact(&l.text),
+                        shown: Vec::new(),
                     });
                     p.transcript = true;
                     p
@@ -95,6 +96,14 @@ impl ClaudeCli {
             if let Some((q, path)) = peek.question.as_ref().zip(path.as_deref()) {
                 let live = super::chain::open(path).ok();
                 peek.belongs = super::belongs::read(path, q, |uuid| {
+                    live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
+                })
+                .unwrap_or_default();
+            } else if let Some((l, path)) =
+                peek.last.as_mut().zip(path.as_deref()).filter(|_| shown)
+            {
+                let live = super::chain::open(path).ok();
+                l.shown = super::belongs::with_message(path, &l.text, |uuid| {
                     live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
                 })
                 .unwrap_or_default();
