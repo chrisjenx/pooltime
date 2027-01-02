@@ -270,6 +270,32 @@ class NeedAnswersTest {
         assertEquals(GivenStep.Holding, f.answers.state.value.single().step)
     }
 
+    /** What the session still waits with a while later counts again, with no page open. */
+    @Test
+    fun aDeliveredOneIsForgottenAWhileLater() = runTest {
+        val f = Fleet(this, base, all)
+        f.answers.give(base, "shop", text(), picked = "red")
+        f.held()
+        advanceTimeBy(NeedAnswers.ASKS_AGAIN_MS + 1)
+        runCurrent()
+        assertTrue(f.answers.state.value.isEmpty())
+    }
+
+    /** The first try may have arrived, and is what the session heard since: the same answer goes again. */
+    @Test
+    fun whatItHeardAfterADoubtfulTryDoesNotRefuseIt() = runTest {
+        val f = Fleet(this, base, all)
+        f.status = HttpStatusCode.InternalServerError
+        f.answers.give(base, "shop", text(line = null), words = "red")
+        f.held()
+        f.typedThere = 99
+        f.status = HttpStatusCode.OK
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(GivenStep.There, f.answers.state.value.single().step)
+        assertEquals(1, f.sent.map { it.second["send_id"].toString() }.distinct().size)
+    }
+
     @Test
     fun whatIsOnItsWayOutlivesTheApp() = runTest {
         val drafts = DraftStore(testDriver(), backgroundScope)

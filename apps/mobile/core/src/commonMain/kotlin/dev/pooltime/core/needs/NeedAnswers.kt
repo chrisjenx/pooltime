@@ -116,8 +116,20 @@ class NeedAnswers(
     private var afresh = false
 
     init {
+        // Also where no page is open: what it still waits with a while later counts and stands there again.
+        _state.value.filter { it.step == GivenStep.There }.forEach(::expire)
         scope.launch { fleet.map { it.link == Link.Live && !it.cached }.distinctUntilChanged().collect { if (it) go() } }
     }
+
+    private fun expire(a: NeedAnswer) {
+        scope.launch {
+            delay((a.there + ASKS_AGAIN_MS - clock()).coerceIn(0, ASKS_AGAIN_MS))
+            change { all -> all.filterNot { it.sendId == a.sendId && it.step == GivenStep.There } }
+        }
+    }
+
+    /** Forget [a], which was said elsewhere. */
+    fun drop(a: NeedAnswer) = change { all -> all.filterNot { it.sendId == a.sendId } }
 
     /** One that was held when the app was ended was meant: it goes. */
     private fun load(): List<NeedAnswer> {
@@ -272,7 +284,8 @@ class NeedAnswers(
                         if (failureOf(e) == Failure.Final) throw e
                         null
                     } ?: return false
-                    if (peek.last?.id != now.last || peek.heardAt != now.heard) {
+                    // After a try that may have arrived, what it heard may be this very answer: its id sees to that.
+                    if (peek.last?.id != now.last || (now.tried == null && peek.heardAt != now.heard)) {
                         wentOn(now)
                         return true
                     }
@@ -302,7 +315,9 @@ class NeedAnswers(
                     if (failureOf(e).let { it == Failure.NotSent || it == Failure.Maybe }) throw e
                 }
             }
-            update(now) { it.copy(step = GivenStep.There, there = clock(), why = null) }
+            now = now.copy(step = GivenStep.There, there = clock(), why = null)
+            update(now) { now }
+            expire(now)
             return true
         } catch (e: CancellationException) {
             throw e

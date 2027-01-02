@@ -264,8 +264,20 @@ class AssistantViewModel(
             r.read = if (peek != null) readNeed(s, shown.need, peek)
             else NeedRead(shown.need, waitsFor(s), shut = "It can't be read now. Open it again to try once more.")
             r.job = null
+            // A refusal of another question than this one isn't this one's: it is said, and nothing of it stays here.
+            val read = r.read
+            given(s, shown.need)?.takeIf { it.step == GivenStep.Failed && read != null && read.shut == null && otherThan(it, read) }?.let {
+                lost(it)
+                needs.drop(it)
+            }
             refresh()
         }
+    }
+
+    private fun otherThan(a: NeedAnswer, read: NeedRead): Boolean = when (a.need) {
+        Need.Text -> read.last != (a.after?.id ?: a.last)
+        is Need.Dialog -> read.shown != a.shown
+        else -> false
     }
 
     /** The prompts of the sessions that stand at one are followed while this screen is there. */

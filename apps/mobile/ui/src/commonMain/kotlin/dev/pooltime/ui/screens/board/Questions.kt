@@ -324,7 +324,7 @@ internal fun QuestionBody(
                 Text(standLine(item.copy(answer = null), ui.name, 0).orEmpty(), style = MaterialTheme.typography.labelLarge, color = LocalStatusColors.current.needsInput)
             }
             // A prompt's is a session's name, not markdown. A dialog's card asks it itself.
-            if (item.need?.read?.call != null) Unit
+            if (item.stand == Stand.Asks && item.need?.read?.let { it.call != null && it.shut == null } == true) Unit
             else if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
             else QuestionText(item.asked, links, Modifier.onGloballyPositioned(reading::placed), style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 23.sp, letterSpacing = 0.2.sp, color = MaterialTheme.colorScheme.onSurface))
             if (q == null) return@Column

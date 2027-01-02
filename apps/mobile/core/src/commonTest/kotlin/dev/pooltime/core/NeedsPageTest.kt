@@ -188,6 +188,27 @@ class NeedsPageTest {
         assertEquals("the red one", vm.message("shop"))
     }
 
+    /** The session asks something newer in the same wait: the refusal of the old answer is not the new one's. */
+    @Test
+    fun aRefusalDoesNotStandUnderTheNextQuestion() = runTest {
+        val f = Fleet(this, caps - Capability.REPLY_AFTER)
+        val vm = f.screen()
+        vm.select(id)
+        settled()
+        assertTrue(vm.say("the red one"))
+        f.message = "m2"
+        f.asks = "Delete the cart?"
+        advanceTimeBy(NeedAnswers.HOLD_MS + 1)
+        runCurrent()
+        vm.select(id)
+        runCurrent()
+        val item = vm.ui.value.board.current!!
+        assertEquals("Delete the cart?", item.question!!.text)
+        assertTrue(item.answer == null && f.needs.state.value.isEmpty())
+        assertEquals("" to "the red one", vm.words(item.question!!) to vm.message("shop"))
+        assertTrue(vm.ui.value.board.notice.orEmpty().startsWith("Not sent"))
+    }
+
     /** Another question under their finger takes no tap, and no answer that was meant for the one before. */
     @Test
     fun anotherQuestionOfTheSessionIsNotAnsweredByATapForTheOneBefore() = runTest {
