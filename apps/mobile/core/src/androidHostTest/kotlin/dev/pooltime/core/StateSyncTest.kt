@@ -591,7 +591,12 @@ class StateSyncTest {
             val t = v.transcript.value
             val texts = w["texts"]!!.jsonArray.map { it.jsonPrimitive.content }
             val shown = t.items.mapNotNull { i -> when (i) { is Item.UserText -> i.text.takeIf { !i.pending }; is Item.AssistantText -> i.text; else -> null } }
-            if (shown != texts.takeLast(shown.size) || shown.isEmpty()) out += "the conversation of $id ends with ${shown.takeLast(3)}, really ${texts.takeLast(3)} (${t.link})"
+            if (shown != texts.takeLast(shown.size) || shown.isEmpty()) {
+                // From the first row, counted from the end, at which they differ.
+                val same = shown.asReversed().zip(texts.asReversed()).takeWhile { (a, b) -> a == b }.size
+                out += "the conversation of $id is ${shown.dropLast(same).takeLast(3)} + $same rows the same at the end, " +
+                    "really ${texts.dropLast(same).takeLast(3)} + those (${shown.size} of ${texts.size} rows, ${t.link})"
+            }
             val call = of("call")
             val answering = outbox.messages.value.any { it.session == id && it.card == call && it.state != OutState.Refused }
             if (!answering) {
