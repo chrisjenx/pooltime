@@ -22,6 +22,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.writeStringUtf8
 import kotlin.io.encoding.Base64
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -149,6 +150,112 @@ class SessionsRepositoryTest {
         assertTrue(replied.unsettled)
         assertEquals("shop lead", shown().with?.name)
         assertTrue(!shown().unsettled)
+    }
+
+    @Test
+    fun aQuestionThatComesRightAfterAReplyShowsAtOnce() = runTest {
+        var row = """{"session_id":"a","state":"done"}"""
+        val repo = replied { row }
+        repo.reply("a", "Go on")
+        row = """{"session_id":"a","state":"blocked","dialog":"d1","needs":"answer: Which one?"}"""
+        repo.refresh()
+        repo.stop()
+        assertEquals("d1", repo.state.value.snapshot!!.sessions.single().dialog)
+        assertEquals(Group.NeedsInput, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+    }
+
+    @Test
+    fun theQuestionThatAReplyAnsweredStaysHiddenAndTheNextOneDoesNot() = runTest {
+        var row = """{"session_id":"a","state":"blocked","dialog":"d1","needs":"answer: Which one?"}"""
+        val repo = replied { row }
+        repo.reply("a", "The first")
+        // The agent has not reported since.
+        repo.refresh()
+        repo.stop()
+        fun shown() = repo.state.value.snapshot!!.sessions.single()
+        assertEquals(Group.Working, stateGroup(shown()))
+        row = """{"session_id":"a","state":"blocked","dialog":"d2","needs":"answer: And then?"}"""
+        repo.refresh()
+        repo.stop()
+        assertEquals(Group.NeedsInput, stateGroup(shown()))
+        assertEquals("answer: And then?", shown().needs)
+    }
+
+    @Test
+    fun anAnsweredQuestionStaysHiddenWhenItsDialogGetsItsId() = runTest {
+        var row = """{"session_id":"a","state":"blocked","dialog":"unwritten:1","needs":"answer: Which one?"}"""
+        val repo = replied { row }
+        repo.reply("a", "The first")
+        row = """{"session_id":"a","state":"blocked","dialog":"toolu_1","needs":"answer: Which one?"}"""
+        repo.refresh()
+        repo.stop()
+        assertEquals(Group.Working, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+    }
+
+    @Test
+    fun whatTheServerListedShowsOnceAReplyHasHadItsTime() = runTest {
+        val (repo, list) = following()
+        repo.reply("a", "Go on")
+        list("""{"session_id":"a","state":"done","name":"x"}""")
+        fun shown() = repo.state.value.snapshot!!.sessions.single()
+        assertEquals(Group.Working, stateGroup(shown()))
+        // No list comes any more.
+        advanceTimeBy(1_100)
+        runCurrent()
+        assertEquals(SessionState.Done, shown().state)
+        repo.stop()
+    }
+
+    @Test
+    fun aReplyStaysShownWhereNoListCanCome() = runTest {
+        val (repo, list) = following()
+        repo.reply("a", "Go on")
+        list("""{"session_id":"a","state":"done","name":"x"}""")
+        // The app goes to the background before the list that shows the reply.
+        repo.stop()
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(Group.Working, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+    }
+
+    /** A repository that follows a stream with one finished session, and how to send its next list. */
+    private suspend fun kotlinx.coroutines.test.TestScope.following(): Pair<SessionsRepository, suspend (String) -> Unit> {
+        val stream = io.ktor.utils.io.ByteChannel(autoFlush = true)
+        val engine = testEngine(testScheduler) { req ->
+            if (req.url.encodedPath.endsWith("/events")) respond(stream, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+            else respond("""{"machine":"m","result":{"ok":true}}""", HttpStatusCode.OK)
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = SessionsRepository(conn, backgroundScope, settleMs = 1_000, clock = { testScheduler.currentTime })
+        val list: suspend (String) -> Unit = { row ->
+            stream.writeStringUtf8("event: snapshot\ndata: {\"sessions\":[$row]}\n\n")
+            runCurrent()
+        }
+        repo.start()
+        list("""{"session_id":"a","state":"done"}""")
+        return repo to list
+    }
+
+    @Test
+    fun aReplyWithNoListSinceStaysShown() = runTest {
+        val repo = replied { """{"session_id":"a","state":"done"}""" }
+        repo.reply("a", "Go on")
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(Group.Working, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+    }
+
+    /** A repository that has read [row] once, against a server that takes every command. */
+    private suspend fun kotlinx.coroutines.test.TestScope.replied(row: () -> String): SessionsRepository {
+        val engine = testEngine(testScheduler) { req ->
+            val body = if (req.url.encodedPath.endsWith("/sessions")) """{"sessions":[${row()}]}""" else """{"machine":"m","result":{"ok":true}}"""
+            respond(body, HttpStatusCode.OK)
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = SessionsRepository(conn, backgroundScope, settleMs = 1_000, clock = { testScheduler.currentTime })
+        repo.refresh()
+        repo.stop()
+        return repo
     }
 
     @Test

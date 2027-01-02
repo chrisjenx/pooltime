@@ -12,6 +12,7 @@ import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.transcript.standsIn
 import dev.pooltime.core.util.clockTime
 import dev.pooltime.core.util.localOffsetMs
 
@@ -46,6 +47,17 @@ fun activityOf(s: FleetSession): ActivityKind? = s.activity?.kind?.takeIf { it !
 /** Waiting for an answer, whoever is to give it: blocked, or working with status `waiting`. */
 fun asks(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
+
+/**
+ * Whether [now] asks something that [then], the same session before, did not: another dialog, or
+ * another text where the ids can't tell (one is missing, or only one is pooltime's own).
+ */
+fun asksAnew(now: FleetSession, then: FleetSession?): Boolean = when {
+    !asks(now) -> false
+    then == null || !asks(then) -> true
+    now.dialog != null && then.dialog != null && standsIn(now.dialog) == standsIn(then.dialog) -> now.dialog != then.dialog
+    else -> now.needs != then.needs
+}
 
 /**
  * Waiting for an answer from its owner (as the server's "needs input" push). One whose question
