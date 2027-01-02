@@ -724,6 +724,17 @@ async fn fleet_start(
     let out = super::start_noted(state, req, origin, Speaker::Program).await;
     let out = match out {
         Ok(o) => o,
+        Err(e) if e.0 == axum::http::StatusCode::GATEWAY_TIMEOUT => {
+            let tag = match automated {
+                true => ", and tag it automated with fleet_tag",
+                false => "",
+            };
+            return tool_error(format!(
+                "{}: the session may have started all the same. Look for \"{name}\" in ListAgents \
+                 before you start another{tag}.",
+                e.message()
+            ));
+        }
         Err(e) => {
             return tool_error(format!("the session didn't start: {}", e.message()));
         }
@@ -3296,6 +3307,33 @@ mod tests {
         task.abort();
         assert_eq!(r["isError"], true);
         assert!(result_text(&r).contains("try again in"), "{r}");
+    }
+
+    /// Its connection dropped, say: the session may be there, so nobody is to start it again unseen.
+    #[tokio::test]
+    async fn a_fleet_start_without_an_answer_says_that_the_session_may_be_there() {
+        let d = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+        let settings = Settings {
+            stale_after: Duration::from_secs(3600),
+            command_wait: Duration::from_millis(50),
+            ..Settings::default()
+        };
+        let state = FleetState::new(auth, settings);
+        let laptop = three(&state);
+        for automated in [false, true] {
+            let args = json!({"project": "acme/app", "prompt": "go", "name": "the docs",
+                "automated": automated});
+            let r = call(&state, "personal", &laptop, args).await;
+            assert_eq!(r["isError"], true);
+            let text = result_text(&r);
+            assert!(
+                text.contains("may have started") && text.contains("\"the docs\""),
+                "{text}"
+            );
+            assert!(!text.contains("didn't start"), "{text}");
+            assert_eq!(text.contains("fleet_tag"), automated, "{text}");
+        }
     }
 
     #[tokio::test]

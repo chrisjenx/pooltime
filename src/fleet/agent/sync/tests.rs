@@ -1469,6 +1469,79 @@ fn a_seed_forces_only_at_first_contact_and_never_over_a_deletion() {
     assert_eq!(read(&rule(0)), "from the mini");
 }
 
+/// What first contact kept of a file the fleet had deleted also outlasts the full pass that every start
+/// of the agent makes.
+#[test]
+fn a_file_kept_at_first_contact_is_still_there_after_a_restart() {
+    let f = fx();
+    let note = |i: usize| f.homes[i].join(".claude-personal/rules/old.md");
+    let other = f.homes[1].join(".claude-personal/rules/other.md");
+    write(&note(1), "the mini's");
+    write(&other, "stays");
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    std::fs::remove_file(note(1)).unwrap();
+    pass(&f, &mut b);
+    write(&note(0), "the laptop's own");
+    for _ in 0..2 {
+        pass(&f, &mut engine(&f, 0, false));
+        assert_eq!(read(&note(0)), "the laptop's own");
+    }
+    // Deleted once more after it came back: that goes for this machine too.
+    write(&note(1), "back");
+    pass(&f, &mut b);
+    std::fs::remove_file(note(1)).unwrap();
+    pass(&f, &mut b);
+    pass(&f, &mut engine(&f, 0, false));
+    assert!(!note(0).exists());
+}
+
+/// A script that is made executable after it was synced is so on every machine, and stays so.
+#[test]
+fn a_script_made_executable_later_is_so_everywhere_and_settles() {
+    let f = fx();
+    let script = |i: usize| f.homes[i].join(".claude-personal/skills/tidy/run.sh");
+    let exec = |i: usize| std::fs::metadata(script(i)).unwrap().permissions().mode() & 0o111 != 0;
+    write(&script(0), "#!/bin/sh\n");
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert!(!exec(1));
+    std::fs::set_permissions(script(0), std::fs::Permissions::from_mode(0o755)).unwrap();
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert!(exec(0) && exec(1));
+    let seq = || f.store.since("claude-personal", 0, 0).unwrap().seq;
+    let settled = seq();
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    assert!(exec(0) && exec(1));
+    assert_eq!(seq(), settled, "nothing more to send");
+}
+
+/// The connection drops while a seed sends its files for the first time: they win all the same.
+#[test]
+fn a_seed_whose_first_push_fails_still_wins() {
+    let f = fx();
+    let md = |i: usize| f.homes[i].join(".claude-personal/CLAUDE.md");
+    write(&md(0), "the seed's");
+    write(&md(1), "the mini's");
+    let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+    filetime::set_file_mtime(md(0), old).unwrap();
+    pass(&f, &mut engine(&f, 1, false));
+    let mut a = engine(&f, 0, true);
+    let local = a.collect();
+    let idx = f.store.since(a.profile(), a.since(), 0).unwrap();
+    assert!(!a.reconcile(&local, idx).is_empty());
+    a.finish(false, Some("no connection".into()));
+    pass(&f, &mut a);
+    assert_eq!(read(&md(0)), "the seed's");
+    pass(&f, &mut engine(&f, 1, false));
+    assert_eq!(read(&md(1)), "the seed's");
+}
+
 #[test]
 fn first_contact_backs_up_the_raw_mcp_servers_privately() {
     let f = fx();

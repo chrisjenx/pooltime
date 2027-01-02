@@ -48,6 +48,8 @@ struct Fake {
     issuer: Mutex<Option<String>>,
     /// The refresh answer waits this long (to drop a caller mid-refresh).
     refresh_delay: Mutex<Duration>,
+    /// The same for the exchange of a sign-in's code.
+    code_delay: Mutex<Duration>,
     /// Run when a refresh is granted (to break the broker's store meanwhile).
     on_refresh: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Every token request's form.
@@ -126,6 +128,8 @@ async fn token(State(f): State<F>, body: Bytes) -> Response {
     assert_eq!(q["resource"], format!("{base}/mcp"));
     match q["grant_type"].as_str() {
         "authorization_code" => {
+            let wait = *f.code_delay.lock().unwrap();
+            tokio::time::sleep(wait).await;
             if q["code"] != "code-1"
                 || crate::signin::pkce::challenge(&q["code_verifier"])
                     != *f.challenge.lock().unwrap()
@@ -1900,6 +1904,40 @@ async fn only_a_refused_sign_in_is_replaced_by_any_machine_and_only_with_an_issu
         400
     );
     assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 200);
+}
+
+/// The tab is closed, or the phone locks, while the code is exchanged: the sign-in is used up by then, so
+/// it has to be kept.
+#[tokio::test]
+async fn a_sign_in_whose_browser_goes_away_during_the_exchange_is_kept() {
+    let f = fake_upstream().await;
+    *f.code_delay.lock().unwrap() = Duration::from_millis(300);
+    let fx = fleet();
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    let r = fx.start(&fx.admin, &url).await;
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    let path = format!("{CALLBACK_PATH}?code=code-1&state={}", q["state"]);
+    let exchanged = async {
+        while f.forms.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = fx.call("GET", &path, None, false, &[], None) => panic!("answered before the drop"),
+        () = exchanged => {}
+    }
+    let b = fx.state.mcp.as_ref().unwrap();
+    let kept = || b.store.grant("claude-personal", "linear").unwrap();
+    for _ in 0..400 {
+        if kept().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(kept().expect("the sign-in is lost").status, Status::Ok);
 }
 
 #[tokio::test]

@@ -38,8 +38,13 @@ pub const MAX_CHANNELS: usize = 10;
 /// over SSH, and there is no client address here (the connection came through the server).
 const SSH_CONNECTION: &str = "127.0.0.1 0 127.0.0.1 0";
 const SSH_CLIENT: &str = "127.0.0.1 0 0";
-/// How long output still coming after a child has ended is waited for.
-const DRAIN: Duration = Duration::from_secs(2);
+/// How long output still coming after a child has ended is waited for, not counting the time that the
+/// client takes for it ([`Giving`]).
+const DRAIN: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(2)
+};
 /// Bytes read from a child per write.
 const CHUNK: usize = 32 << 10;
 /// SSH keepalives to the client this often; four unanswered end the connection.
@@ -949,8 +954,37 @@ fn tty_name(fd: &OwnedFd) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
 
+/// How long after a child has ended its process group is still ended with it. Later the number may be
+/// another group's.
+const GROUP_IS_OURS: Duration = Duration::from_secs(10);
+
+/// How many of a child's outputs have bytes that wait for the client to take them.
+#[derive(Clone, Default)]
+struct Giving(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Giving {
+    async fn give(&self, to: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> std::io::Result<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let given = to.write_all(bytes).await;
+        self.0.fetch_sub(1, Ordering::Relaxed);
+        given
+    }
+
+    /// Ends once nothing was given for [`DRAIN`] in all.
+    async fn idle(&self) {
+        let step = DRAIN / 20;
+        let mut left = 20;
+        while left > 0 {
+            tokio::time::sleep(step).await;
+            if self.0.load(Ordering::Relaxed) == 0 {
+                left -= 1;
+            }
+        }
+    }
+}
+
 /// Copy `from` (a child's output) to `to` (the channel) until it ends; bytes count as activity.
-async fn copy_out<R, W>(mut from: R, mut to: W, activity: Arc<Activity>)
+async fn copy_out<R, W>(mut from: R, mut to: W, activity: Arc<Activity>, giving: Giving)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -961,7 +995,7 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        if to.write_all(&buf[..n]).await.is_err() {
+        if giving.give(&mut to, &buf[..n]).await.is_err() {
             break;
         }
         activity.touch();
@@ -1004,6 +1038,7 @@ impl Started {
             activity,
         } = self;
         let (mut rx, tx) = channel.split();
+        let giving = Giving::default();
         // `input` feeds the child; `eof_closes`: the client's EOF closes it (pipes, not a PTY,
         // whose shell reads ^D, as sshd).
         let (mut outputs, mut input, master, eof_closes, feeder) = match io {
@@ -1018,6 +1053,7 @@ impl Started {
                         o,
                         tx.make_writer(),
                         activity.clone(),
+                        giving.clone(),
                     )));
                 }
                 if let Some(e) = stderr.and_then(|e| tokio::process::ChildStderr::from_std(e).ok())
@@ -1026,6 +1062,7 @@ impl Started {
                         e,
                         tx.make_writer_ext(Some(1)),
                         activity.clone(),
+                        giving.clone(),
                     )));
                 }
                 let (feed, mut queue) = mpsc::channel::<Bytes>(4);
@@ -1047,10 +1084,10 @@ impl Started {
                 input,
             } => {
                 let mut w = tx.make_writer();
-                let a = activity.clone();
+                let (a, giving) = (activity.clone(), giving.clone());
                 let out = tokio::spawn(async move {
                     while let Some(b) = output.recv().await {
-                        if w.write_all(&b).await.is_err() {
+                        if giving.give(&mut w, &b).await.is_err() {
                             break;
                         }
                         a.touch();
@@ -1122,19 +1159,35 @@ impl Started {
             }
             return None;
         };
-        // The child has ended: what it wrote last still goes out, for a little while.
+        // The child has ended: what it wrote last still goes out, as fast as the client takes it.
+        let ended = std::time::Instant::now();
         let drain = async {
             for o in outputs.iter_mut() {
                 let _ = o.await;
             }
         };
-        if tokio::time::timeout(DRAIN, drain).await.is_err() {
+        let left = async {
+            loop {
+                if let Some(ChannelMsg::Close) | None = rx.wait().await {
+                    break;
+                }
+            }
+        };
+        let all = tokio::select! {
+            biased;
+            () = drain => true,
+            () = giving.idle() => false,
+            // Nobody is there to take it.
+            () = left => false,
+            _ = gone.changed() => false,
+        };
+        if !all && ended.elapsed() < GROUP_IS_OURS {
             // Something it started still holds its output: end the rest of its group.
             // SAFETY: plain kill of the group the child led (it may live on in its members).
             unsafe { libc::kill(-guard.pid, libc::SIGKILL) };
-            for o in &outputs {
-                o.abort();
-            }
+        }
+        for o in &outputs {
+            o.abort();
         }
         if let Some(f) = feeder {
             f.abort();
@@ -1312,6 +1365,18 @@ mod tests {
         watch::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
+        connected_as(place, o, Default::default()).await
+    }
+
+    async fn connected_as(
+        place: Place,
+        o: Options,
+        config: Arc<russh::client::Config>,
+    ) -> (
+        russh::client::Handle<Client>,
+        watch::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use russh::keys::ssh_key::private::Ed25519Keypair;
         let (theirs, ours) = tokio::io::duplex(DUPLEX);
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
@@ -1319,7 +1384,6 @@ mod tests {
         let server = tokio::spawn(async move {
             serve(ours, key, o, "machine laptop", place, gone).await;
         });
-        let config = Arc::new(russh::client::Config::default());
         let mut h = russh::client::connect_stream(config, theirs, Client)
             .await
             .unwrap();
@@ -1415,6 +1479,65 @@ mod tests {
         assert!(h.channel_open_session().await.is_err(), "over the cap");
         drop(again);
         drop(sleepers);
+    }
+
+    /// A client that takes its time (`| less`, a slow line) gets all of it, however long the command has
+    /// been over by then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_client_gets_all_of_what_a_command_printed() {
+        let d = tempfile::tempdir().unwrap();
+        // It takes little in advance.
+        let config = russh::client::Config {
+            window_size: 32 << 10,
+            channel_buffer_size: 1,
+            ..Default::default()
+        };
+        let place = Shells::default().place(1).unwrap();
+        let (h, _gone, _server) = connected_as(place, opts(d.path()), Arc::new(config)).await;
+        let mut c = h.channel_open_session().await.unwrap();
+        let print = "head -c 400000 /dev/zero; touch over";
+        c.exec(true, print).await.unwrap();
+        let (mut got, mut code) = (0, None);
+        while let Some(msg) = c.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    got += data.len();
+                    // Slower than the command from the start, so that its end finds output still waiting.
+                    let over = d.path().join("over").exists();
+                    let wait = if over { DRAIN } else { DRAIN / 10 };
+                    tokio::time::sleep(wait).await;
+                }
+                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                _ => {}
+            }
+        }
+        assert_eq!((got, code), (400_000, Some(0)));
+    }
+
+    /// What the command left running holds its output: the end of the command is the end all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_a_command_left_running_holds_nothing_up() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, _gone, _server) = connected(d.path()).await;
+        let mut c = h.channel_open_session().await.unwrap();
+        c.exec(true, "sleep 1000 & echo $!").await.unwrap();
+        let pid: libc::pid_t = first_line(&mut c).await.trim().parse().unwrap();
+        let code = tokio::time::timeout(Duration::from_secs(60), async {
+            let mut code = None;
+            while let Some(msg) = c.wait().await {
+                if let ChannelMsg::ExitStatus { exit_status } = msg {
+                    code = Some(exit_status);
+                }
+            }
+            code
+        });
+        assert_eq!(code.await.expect("it hangs"), Some(0));
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(ended.await.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

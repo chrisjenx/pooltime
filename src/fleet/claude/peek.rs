@@ -874,6 +874,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             }
             said.clear();
             said_ats.clear();
+            said_in.clear();
             settled = 0;
             asks = None;
             asked_in_dialog.clear();
@@ -1325,6 +1326,31 @@ mod tests {
         assert_eq!(folder(&rows).as_deref(), there);
         rows.push(row("/srv/web/", ask));
         assert_eq!(folder(&rows).as_deref(), Some("/srv/web"));
+        // An older question that waits on, once another one was answered in a dialog.
+        let at = |minute: u8, row: String| {
+            let mut row: Value = serde_json::from_str(&row).unwrap();
+            row["timestamp"] = json!(format!("2026-12-01T10:0{minute}:00Z"));
+            row.to_string()
+        };
+        let mut rows = vec![
+            row("/srv/a", says("Started.")),
+            line(json!({"type": "user", "message": {"content": "Go on."}})),
+            at(
+                1,
+                row("/srv/b", says("Should I delete the old orders table?")),
+            ),
+            at(2, row("/srv/c", says("Which one?"))),
+            row(
+                "/srv/c",
+                json!([{"type": "tool_use", "id": "q2", "name": "AskUserQuestion",
+                "input": {"questions": [{"question": "Which one?", "options": []}]}}]),
+            ),
+        ];
+        rows.push(line(
+            json!({"type": "user", "message": {"content": [{"type": "tool_result",
+            "tool_use_id": "q2", "content": "The user answered: A"}]}}),
+        ));
+        assert_eq!(folder(&rows).as_deref(), Some("/srv/b"));
         // An older Claude Code doesn't say.
         let none = json!({"type": "assistant", "message": {"content": says("Hi")}});
         assert_eq!(folder(&[none.to_string()]), None);
