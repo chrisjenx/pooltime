@@ -7,8 +7,9 @@ use std::time::Duration;
 use anyhow::Context;
 use rusqlite::Connection;
 
-/// Open the database `db`, which only its owner can read: its folder is made (0700) where there is
-/// none, a new file is made 0600 before SQLite sees it. Somebody else's lock is waited for, 5 s at most.
+/// Open the database `db` in a folder that only its owner can enter (0700, made where there is none). A new
+/// file is made 0600 before SQLite sees it; one that exists keeps its rights. A lock somebody else holds is
+/// waited for, 5 s at most.
 pub(super) fn open_private(db: &Path) -> anyhow::Result<Connection> {
     if let Some(parent) = db.parent() {
         crate::fsutil::create_private_dir(parent)
