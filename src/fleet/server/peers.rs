@@ -1,7 +1,7 @@
 //! Fleet peers on the server: each peers-capable machine gets a snapshot of the other machines'
 //! live sessions in the profiles it serves ([`snapshot_for`], pushed as [`Command::Peers`] when its
 //! [`rev_of`] differs from what the machine applied), and `POST /fleet/v1/peers/send` relays one
-//! session's message to a session on another machine ([`validate_send`], [`RateLimit`]).
+//! session's message to a session on another machine ([`validate_send`]).
 //!
 //! None of this touches the assistant, push notifications or transcripts.
 
@@ -27,9 +27,6 @@ pub const MAX_LINE: usize = 1 << 20;
 pub const SEND_LIMIT: usize = 2 << 20;
 /// How long the send route waits for the target machine's answer.
 pub const SEND_WAIT: Duration = Duration::from_secs(75);
-/// Messages one machine may send in a burst, and the refill per second after it.
-pub const SEND_BURST: u32 = 30;
-pub const SEND_PER_SEC: f64 = 2.0;
 
 /// `POST /fleet/v1/peers/send`'s body (the agent's `SendRequest`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -190,48 +187,6 @@ impl Recent {
         self.seen
             .get(&(machine.to_owned(), profile.to_owned(), session.to_owned()))
             .is_some_and(|at| now.saturating_duration_since(*at) < RECENT_FOR)
-    }
-}
-
-/// A token bucket per key (the sending machine).
-#[derive(Debug)]
-pub struct RateLimit {
-    burst: f64,
-    per_sec: f64,
-    buckets: HashMap<String, (f64, Instant)>,
-}
-
-impl Default for RateLimit {
-    fn default() -> Self {
-        RateLimit::new(SEND_BURST, SEND_PER_SEC)
-    }
-}
-
-impl RateLimit {
-    pub fn new(burst: u32, per_sec: f64) -> RateLimit {
-        RateLimit {
-            burst: f64::from(burst),
-            per_sec,
-            buckets: HashMap::new(),
-        }
-    }
-
-    /// Take one token for `key` at `now`, or `Err(wait)` until one is there.
-    pub fn take(&mut self, key: &str, now: Instant) -> Result<(), Duration> {
-        let (burst, per_sec) = (self.burst, self.per_sec);
-        // Full buckets carry nothing: forget them so the map stays small.
-        self.buckets.retain(|_, (tokens, at)| {
-            *tokens + now.saturating_duration_since(*at).as_secs_f64() * per_sec < burst
-        });
-        let (tokens, at) = self.buckets.entry(key.to_owned()).or_insert((burst, now));
-        *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64() * per_sec).min(burst);
-        *at = now;
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
-            Ok(())
-        } else {
-            Err(Duration::from_secs_f64((1.0 - *tokens) / per_sec))
-        }
     }
 }
 
@@ -1114,20 +1069,6 @@ mod tests {
         assert!(!recent.seen("mini-1", "p", "s1", t0 + Duration::from_secs(31)));
         assert!(!recent.seen("mini-1", "q", "s1", t1), "per profile");
         assert!(!recent.seen("laptop", "p", "s1", t1), "per machine");
-    }
-
-    #[test]
-    fn rate_limit_allows_a_burst_then_refills() {
-        let mut rl = RateLimit::default();
-        let now = Instant::now();
-        for _ in 0..SEND_BURST {
-            assert_eq!(rl.take("laptop", now), Ok(()));
-        }
-        let wait = rl.take("laptop", now).unwrap_err();
-        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(500));
-        assert_eq!(rl.take("mini-1", now), Ok(()), "per machine");
-        assert_eq!(rl.take("laptop", now + Duration::from_millis(500)), Ok(()));
-        assert!(rl.take("laptop", now + Duration::from_millis(500)).is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@ use sha2::Digest;
 use super::super::client::Client;
 use super::super::links::Links;
 use super::super::page::{self, Came, FromWeb, Key};
+use crate::fleet::claude::belongs::{without_none_found, without_note};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::dialog::{odd, DialogAnswer, Shown, ShownOption};
@@ -122,6 +123,8 @@ pub struct Loaded {
     pub ask: Ask,
     pub from: Vec<Option<From>>,
     pub to: To,
+    /// The list and the question whose pictures the server keeps copies of.
+    pub copies: Option<(String, u64)>,
     /// Of the list that it is on.
     pub rev: u64,
     /// The machine that gets the answer.
@@ -235,7 +238,11 @@ impl Loaded {
                 _ => caption,
             };
             // What is no picture on its session's machine opens in a tab of its own.
-            let link = its.as_ref().and_then(|(m, s, p)| {
+            // No machine: the session is gone, and only a copy of it is left.
+            let link = its.as_ref().filter(|(m, ..)| {
+                !m.is_empty() || { its.as_ref().is_some_and(|(.., p)| p.contains("://")) }
+            });
+            let link = link.and_then(|(m, s, p)| {
                 if p.contains("://") {
                     return Some(p.clone()).filter(|p| p.starts_with("https://"));
                 }
@@ -256,8 +263,13 @@ impl Loaded {
         // The port of a link may change, and so may the machine of a session that moves: neither is
         // anything that is asked.
         let looks = ask.pictures.iter().zip(&from);
+        // A list's question says itself which pictures it was asked with, whatever became of their session.
+        let list = matches!(to, To::List { .. });
         let looks: Vec<_> = looks
-            .map(|(p, f)| (&p.caption, f.as_ref().map(|(_, s, path)| (s, path))))
+            .map(|(p, f)| {
+                let f = f.as_ref().filter(|_| !list);
+                (&p.caption, f.map(|(_, s, path)| (s, path)))
+            })
             .collect();
         let by = ask.by.as_ref().map(|b| &b.who);
         // Sent over another answer than the one that was shown, this one would replace it unseen.
@@ -277,6 +289,7 @@ impl Loaded {
             ask,
             from,
             to,
+            copies: None,
             rev: 0,
         }
     }
@@ -291,8 +304,13 @@ fn belonging(
     let mut shown: Vec<(String, Option<From>)> = Vec::new();
     for b in all {
         let text = visible(&b.said);
-        if !text.trim().is_empty() && !said.contains(&text) {
-            said.push(text);
+        // One message may belong to two questions, with the note on the pictures of only one.
+        let same = |had: &&mut String| without_note(had) == without_note(&text);
+        match said.iter_mut().find(same) {
+            Some(had) if had.len() < text.len() => *had = text,
+            Some(_) => {}
+            None if text.trim().is_empty() => {}
+            None => said.push(text),
         }
         for f in &b.shown {
             let from = Some((
@@ -304,6 +322,17 @@ fn belonging(
                 shown.push((f.label.clone(), from));
             }
         }
+    }
+    let pictured = shown.iter().any(|(_, f)| {
+        f.as_ref()
+            .is_some_and(|(.., p)| page::picture_kind(p).is_some())
+    });
+    // One question's pictures are there, so nothing says above them that none was found.
+    if pictured {
+        for s in &mut said {
+            *s = without_none_found(s).to_owned();
+        }
+        said.retain(|s| !s.trim().is_empty());
     }
     (said.join("\n\n"), shown)
 }
@@ -446,12 +475,19 @@ async fn list_question(
         at: a.at,
     });
     let (fixed, answered) = (q.for_good || q.taken(), ask.answer.is_some());
+    let capabilities = &snap.server_capabilities;
+    let copies = capabilities
+        .iter()
+        .any(|c| c == server_capability::QUESTION_PICTURES);
     let pictures = q.pictures.iter().map(|p| {
-        let s = p.session.as_deref().or(assistant);
-        let s = s.and_then(|id| session(snap, id));
+        let its = p.session.as_deref().or(assistant);
+        let s = its.and_then(|id| session(snap, id));
         let from = s.map(|s| (s.machine.clone(), s.info.session_id.clone(), p.path.clone()));
+        let gone = its.filter(|_| copies && from.is_none());
+        let from = from.or_else(|| gone.map(|id| (String::new(), id.to_owned(), p.path.clone())));
         (p.caption.clone(), from)
     });
+    let copies = copies.then(|| (list.clone(), n));
     let to = To::List {
         list,
         n,
@@ -461,6 +497,7 @@ async fn list_question(
     };
     let it = Box::new(Loaded {
         rev: read.rev,
+        copies,
         ..Loaded::new(ask, pictures.collect(), to, links)
     });
     Ok(match (fixed, answered) {

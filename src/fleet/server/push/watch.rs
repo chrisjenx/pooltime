@@ -63,11 +63,6 @@ pub fn waits(s: &FleetSession) -> bool {
     needs_input(s) || on_board(s)
 }
 
-/// Whether another session has the question it waits on: that may come back to the owner.
-pub fn covered(s: &FleetSession) -> bool {
-    covers::asks(&s.info) && s.info.with.is_some()
-}
-
 /// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
 /// may have while it works.
 ///

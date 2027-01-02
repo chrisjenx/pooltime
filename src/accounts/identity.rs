@@ -60,23 +60,9 @@ pub fn plan_name(organization_type: &str) -> String {
 }
 
 /// `GET {api_base}/api/oauth/profile` with `token`, as Claude Code does (Bearer, its UA,
-/// `Content-Type: application/json`, `Cache-Control: no-cache`, 10 s). Needs the `user:profile`
-/// scope. Errors carry only the HTTP status, never the body or the token.
-pub async fn fetch_identity(
-    up: &Upstream,
-    api_base: &str,
-    token: &str,
-    ua: &str,
-) -> anyhow::Result<Identity> {
-    let id = fetch_profile(up, api_base, token, ua).await?.identity;
-    if id.account_uuid.is_none() && id.email.is_none() {
-        bail!("profile response carries no account identity");
-    }
-    Ok(id)
-}
-
-/// Like [`fetch_identity`] but also returns the plan and tier, and does not insist on an
-/// identity being present.
+/// `Content-Type: application/json`, `Cache-Control: no-cache`, 10 s): the identity, the plan and the
+/// tier, as far as the answer has them. Needs the `user:profile` scope. Errors carry only the HTTP
+/// status, never the body or the token.
 pub async fn fetch_profile(
     up: &Upstream,
     api_base: &str,

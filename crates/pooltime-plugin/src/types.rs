@@ -410,7 +410,8 @@ pub struct Belongs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
     /// The pictures and files that the question or the message names, or that the session showed where
-    /// the question is about a look.
+    /// the question is about a look; where none is linked, those it drew or looked at (`said` tells). Only
+    /// what opens, and a picture that is named and doesn't ([`Shown::wont`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shown: Vec<Shown>,
 }
@@ -442,7 +443,7 @@ pub struct Shown {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
     /// `message` (in the session's text), `dialog` (in a question), `made` (written by a tool),
-    /// `sent` (to the owner), `used` (an issue or pull request of the session's own repository
+    /// `sent` (to the owner), `seen` (looked at by the session itself), `used` (an issue or pull request of the session's own repository
     /// that it worked with, `#12`) or `typed` (an issue's address, by the owner).
     pub from: String,
     /// Why it does not open: `gone`, `folder`, `big` or `refused`. None where it does, or where
@@ -455,6 +456,10 @@ pub struct Shown {
     /// The line it stood in, without its links' addresses (cut).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub said: String,
+    /// A link or the session's own calls show that there was such a file: a name alone may be of one that is
+    /// still to be made. Never sent.
+    #[serde(skip)]
+    pub had: bool,
 }
 
 /// Something the owner said to a session.
@@ -918,6 +923,7 @@ mod tests {
                 wont: Some("gone".into()),
                 unchecked: true,
                 said: "see the cart".into(),
+                had: false,
             }],
             asks: Some(AskingMessage {
                 text: "ok?".into(),

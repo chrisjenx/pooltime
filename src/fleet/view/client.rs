@@ -1021,6 +1021,33 @@ impl Client {
         self.write(reqwest::Method::GET, &path, None).await
     }
 
+    /// The server's copy of picture `at` (from 1) of question `n` of list `id`; one it has no copy of, from
+    /// the session's machine. Only with [`server_capability::QUESTION_PICTURES`].
+    ///
+    /// [`server_capability::QUESTION_PICTURES`]: crate::fleet::proto::server_capability::QUESTION_PICTURES
+    pub async fn question_picture(
+        &self,
+        id: &str,
+        n: u64,
+        at: usize,
+    ) -> anyhow::Result<bytes::Bytes> {
+        let path = format!(
+            "/lists/{}/questions/Q{n}/pictures/{at}",
+            crate::cli::client::seg(id)
+        );
+        retry_rate_limited(|| async {
+            let resp = self
+                .request(reqwest::Method::GET, &path)
+                .timeout(COMMAND_TIMEOUT)
+                .send()
+                .await
+                .context("reach the fleet server")?;
+            let resp = Self::check(resp).await?;
+            resp.bytes().await.context("read the picture")
+        })
+        .await
+    }
+
     /// `POST /lists/take-over`: what taking over the files in `body` does, or do it.
     pub async fn take_over(&self, body: Value) -> anyhow::Result<Value> {
         self.write(reqwest::Method::POST, "/lists/take-over", Some(body))

@@ -84,11 +84,6 @@ impl ServeOpts {
         self
     }
 
-    pub fn with_handoff_grace(mut self, d: Duration) -> Self {
-        self.handoff_grace = d;
-        self
-    }
-
     pub fn with_force(mut self, f: impl Future<Output = ()> + Send + 'static) -> Self {
         self.force = Box::pin(f);
         self

@@ -165,12 +165,12 @@ pool's host).
   while it listened keep its URL, and if another program takes the port meanwhile, they send it
   their pool key: give one of the agents another `port`.
 - **The agent is now on the inference path.** Before it restarts for an update, it lets the
-  answers it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
+  answers and tool calls it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
   new requests wait in the relay meanwhile. While it restarts (a few seconds)
   Claude Code's requests fail to connect and Claude Code retries them. `pooltime agent service
   uninstall` points the profiles on the relay back at the pool's own URL, and so does an agent
   about to restart onto an older pooltime (a fleet pinned to an older version), which may not
-  know the relay: such machines need the pool's own port reachable again. Sessions already
+  know the relay (the sessions' tools go back to the fleet server's URL with them): such machines need the pool's own port reachable again. Sessions already
   running on the relay keep its URL, so their requests fail once the downgraded agent no longer
   serves it, until they restart.
 - **Across versions.** The inference route and its headers are outside the fleet's protocol
@@ -220,8 +220,8 @@ this path; tokens do.
   doesn't; a laptop that changes networks is noticed by its own address. What is under way stays where
   it is. A request on a connection that breaks fails as it always did, and Claude Code tries it again.
 - **What takes it.** Inference, the agent's reports and commands, moves and other file copies, shells,
-  opened sessions, tunnels, and `pooltime view`. Not the phone app, nor brokered MCP servers (Claude Code
-  opens the server's URL itself), nor a machine handing over a sign-in or the Bitwarden login.
+  opened sessions, tunnels, the sessions' [tool connections](#tool-connections-through-the-agent), and
+  `pooltime view`. Not the phone app, nor a machine handing over a sign-in or the Bitwarden login.
 - **Seeing it.** `pooltime agent doctor` says which way is used. The agent's log has a line for each
   change, and names the address dialed when a connection fails.
 
@@ -273,7 +273,7 @@ unexpired machine code opens that URL; fetching does not use it up, and anything
 that when its machine has joined already under that name).
 [Fleet rollout](fleet-rollout.md#one-command) lists what the script does. From a laptop with an
 `--admin` view, `pooltime fleet onboard [user@]host` asks the server for such a code
-(`POST /fleet/v1/machines/join-code`, admins only, at most 10 per admin per 10 minutes, logged
+(`POST /fleet/v1/machines/join-code`, admins only, logged
 without the code) and runs the same script over SSH. `pooltime server promote NAME` makes an
 existing view an admin.
 
@@ -3549,6 +3549,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/setup/approve` `{shown, levels}` | your yes to the page it proposes: `shown` is `setup.page` as the list has it, and anything else is refused (409). `levels` are those you changed on it: `{area, level, does}`, with what that level lets it do as you were shown it |
 | `POST /fleet/v1/lists/{id}/setup/wrong` `{text, send_id}` | what is wrong with the page: it proposes another |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about, missing}` | something you say to it, `about` a request (`R12`) or not, and with `missing` what is missing of one that is finished but for you: a no to it as it is. `read_at` on a message says when the assistant was given it; the same `send_id` with the same text again is the same message, so make it random |
+| `GET /fleet/v1/lists/{id}/questions/{Q7}/pictures/{1}` | a picture of a question of the assistant's, by its place among them. The server copies them when `list_ask` asks the question, each as its session's machine may hand it out, so they stay when the file, the session or the machine is gone. A copy goes with its question. 8 MB each, 40 MB a question and 500 MB in all, for which questions that are over make room; `list_ask` names the pictures that can't be read or copied. One without a copy is read from its machine. Only your own views: a machine's token is refused |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it (`taken_at`); after that it is refused with the code `read` |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/close` `{shown}` | it is fine: your own step passes, and where nothing else is left it is closed, with its parts. `shown` is the request's `stands.press` as the list has it; anything else is refused (409) |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/reopen` `{}` | takes that back (`R12` is the first of the press's `items`), with what you pressed on it before that the assistant doesn't know yet, until the assistant was told, which is a minute later at the earliest; then it is refused (400) with the code `read` |
@@ -3748,6 +3749,9 @@ project, each question it only wrote in its text, and each *Needs you*. You answ
   pictures and files the two name. A long message shows its start and opens with `Enter` on *Show all of it*. The session's machine picks it from
   all that was said since your last word: notes and reports on the work are left out, and where no message belongs to the question, none is there.
   Of a message written right before the dialog, Claude Code often keeps only a summary, without its links. Then that stands there, and says so.
+  Where no linked picture is left and the question is about a look, those that the session drew or looked at since your last word are there (12 at
+  most, nothing it downloaded or made by the dozen), and it says first that they are a guess. A picture that the question or its message names
+  and that is gone stays listed, if it was linked or the session had drawn it, and opening it says that it is not here.
 - A permission prompt has the rules of [Allow and Deny from a view](#allow-and-deny-from-a-view): `↓` leads to *Allow once* only after all of the call was in view,
   no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
@@ -4102,13 +4106,17 @@ What was told is kept as ids and times in `fleet.db`, without words, and goes wi
 ### What is kept, and for how long
 
 **What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as
-they are recognised), the requests it became, questions with your answers, proposals, levels, rules and decisions, and who changed what when. Each message says where it came from;
+they are recognised), the requests it became, questions with your answers and copies of their pictures, proposals, levels, rules and decisions, and who changed what when. Each message says where it came from;
 only the server sets `pressed`, for what came with a view's token. It lies in `fleet.db` (mode 0600) on the
 fleet server, and in no log or notification.
 
 **For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
 message that no request came from 30 days after it was sorted. A decision, an answered proposal and a rule that ended go after `keep_days` too, but not before 30 days; what you never want proposed again stays, and so does a no as long as it holds. What is deleted is overwritten in the
-file; a backup or snapshot of the server's disk still has it.
+file; a backup or snapshot of the server's disk still has it. A question's pictures are copied when it is asked (8 MB
+each, 40 MB a question, and only pictures; none of a session, or lying in the folder of a session that the server knows, of a
+profile whose text must not be kept) and go with the question.
+All copies take at most 500 MB, in the same `fleet.db`: for a new one, those of questions that have been over the
+longest go first.
 
 **Losing a machine** loses nothing of a list. The fleet server's own disk is the one place it lies, so back
 up `~/.pooltime/fleet/fleet.db` if you would miss it (`sqlite3 … ".backup FILE"` copies it while the server
@@ -5775,16 +5783,42 @@ and, for each, writes an entry into that profile's `.claude.json`:
 ```json
 "linear": {
   "type": "http",
-  "url": "https://fleet.example.com/fleet/v1/mcp/claude-personal/linear",
+  "url": "http://127.0.0.1:3466/fleet/v1/mcp/claude-personal/linear",
   "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '<home>/.pooltime/fleet'"
 }
 ```
 
 Claude Code runs the `headersHelper` on each connection and sends the `Authorization` header it
-prints: the machine's own fleet token, which never lands in `.claude.json`. (The helper answers
-only for its own fleet server's proxy URL, from `CLAUDE_CODE_MCP_SERVER_URL`, and never on a
-terminal.) An `Authorization` header from a helper also keeps Claude Code from starting its own
+prints: a key that only this machine's agent takes, which never lands in `.claude.json`. (The helper
+answers only for the agent's own address and its own fleet server's, from `CLAUDE_CODE_MCP_SERVER_URL`,
+and never on a terminal.) An `Authorization` header from a helper also keeps Claude Code from starting its own
 OAuth for the server.
+
+<a id="tool-connections-through-the-agent"></a>
+**Through the agent.** The address in these entries, and in those of the fleet's own tools and the
+pool's, is the agent's relay on `127.0.0.1` (the one that carries [inference](#inference-over-the-fleet-servers-tls)). It
+sends each request on to the fleet server with the machine's token, by the direct path where there is
+one.
+
+- **A refused or lost connection comes back.** Claude Code opens all of a session's tools in its first
+  second and gives one up for the rest of the session after a single 429, or after about six seconds of
+  errors. The agent waits instead: it tries a request again for up to 12 seconds when nothing answers,
+  a proxy answers 429 (after its `Retry-After`) or a proxy has lost the server (502, 503, 504), and then
+  says 503, which Claude Code tries again. That covers a server away for about a minute. A tool call is sent again only when it can't have run: no connection was made, or the answer was a 429.
+- **The key** is a new random one each time the agent starts listening, kept in
+  `~/.pooltime/fleet/mcp-relay.key` (readable by you only). The agent also takes tool requests only from
+  programs of its own user, which it asks the kernel, so another user of the machine who got hold of the
+  key can't use it. A program of yours that passes other users' connections on (a local proxy, an SSH
+  port forward to the relay's port) would let them in.
+- **Other users of the machine:** while the agent is away, one of them can take its port. Sessions then
+  send that program their tool calls, and it can answer them with anything; the session can't tell. The
+  same is true of inference through the relay, conversations and pool key included, and the pool key
+  stays good afterwards.
+- **When the relay is off** (`[inference] relay = false`) or its port is taken, the entries name the
+  fleet server itself and the helper prints the machine's token, as before.
+- A session keeps the address it started with until it restarts. One that can only read (an assistant
+  being set up) keeps it through restarts too: after `relay` or `port` changed, or a downgrade, it has
+  the fleet's tools again once it is switched to read-only anew.
 
 - **Giving a name back** (signed out on the server, `use off`, `--skip`, a revoked token,
   `pooltime agent service uninstall`): with config sync through the fleet server on, the name
@@ -6103,7 +6137,7 @@ entry pointing there, with the same `headersHelper` as brokered servers:
 ```json
 "pooltime": {
   "type": "http",
-  "url": "https://fleet.example.com/fleet/v1/pool-mcp",
+  "url": "http://127.0.0.1:3466/fleet/v1/pool-mcp",
   "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '<home>/.pooltime/fleet'"
 }
 ```
@@ -6376,9 +6410,8 @@ took the line but didn't confirm it, the line may have been written: the machine
 message id as delivered, the server answers 504, and like any timeout it is never retried. An
 unknown sender gets one retry, 3 seconds after the agent sends a fresh report.
 
-A machine may send 30 messages in a burst, then 2 a second (429 with `Retry-After`). The server
-waits up to 75 seconds for the target machine's answer; a timeout says the message may still
-arrive, so don't resend.
+The server waits up to 75 seconds for the target machine's answer; a timeout says the message may
+still arrive, so don't resend.
 
 **Notices.** A message that isn't delivered in the end always gets the sender a short automatic
 notice, from the stand-in it wrote to. It names the target session and its machine and says why.
@@ -7232,7 +7265,9 @@ the server (agents and view recover); stop the worker's agent (after 15 s its se
   isn't there counts under its folder's name, so a session in a subfolder of a repo shows as a
   project of its own.
 - **Brokered MCP needs the server.** While the fleet server is down, MCP servers brokered through
-  it are down on the machines that use them, and so is relayed inference. Inside the pool's
+  it are down on the machines that use them, and so is relayed inference. A session started more than
+  about a minute before the server is back stays without those tools until it restarts
+  (`pooltime fleet respawn SESSION`). Inside the pool's
   daemon the server hands off with the pool; a standalone one is down while it restarts.
 - **One active server.** There is no high availability. To move the server, stop it and start it
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
