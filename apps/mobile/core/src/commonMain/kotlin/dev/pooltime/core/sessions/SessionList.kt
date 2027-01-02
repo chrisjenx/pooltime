@@ -49,8 +49,8 @@ fun asks(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
 
 /**
- * Whether [now] asks something that [then], the same session before, did not: told apart as
- * notifications tell one question from the next.
+ * Whether [now] asks something that [then], the same session before, did not: another dialog, or
+ * another text where the ids can't tell (one is missing, or only one is pooltime's own).
  */
 fun asksAnew(now: FleetSession, then: FleetSession?): Boolean = when {
     !asks(now) -> false
