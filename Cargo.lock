@@ -3037,7 +3037,6 @@ dependencies = [
  "russh",
  "rustix",
  "rustls",
- "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
  "serde_json",

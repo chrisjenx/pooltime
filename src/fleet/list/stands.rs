@@ -24,12 +24,6 @@ pub enum Place {
 }
 
 impl Place {
-    /// Whether it is counted as in work.
-    pub fn in_work(&self) -> bool {
-        use Place::*;
-        matches!(self, Still | Stage(_) | InWork | Closing)
-    }
-
     /// How a view gets it. One that doesn't know a name goes by the request's `stage`.
     fn id(&self) -> &'static str {
         match self {

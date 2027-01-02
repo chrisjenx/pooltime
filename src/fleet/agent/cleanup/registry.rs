@@ -14,17 +14,6 @@ use super::live::Snapshot;
 use super::log::{Action, Decision};
 use crate::fleet::agent::config::CleanupMode;
 
-/// Every cleaner id, in the order a pass runs them (for `off` / `report_only` in `agent.toml`).
-pub const IDS: [&str; 7] = [
-    "worktrees",
-    "build-output",
-    "caches",
-    "session-folders",
-    super::temp::ID,
-    super::conversations::ID,
-    super::processes::ID,
-];
-
 /// How short of disk the machine is; only `Normal` until disk tiers land.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tier {

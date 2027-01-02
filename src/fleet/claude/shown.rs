@@ -302,6 +302,31 @@ fn sent(input: &Value, cwd: &str) -> Vec<Look> {
     out
 }
 
+/// The pictures that the tool call `c`, made in `cwd`, draws (`made`), gives the owner (`sent`) or looks at
+/// (`seen`). One that it downloads is none of these.
+pub(super) fn pictures(c: &Value, cwd: &str) -> Vec<(Look, &'static str)> {
+    let input = c.get("input").unwrap_or(&Value::Null);
+    let (mut found, from) = match c.get("name").and_then(Value::as_str).unwrap_or_default() {
+        n if WRITERS.contains(&n) => (written(input, cwd), "made"),
+        n if SENDERS.contains(&n) => (sent(input, cwd), "sent"),
+        "Read" => (written(input, cwd), "seen"),
+        "Bash" => {
+            let command = input.get("command").and_then(Value::as_str);
+            let command = command.filter(|c| c.len() <= MAX_COMMAND);
+            let command = command.unwrap_or_default();
+            let fetched = commands(command).into_iter();
+            let fetched = fetched.filter(|w| matches!(w[0].as_str(), "curl" | "wget"));
+            let fetched: Vec<String> = fetched.flatten().collect();
+            let mut files = ran(command, cwd).0;
+            files.retain(|l| !fetched.iter().any(|w| is_file(w) && l.target.ends_with(w)));
+            (files, "made")
+        }
+        _ => return Vec::new(),
+    };
+    found.retain(|l| looks::is_picture(&l.target));
+    found.into_iter().map(|l| (l, from)).collect()
+}
+
 /// The files to look at that the shell `command` writes, as far as it says so (`> a.png`,
 /// `-o a.png`, `--screenshot=a.png`, the last name of a `cp` or `mv`), and the issues and pull
 /// requests of the folder's own repository it names to `gh`.

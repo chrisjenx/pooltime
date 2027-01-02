@@ -1934,7 +1934,12 @@ impl App {
             return Action::None;
         };
         let own = read.whole.about.assistant.as_deref();
-        let one = |p: &crate::fleet::list::Picture| {
+        let capabilities = &self.snap.server_capabilities;
+        let copies = capabilities
+            .iter()
+            .any(|c| c == crate::fleet::proto::server_capability::QUESTION_PICTURES);
+        let list = self.lists.page.as_ref().map(|p| p.list.clone());
+        let one = |(at, p): (usize, &crate::fleet::list::Picture)| {
             let s = p
                 .session
                 .as_deref()
@@ -1944,9 +1949,10 @@ impl App {
                 from: s.map(|s| (s.machine.clone(), s.info.session_id.clone())),
                 path: p.path.clone(),
                 caption: p.caption.clone(),
+                copy: list.clone().filter(|_| copies).map(|l| (l, n, at + 1)),
             }
         };
-        let all: Vec<_> = q.pictures.iter().map(one).collect();
+        let all: Vec<_> = q.pictures.iter().enumerate().map(one).collect();
         let show = pictures::Show {
             title: q.text.clone(),
             text: q.detail.clone(),
@@ -1954,7 +1960,8 @@ impl App {
             files: Vec::new(),
             message: String::new(),
         };
-        if show.pictures.iter().all(|p| p.from.is_none()) {
+        let nowhere = |p: &pictures::Picture| p.from.is_none() && p.copy.is_none();
+        if show.pictures.iter().all(nowhere) {
             self.page()
                 .note("the session that has the pictures is gone", now);
             return Action::None;

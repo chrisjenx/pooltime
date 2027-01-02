@@ -5,13 +5,12 @@
 //! lists it ([`settle`]).
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
-use anyhow::Context;
 use rusqlite::{params, Connection};
+
+use super::db::open_private;
 
 use crate::fleet::proto::FleetSession;
 
@@ -25,18 +24,7 @@ pub struct PinOrderStore {
 
 impl PinOrderStore {
     pub fn open(db: &Path) -> anyhow::Result<PinOrderStore> {
-        if let Some(parent) = db.parent() {
-            crate::fsutil::create_private_dir(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(db)
-            .with_context(|| format!("create {}", db.display()))?;
-        let conn = Connection::open(db).with_context(|| format!("open {}", db.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = open_private(db)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS pin_order (
                  place INTEGER PRIMARY KEY,

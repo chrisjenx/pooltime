@@ -39,15 +39,6 @@ use time::OffsetDateTime;
 use super::Store;
 use crate::accounts::TokenUsage;
 
-/// Request/stream outcomes (spec §6).
-pub const OUTCOMES: [&str; 6] = [
-    "completed",
-    "client_cancelled",
-    "upstream_truncated",
-    "idle_timeout",
-    "reset",
-    "error",
-];
 /// Attempt outcome for an attempt that handed the request to the next account.
 pub const FAILOVER: &str = "failover";
 /// Outcomes that are not errors (the `errors_only` filter and the error rate exclude them).
