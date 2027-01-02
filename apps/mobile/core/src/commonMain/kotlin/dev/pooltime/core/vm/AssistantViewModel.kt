@@ -43,6 +43,7 @@ import dev.pooltime.core.needs.itemOf
 import dev.pooltime.core.needs.needOf
 import dev.pooltime.core.needs.opens
 import dev.pooltime.core.needs.readNeed
+import dev.pooltime.core.needs.to
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.notify.waitsFor
 import dev.pooltime.core.board.Asker
@@ -200,8 +201,7 @@ class AssistantViewModel(
         return a.others.mapNotNull { s -> needOf(s)?.takeIf { opens(snap, s, it) }?.let { s to it } }
     }
 
-    private fun given(s: FleetSession, need: Need): NeedAnswer? =
-        needs.state.value.firstOrNull { it.session == s.sessionId && it.need == need && it.since == s.alertsWith?.since }
+    private fun given(s: FleetSession, need: Need): NeedAnswer? = needs.state.value.to(s, need)
 
     private fun item(a: Assistant, s: FleetSession, need: Need): BoardItem? {
         if (need == Need.Prompt) {

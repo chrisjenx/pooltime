@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.os.Looper
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -27,10 +28,12 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.ThemeMode
+import dev.pooltime.ui.screens.HELD_ANSWER
 import dev.pooltime.ui.screens.NEED_DIALOG
 import dev.pooltime.ui.screens.assistantRowTag
 import dev.pooltime.ui.screens.board.ASSISTANT_PAGE
 import dev.pooltime.ui.screens.board.WROTE
+import dev.pooltime.ui.screens.prompt.PROMPT_ALLOW
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
@@ -110,7 +113,7 @@ class NeedsPageTest {
 
     private val caps = listOf(Capability.PEEK_WROTE, Capability.REPLY_ONCE, Capability.REPLY_AFTER, Capability.REPLY_AS_SHOWN, Capability.SHOWN_ANSWERS)
 
-    private fun show(capabilities: List<String> = caps): FakeServer {
+    private fun show(capabilities: List<String> = caps, sessions: List<FleetSession> = this.sessions, prepare: FakeServer.() -> Unit = {}): FakeServer {
         val snapshot = Snapshot(machines = listOf(MachineInfo(name = "mini-1", online = true, capabilities = capabilities)), sessions = sessions, serverCapabilities = capabilities + ServerCapability.LISTS)
         val server = FakeServer(snapshot, emptyMap()).apply {
             lists["shop"] = Json.parseToJsonElement("""{"id":"shop","profile":"claude","project":"example/shop","rev":1,"now":$now,"about":{"title":"shop","assistant":"shop-1","running":"on"},"questions":{},"requests":{},"messages":{}}""").jsonObject
@@ -120,6 +123,7 @@ class NeedsPageTest {
             peeks["mail"] = """{"last":{"id":"m2","text":"The card is on your phone now, on the shop’s start page. I made the price larger and moved it above the button.","shown":[{"label":"Card","target":"$folder/b.png"}]}}"""
             peeks["coupons"] = "{}"
             peeks["layout"] = """{"question":{"tool_use_id":"d1","questions":[{"question":"Which layout do you want for the checkout?","header":"Layout","options":[{"label":"One page","description":"All at once"},{"label":"Two steps","description":"Address first"}]}]},"belongs":[{"said":"Both are drawn."}]}"""
+            prepare()
         }
         koin = koinApplication { modules(server.modules(ThemeMode.Light)) }
         rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin!!) { PooltimeApp() } } }
@@ -215,6 +219,69 @@ class NeedsPageTest {
         until { server.replies.isNotEmpty() }
         val sent = server.replies.single()
         assertTrue(sent, sent.startsWith("/sessions/layout/reply ") && "\"dialog\":\"d1\"" in sent && "\"shown\"" in sent)
+    }
+
+    @Test
+    fun aDialogWithPreviewsSaysWhyItIsAnsweredInTheSession() {
+        val server = show(prepare = {
+            peeks["layout"] = """{"question":{"tool_use_id":"d1","questions":[{"question":"Which layout do you want for the checkout?","header":"Layout","options":[{"label":"One page","preview":"[one]"},{"label":"Two steps","preview":"[two]"}]}]}}"""
+        })
+        open("1 more session waits", "checkout asks")
+        open("checkout asks", "previews that only the session can show")
+        rule.onNodeWithText("Open checkout").assertIsDisplayed()
+        rule.onNodeWithTag(NEED_DIALOG).assertDoesNotExist()
+        shot("shut")
+        assertTrue(server.replies.isEmpty())
+    }
+
+    @Test
+    fun aPermissionPromptIsAnsweredThere() {
+        val build = session("build", "release build").copy(
+            state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash",
+            promptHooks = listOf("p1"), alertsWith = waits(2 * minute),
+        )
+        val server = show(caps + Capability.PROMPT_ANSWERS, listOf(sessions.first(), build), prepare = {
+            prompts["build"] = """{"id":"p1","digest":"d-p1","tool":"Bash","input":[{"name":"command","type":"string","text":"./release.sh --dry-run","length":22,"lines":1}],"cwd":"$folder","asked_at":${now - 2 * minute},"allowable":true}"""
+        })
+        open("release build asks", "Deny")
+        until { runCatching { rule.onNodeWithText("Deny").assertIsEnabled() }.isSuccess }
+        shot("prompt")
+        // As on the session's own screen: a tap allows nothing, and Deny is a tap.
+        rule.onNodeWithTag(PROMPT_ALLOW).performClick()
+        rule.waitForIdle()
+        assertTrue(server.sent.none { "/prompt " in it })
+        Thread.sleep(550)
+        rule.onNodeWithText("Deny").performClick()
+        until { server.sent.any { it.startsWith("/sessions/build/prompt ") && "\"decision\":\"deny\"" in it } }
+    }
+
+    @Test
+    fun aHeldAnswerCanBeTakenBackOnTheList() {
+        val server = show()
+        open("coupons asks", "Yes, do it like this")
+        tap("Yes, do it like this")
+        repeat(3) {
+            if (rule.onAllNodesWithTag(assistantRowTag("shop")).fetchSemanticsNodes().isEmpty()) {
+                rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+                rule.waitForIdle()
+            }
+        }
+        until { rule.onAllNodesWithTag(HELD_ANSWER).fetchSemanticsNodes().isNotEmpty() }
+        shown("goes to its session")
+        // The held one is counted no longer.
+        shown("Answer 3 questions")
+        shot("held")
+        rule.onNodeWithText("Undo").performClick()
+        holdPasses()
+        rule.waitForIdle()
+        assertTrue(server.replies.isEmpty())
+    }
+
+    @Test
+    fun anOfflineMachineSaysWhy() {
+        show(sessions = sessions.map { if (it.sessionId == "cards") it.copy(offlineSince = now - minute) else it })
+        open("cart cards asks", "mini-1 is offline")
+        shot("offline")
     }
 
     @Test

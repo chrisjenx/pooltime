@@ -91,7 +91,7 @@ val coreModule: Module = module {
     // The assistants' lists, and what their owner answers on them: on the main thread, as the drafts.
     single { dev.pooltime.core.lists.Lists(get<SessionsRepository>().state, CoroutineScope(SupervisorJob() + Dispatchers.Main), files = get()) { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.lists.ListAnswers(get<SessionsRepository>().state, get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
-    single { dev.pooltime.core.lists.Assistants(get(), get(), get<SessionsRepository>().state, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
+    single { dev.pooltime.core.lists.Assistants(get(), get(), get<SessionsRepository>().state, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), get<dev.pooltime.core.needs.NeedAnswers>().state) }
     single { dev.pooltime.core.needs.NeedAnswers(get<SessionsRepository>().state, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.lists.Turns(get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.lists.SetUps(get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }

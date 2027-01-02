@@ -323,8 +323,9 @@ internal fun QuestionBody(
             if (item.stand == Stand.Asks && q?.prepared == false) {
                 Text(standLine(item.copy(answer = null), ui.name, 0).orEmpty(), style = MaterialTheme.typography.labelLarge, color = LocalStatusColors.current.needsInput)
             }
-            // A prompt's is a session's name, not markdown.
-            if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
+            // A prompt's is a session's name, not markdown. A dialog's card asks it itself.
+            if (item.need?.read?.call != null) Unit
+            else if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
             else QuestionText(item.asked, links, Modifier.onGloballyPositioned(reading::placed), style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 23.sp, letterSpacing = 0.2.sp, color = MaterialTheme.colorScheme.onSurface))
             if (q == null) return@Column
             hiddenLine(q)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }

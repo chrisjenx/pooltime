@@ -8,6 +8,7 @@ package dev.pooltime.core.needs
  */
 
 import dev.pooltime.core.markdown.withoutMarks
+import dev.pooltime.core.notify.waitsFor
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Peek
@@ -111,7 +112,7 @@ private fun pictures(shown: List<ShownFile>) = shown
     .filter { (it.target.startsWith('/') || it.target.startsWith("~/")) && PICTURE.containsMatchIn(it.target) }
     .map { NeedPicture(it.target, it.label) }
 
-private const val ONLY_THERE = "You can answer only in the session:"
+private const val ONLY_THERE = "It can’t be answered here:"
 
 /** So much of what a session wrote shows before "Show all". */
 const val END = 300
@@ -139,7 +140,7 @@ fun readNeed(s: FleetSession, need: Need, peek: Peek): NeedRead {
         Need.Text -> {
             val w = peek.wrote
             NeedRead(
-                need, w?.asks?.let(::withoutMarks) ?: "Waits for your answer", w?.rest ?: said, w?.choices.orEmpty(), pictures(peek.last?.shown.orEmpty()),
+                need, w?.asks?.let(::withoutMarks) ?: waitsFor(s), w?.rest ?: said, w?.choices.orEmpty(), pictures(peek.last?.shown.orEmpty()),
                 last = last?.id.takeIf { peek.question == null }, line = w?.line, about = w?.asks,
             ).let {
                 if (w != null && it.last != null) it

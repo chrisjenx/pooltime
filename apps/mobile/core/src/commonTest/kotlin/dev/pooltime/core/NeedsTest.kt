@@ -94,7 +94,7 @@ class NeedsTest {
     @Test
     fun withoutALastMessageNothingTakesAnAnswer() {
         val r = readNeed(s, needOf(s)!!, Peek(wrote = PeekWrote("Which card?", null, emptyList(), "x")))
-        assertTrue(r.shut!!.contains("only in the session"))
+        assertTrue(r.shut!!.contains("can’t be answered here"))
         assertTrue(r.options.isEmpty())
     }
 

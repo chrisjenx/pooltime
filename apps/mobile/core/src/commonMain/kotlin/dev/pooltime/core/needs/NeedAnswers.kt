@@ -45,6 +45,9 @@ fun keyOf(s: FleetSession, need: Need, last: String?): String = "@${s.sessionId}
     Need.Prompt -> "prompt"
 }
 
+/** The answer given here to the wait [need] of [s] as it stands now. */
+fun List<NeedAnswer>.to(s: FleetSession, need: Need): NeedAnswer? = firstOrNull { it.session == s.sessionId && it.need == need && it.since == s.alertsWith?.since }
+
 /** An answer to what a session waits with, and all that it is held against. */
 @Serializable
 data class NeedAnswer(
