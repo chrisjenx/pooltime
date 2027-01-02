@@ -25,6 +25,9 @@ pub(super) const NONE: u32 = (1 << 24) - 1;
 static LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^!?\[([^\]\n]{1,500})\]\(<?([^)\n]*?)>?\)").expect("it is tested")
 });
+/// A link's title: all of it, at the end. A name may have a quote of its own.
+static TITLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\s("[^"]*"|'[^']*')\s*$"#).expect("it is tested"));
 static ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)([-*•+]|\d{1,3}[.)])\s+(.*)$").expect("it is tested"));
 
@@ -175,12 +178,8 @@ fn marked(line: &str, strong: bool, files: &mut Files, out: &mut Text) {
             // The name stands for the address, and is no path of its own: it opens the file
             // there, if that is one.
             // Not where the address was cut at a bracket of its own, or goes on to a title.
-            let file = to.split(" \"").next().unwrap_or_default();
-            let file = file
-                .split(" '")
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches('>');
+            let titled = TITLE.find(to).map_or(to.len(), |t| t.start());
+            let file = to[..titled].trim_end().trim_end_matches('>');
             let cut = file.matches('(').count() != file.matches(')').count();
             let link = files.address(file).filter(|_| !web && !cut).unwrap_or(NONE);
             out[from..].iter_mut().for_each(|c| c.2 = Some(link));
