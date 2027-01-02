@@ -1095,56 +1095,86 @@ fn hold_entries() -> std::sync::MutexGuard<'static, ()> {
 /// server and the loopback relay, either way), and its records of them, without asking the
 /// server: the relay stopped or started listening, or an older agent takes over.
 pub fn repoint(place: &Place, from: &str, to: &str) -> Result<()> {
-    fn walk(v: &mut Value, from: &str, to: &str) -> bool {
-        let mut changed = false;
-        if is_broker_entry(v) || is_pool_entry(v) || is_fleet_entry(v) {
-            if let Some(Value::String(u)) = v.get_mut("url") {
-                if let Some(rest) = u.strip_prefix(from).filter(|r| r.starts_with('/')) {
-                    *u = format!("{to}{rest}");
-                    changed = true;
+    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+    // `v` at `to`, when it is an entry at `from`.
+    let moved = |v: &Value| {
+        let rest = v.get("url")?.as_str()?.strip_prefix(from)?;
+        let mut v = v.clone();
+        v["url"] = json!(rest.starts_with('/').then(|| format!("{to}{rest}"))?);
+        Some(v)
+    };
+    let _held = hold_entries();
+    let mut record = load(place.state_dir, place.profile);
+    let files = [
+        pool_file(place.state_dir, place.profile),
+        fleet_file(place.state_dir, place.profile),
+    ];
+    let mut single = files.map(|f| (load_state(&f), f));
+    // Only what is still as the agent wrote it, by name and scope: an entry changed since is the
+    // owner's.
+    let change = |servers: Option<&mut Value>, name: &str, written: &Value| -> bool {
+        let Some(cur) = servers.and_then(|s| s.get_mut(name)) else {
+            return false;
+        };
+        match moved(written).filter(|_| *cur == *written) {
+            Some(new) => {
+                *cur = new;
+                true
+            }
+            None => false,
+        }
+    };
+    if place.claude_json.exists() {
+        let mut keys = vec![SERVERS_KEY];
+        // Big: read only when something was written there.
+        if !record.projects.is_empty() {
+            keys.push(PROJECTS_KEY);
+        }
+        let out = crate::claude_code::patch_json_keys(place.claude_json, 0o600, &keys, |top| {
+            let mut changed = false;
+            for (n, w) in &record.written {
+                changed |= change(top.get_mut(SERVERS_KEY), n, w);
+            }
+            let names = [crate::claude_code::mcp::MCP_SERVER_NAME, FLEET_MCP_NAME];
+            for ((state, _), n) in single.iter().zip(names) {
+                if let Some(w) = &state.written {
+                    changed |= change(top.get_mut(SERVERS_KEY), n, w);
                 }
             }
-        }
-        match v {
-            Value::Object(m) => m.values_mut().for_each(|v| changed |= walk(v, from, to)),
-            Value::Array(a) => a.iter_mut().for_each(|v| changed |= walk(v, from, to)),
-            _ => {}
-        }
-        changed
-    }
-    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
-    let _held = hold_entries();
-    if place.claude_json.exists() {
-        let keys = [SERVERS_KEY, PROJECTS_KEY];
-        crate::claude_code::patch_json_keys(place.claude_json, 0o600, &keys, |top| {
-            let mut changed = false;
-            if let Some(s) = top.get_mut(SERVERS_KEY) {
-                changed |= walk(s, from, to);
-            }
-            for p in top
-                .get_mut(PROJECTS_KEY)
-                .and_then(Value::as_object_mut)
-                .into_iter()
-                .flat_map(|p| p.values_mut())
-            {
-                if let Some(s) = p.get_mut(SERVERS_KEY) {
-                    changed |= walk(s, from, to);
+            for (path, scope) in &record.projects {
+                for (n, w) in &scope.written {
+                    let servers = top
+                        .get_mut(PROJECTS_KEY)
+                        .and_then(|p| p.get_mut(path))
+                        .and_then(|p| p.get_mut(SERVERS_KEY));
+                    changed |= change(servers, n, w);
                 }
             }
             changed
         })?;
+        // The records say what is in the file: left alone, the next pass finds its entries.
+        anyhow::ensure!(
+            !matches!(out, WriteOutcome::GaveUp),
+            "{} kept changing; left for the next pass",
+            place.claude_json.display()
+        );
     }
-    for file in [
-        written_file(place.state_dir, place.profile),
-        pool_file(place.state_dir, place.profile),
-        fleet_file(place.state_dir, place.profile),
-    ] {
-        let Ok(bytes) = std::fs::read(&file) else {
-            continue;
-        };
-        let mut v: Value = serde_json::from_slice(&bytes)?;
-        if walk(&mut v, from, to) {
-            atomic_write(&file, &serde_json::to_vec_pretty(&v)?, 0o600)?;
+    let scopes = record.projects.values_mut().map(|s| &mut s.written);
+    for w in scopes
+        .chain([&mut record.written])
+        .flat_map(|m| m.values_mut())
+    {
+        if let Some(new) = moved(w) {
+            *w = new;
+        }
+    }
+    if record != Written::default() {
+        save(place.state_dir, place.profile, &record)?;
+    }
+    for (state, file) in &mut single {
+        if let Some(new) = state.written.as_ref().and_then(moved) {
+            state.written = Some(new);
+            save_state(place.state_dir, file, state)?;
         }
     }
     Ok(())
@@ -2117,6 +2147,21 @@ mod tests {
         assert_eq!(read(), v);
         pass(RELAY);
         assert_eq!(read(), at_relay);
+        // A file that can't be written leaves the records as they were: the agent's entries are
+        // still its own once it can.
+        let good = std::fs::read(&cj).unwrap();
+        std::fs::write(&cj, "{half").unwrap();
+        assert!(repoint(&place, RELAY, server).is_err());
+        std::fs::write(&cj, good).unwrap();
+        pass(server);
+        // An entry the owner gave a helper of their own is theirs, at whatever address.
+        let mut v = read();
+        v["mcpServers"]["linear"]["headersHelper"] = json!("mine");
+        std::fs::write(&cj, v.to_string()).unwrap();
+        repoint(&place, server, RELAY).unwrap();
+        let after = read();
+        assert_eq!(after["mcpServers"]["linear"], v["mcpServers"]["linear"]);
+        assert!(at(&after, FLEET_MCP_NAME).starts_with(RELAY));
     }
 
     #[test]
