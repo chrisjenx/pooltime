@@ -105,6 +105,8 @@ class NeedAnswers(
     private val drafts: DraftStore,
     private val scope: CoroutineScope,
     private val clock: () -> Long = ::nowMs,
+    /** The session has this one: what was typed for it is done with, page or no page. */
+    private val arrived: (NeedAnswer) -> Unit = {},
     private val api: suspend () -> FleetApi?,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -317,6 +319,7 @@ class NeedAnswers(
             }
             now = now.copy(step = GivenStep.There, there = clock(), why = null)
             update(now) { now }
+            arrived(now)
             expire(now)
             return true
         } catch (e: CancellationException) {

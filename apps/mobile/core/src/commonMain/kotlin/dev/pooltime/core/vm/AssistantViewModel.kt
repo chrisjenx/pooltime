@@ -296,10 +296,9 @@ class AssistantViewModel(
         }
     }
 
-    /** What is over of the answers given to sessions, and their words that arrived. */
+    /** What is over of the answers given to sessions. */
     private fun settle() {
         val snap = fleet.value.snapshot ?: return
-        for (a in needs.state.value) if (a.step == GivenStep.There && a.words != null) answers.type(a.list, a.item, "")
         fun stands(a: NeedAnswer) = snap.sessions.firstOrNull { it.sessionId == a.session }?.let { s -> s.alertsWith?.waits == true && s.alertsWith.since == a.since && needOf(s) == a.need } == true
         // One that was refused and is asked no longer has no question to stand under: it is said here, once.
         needs.state.value.filter { it.step == GivenStep.Failed && !stands(it) }.forEach(::lost)

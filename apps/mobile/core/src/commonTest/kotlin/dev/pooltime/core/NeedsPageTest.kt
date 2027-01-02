@@ -91,8 +91,10 @@ class NeedsPageTest {
         private val lists = Lists(state, scope.backgroundScope, now, MemoryFileCache()) { api }
         private val drafts = DraftStore(testDriver(), scope.backgroundScope)
         private val answers = ListAnswers(state, lists, drafts, scope.backgroundScope, now) { api }
-        val needs = NeedAnswers(state, drafts, scope.backgroundScope, now) { api }
+        val needs = NeedAnswers(state, drafts, scope.backgroundScope, now, { a -> if (a.words != null && answers.typed(a.list, a.item).trim() == a.words) answers.type(a.list, a.item, "") }) { api }
         private val pictures = BoardPictures(ConnectionRepository(CredentialStore(MemoryStore()), FleetApiFactory { _, _, _ -> api }), scope.backgroundScope)
+
+        fun typed(item: String) = answers.typed("shop", item)
 
         fun screen() = AssistantViewModel(
             "shop-1", false, state, lists, answers, pictures, ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(null)), Turns(lists, scope.backgroundScope) { api },
@@ -186,6 +188,20 @@ class NeedsPageTest {
         assertTrue(vm.ui.value.board.notice.orEmpty().startsWith("Not sent: “the red one” to cart cards"), vm.ui.value.board.notice)
         assertTrue(f.needs.state.value.isEmpty() && f.replies.isEmpty())
         assertEquals("the red one", vm.message("shop"))
+    }
+
+    /** The words went: they don't wait in the field to go a second time, also with the page gone. */
+    @Test
+    fun deliveredWordsLeaveTheField() = runTest {
+        val f = Fleet(this, caps)
+        val vm = f.screen()
+        vm.select(id)
+        settled()
+        assertTrue(vm.say("the red one"))
+        assertEquals("the red one", f.typed("@cards:text:5"))
+        advanceTimeBy(NeedAnswers.HOLD_MS + 1)
+        runCurrent()
+        assertEquals("", f.typed("@cards:text:5"))
     }
 
     /** The session asks something newer in the same wait: the refusal of the old answer is not the new one's. */
