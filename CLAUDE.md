@@ -13,7 +13,6 @@ Feature docs live in `docs/*.md` (`docs/fleet.md` for the fleet, `docs/secrets.m
   details of its owner's machines, hosts, other projects or personal setup in files, commit messages, issues or PRs.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`, `~/.claude-*`) while
   developing or testing, and ask before changing a live one for any other reason.
-- Gates before every commit: all five in AGENTS.md, "Gates" (docs and private-information checks included), plus the
-  harness run when that section asks for it. No network in tests.
+- Gates before every commit: all five in AGENTS.md, "Gates" (docs and private-information checks included). No network in tests.
 - PR titles are conventional commits (`feat(app): ...`, `fix: ...`, `docs: ...`); squash-merged titles become the
   changelog. Releases are release-please PRs: never edit versions or `CHANGELOG.md` by hand (AGENTS.md, "Releasing").

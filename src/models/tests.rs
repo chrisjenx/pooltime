@@ -1,7 +1,4 @@
-//! Ported from bro `pool/src/models.test.ts` (+ the table/mapping validation of
-//! `server/mappings-update.test.ts` and `models-update.test.ts`; bro's
-//! `model-routing.test.ts` exercises provider selection and belongs to the routing
-//! tasks). Test names, snake_case:
+//! Model table and mapping tests. Test names, snake_case:
 //!
 //! model table: unknown_model_id_falls_through_to_anthropic_pass_through,
 //! fable_5_1_routes_to_anthropic_under_its_own_id,
@@ -42,10 +39,9 @@
 //! pooltime-only: selector_id_appends_1m_for_openai_routes_with_872k_max,
 //! family_of_follows_fable_mythos_opus_sonnet_haiku_order_case_insensitively,
 //! save_writes_models_toml_0600_and_only_non_default_rows,
-//! from_bro_json_imports_camel_case_models_json,
 //! corrupt_file_falls_back_to_defaults (now: quarantined to models.toml.corrupt-<ts>),
-//! loaded_direct_routes_preserve_valid_effort_overrides (bro, fix round 1),
-//! effort_maps_round_trip_through_save_and_bro_json_import,
+//! loaded_direct_routes_preserve_valid_effort_overrides,
+//! effort_maps_round_trip_through_save_and_load,
 //! effective_effort_mapping_row_replaces_route_map_else_route_map_else_pass_through.
 
 use std::os::unix::fs::PermissionsExt;
@@ -944,41 +940,12 @@ fn save_writes_models_toml_0600_and_only_non_default_rows() {
 }
 
 #[test]
-fn from_bro_json_imports_camel_case_models_json() {
-    let t = ModelTable::from_bro_json(
-        r#"{
-          "models": [
-            {"id":"custom-sol","provider":"openai","upstreamModel":"private-sol",
-             "contextWindow":272000,"maxContextWindow":872000,"supportedEfforts":["low","max"]},
-            {"id":"bad","provider":"nope","upstreamModel":"x"}
-          ],
-          "mappingEnabled": true,
-          "mappings": [{"from":"sonnet","to":"custom-sol","effort":{"high":"max","low":"ultra"}}]
-        }"#,
-    );
-    let d = t.resolve("custom-sol").def;
-    assert_eq!(d.upstream_model, "private-sol");
-    assert_eq!(
-        (d.context_window, d.max_context_window),
-        (Some(272_000), Some(872_000))
-    );
-    assert_eq!(d.supported_efforts, efforts(&["low", "max"]));
-    assert!(t.rows().iter().all(|r| r.id != "bad"));
-    assert!(t.mapping_enabled());
-    assert_eq!(
-        t.mapping_for("sonnet").unwrap().effort,
-        Some([("high".to_string(), "max".to_string())].into())
-    );
-}
-
-#[test]
 fn corrupt_file_falls_back_to_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::under(dir.path());
     let original = "this is = = not toml [[";
     std::fs::write(dir.path().join("models.toml"), original).unwrap();
     assert_eq!(ModelTable::load(&paths).unwrap(), defaults());
-    assert_eq!(ModelTable::from_bro_json("{nope"), defaults());
 
     // The corrupt file was moved aside intact (0600), not left to be overwritten.
     assert!(!dir.path().join("models.toml").exists());
@@ -1044,19 +1011,20 @@ low = "ultra"
 }
 
 #[test]
-fn effort_maps_round_trip_through_save_and_bro_json_import() {
+fn effort_maps_round_trip_through_save_and_load() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::under(dir.path());
-    let imported = ModelTable::from_bro_json(
-        r#"{"models":[{"id":"gpt-custom","provider":"openai","upstreamModel":"gpt-custom",
-            "effortMap":{"max":"xhigh","low":"nope","bogus":"high"}}]}"#,
+    let table = from_toml(
+        r#"[[models]]
+id = "gpt-custom"
+provider = "openai"
+upstream_model = "gpt-custom"
+[models.effort_map]
+max = "xhigh"
+"#,
     );
-    assert_eq!(
-        imported.resolve("gpt-custom").def.effort_map,
-        Some([("max".to_string(), "xhigh".to_string())].into())
-    );
-    imported.save(&paths).unwrap();
-    assert_eq!(ModelTable::load(&paths).unwrap(), imported);
+    table.save(&paths).unwrap();
+    assert_eq!(ModelTable::load(&paths).unwrap(), table);
 }
 
 #[test]
@@ -1077,7 +1045,7 @@ high = "medium"
     let eff = |m: Option<&Mapping>, tier: &str| effective_effort(def, m, tier);
     // mapping row applies: its entry wins
     assert_eq!(eff(Some(&row), "high").as_deref(), Some("low"));
-    // mapping row applies but lacks the tier: pass-through, NOT the route's effort_map (bro)
+    // mapping row applies but lacks the tier: pass-through, NOT the route's effort_map
     assert_eq!(eff(Some(&row), "max").as_deref(), Some("max"));
     // mapping row applies with no effort at all: route map is not consulted either
     assert_eq!(eff(Some(&bare_row), "high").as_deref(), Some("high"));

@@ -1,7 +1,4 @@
-//! Anthropic Messages request -> Codex Responses request (INV §4 "Translation"). Pure: no IO.
-//!
-//! Ported from bro `codex-translate.ts` (`anthropicToCodexRequest`, `deriveEffortTier`,
-//! `clampEffortToSupported`). The response/stream side is a separate task.
+//! Anthropic Messages request -> Codex Responses request. Pure: no IO.
 //!
 //! # Output
 //! Top-level fields, in this order: `model` (= `route.upstream_model`), `instructions`
@@ -178,7 +175,7 @@ fn translate_messages(messages: Option<&Value>) -> Result<Vec<Value>> {
         match m.get("content") {
             Some(Value::String(text)) => input.push(text_message(role, text)),
             Some(Value::Array(blocks)) => translate_blocks(role, blocks, &mut input)?,
-            // bro skips a message with no content at all; anything else is malformed.
+            // A message with no content at all is skipped; anything else is malformed.
             None | Some(Value::Null) => {}
             Some(_) => {
                 bail!("codex request translation: message content is neither a string nor an array")

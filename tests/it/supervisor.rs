@@ -102,7 +102,7 @@ impl Home {
         let log = std::fs::File::create(self.dir.path().join("daemon.err")).unwrap();
         let child = procs::spawn(
             Command::new(env!("CARGO_BIN_EXE_pooltime"))
-                .args(["serve", "--supervise", "--i-stopped-bro"])
+                .args(["serve", "--supervise", "--old-pool-stopped"])
                 .env_clear()
                 .envs(crate::support::procs::light())
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -782,7 +782,7 @@ fn a_worker_that_cannot_start_stops_the_supervisor() {
         state: pt.join("run/supervisor.json"),
         child: procs::spawn(
             Command::new(env!("CARGO_BIN_EXE_pooltime"))
-                .args(["serve", "--supervise", "--i-stopped-bro"])
+                .args(["serve", "--supervise", "--old-pool-stopped"])
                 .env_clear()
                 .envs(crate::support::procs::light())
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())

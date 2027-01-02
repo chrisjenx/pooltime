@@ -1,4 +1,4 @@
-//! Claude Code auto-mode safety classifier detection (INV §5; port of bro `server/classifier.ts`).
+//! Claude Code auto-mode safety classifier detection.
 //!
 //! The classifier is a plain Sonnet request, so without detection it inherits a Sonnet family
 //! mapping and lands on Codex. When `routing.classifier_route = "anthropic"` (the default) the

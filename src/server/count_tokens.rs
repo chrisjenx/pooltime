@@ -1,6 +1,6 @@
 //! `POST /v1/messages/count_tokens`: Claude Code asks how many input tokens a request would use
-//! (context accounting, compaction thresholds). bro-cli never served it (404), so Claude Code
-//! always fell back to its own rough estimate; pooltime answers it.
+//! (context accounting, compaction thresholds). Without an answer Claude Code falls back
+//! to its own rough estimate.
 //!
 //! * Claude models: forwarded to Anthropic's own `/v1/messages/count_tokens` with a pooled
 //!   account's OAuth token, exactly like `/v1/messages` (same header handling, Host/Origin guard

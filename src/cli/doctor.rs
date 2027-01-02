@@ -6,7 +6,7 @@
 //! - **service**: launchd/systemd definition installed and running (`!` when not installed: the
 //!   pool then runs only while `pooltime serve` does; `✗` when installed but not running; `!`
 //!   when the definition predates seamless restarts and needs one `pooltime service install`).
-//! - **health**: what answers `/health` on the configured address (pooltime `✓`; bro, another
+//! - **health**: what answers `/health` on the configured address (pooltime `✓`; the pool it replaced, another
 //!   server, a hung listener or nothing `✗`).
 //! - **profile <id>**, per profile recorded in `config.toml`: still connected (a profile
 //!   snapshot plus the base URL), pointing at this pool. Connected while nothing
@@ -604,12 +604,12 @@ fn health_check(addr: SocketAddr, probe: Probe) -> Check {
             format!("pooltime is not running on {addr}"),
         )
         .hint("start it: `pooltime service install` or `pooltime serve`"),
-        Probe::Bro => Check::new(
+        Probe::OldPool => Check::new(
             Level::Fail,
             label,
-            format!("bro's pool answers on {addr}, not pooltime"),
+            format!("another account pool answers on {addr}, not pooltime"),
         )
-        .hint("stop bro (`bro pool down`) or set another `port` in config.toml"),
+        .hint("stop it or set another `port` in config.toml"),
         Probe::Other => Check::new(
             Level::Fail,
             label,
@@ -1215,7 +1215,7 @@ fn account_checks(facts: Facts, warn_days: u32, now: OffsetDateTime) -> Vec<Chec
     };
     if facts.is_empty() {
         return vec![Check::new(Level::Fail, "accounts", "no accounts")
-            .hint("`pooltime accounts login <name>` (or `pooltime import bro`)")];
+            .hint("`pooltime accounts login <name>`")];
     }
     facts
         .into_iter()

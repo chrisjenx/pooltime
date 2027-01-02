@@ -69,7 +69,7 @@ struct Via {
 }
 
 /// The daemon answering on the configured address, `None` when nothing listens there. Anything
-/// else on the port (bro, another server, a hung listener) is an error: never guess.
+/// else on the port (another server, a hung listener) is an error: never guess.
 pub async fn find(paths: &Paths) -> anyhow::Result<Option<Client>> {
     match locate(paths).await? {
         Located::Daemon(c) => Ok(Some(c)),

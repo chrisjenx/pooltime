@@ -165,7 +165,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 /// `sync_all` (`F_FULLFSYNC`, ~10 ms per write there) would not.
 ///
 /// **Only for regenerable files** whose loss costs nothing but a regeneration — today
-/// `run/mgmt.key` (a lost key just changes the dashboard URL/cookie; `docs/perf.md` "First boot"),
+/// `run/mgmt.key` (a lost key just changes the dashboard URL/cookie),
 /// `run/status-cache.json` (rewritten at least every minute), and `fleet/shell-waits.json` (a lost
 /// answer is asked for again).
 /// Credentials, the database, config, snapshots and Claude Code files use [`atomic_write`].

@@ -1,13 +1,13 @@
-//! Recognising values an earlier bro or pooltime wrote into a settings `env`
-//! block (port of bro `settings.js` `scrubLegacyPins` / `isBroPinValue` /
-//! `scrubManagedContext`), so they are never mistaken for the user's own.
+//! Recognising values pooltime, or the tool it replaced, wrote into a settings `env`
+//! block, so they are never mistaken for the user's own.
 
 use serde_json::{Map, Value};
 
 pub(crate) const CONTEXT_KEY: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
 pub(crate) const MARKER_KEY: &str = "POOLTIME_MANAGED_MAX_CONTEXT_TOKENS";
-/// bro's marker: never written by pooltime, but cleaned up like our own.
-pub(crate) const BRO_MARKER_KEY: &str = "BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS";
+/// The replaced tool's marker, still found in profiles it was connected to: never written by
+/// pooltime, but cleaned up like our own.
+pub(crate) const OLD_MARKER_KEY: &str = "BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS";
 pub(crate) const AUTO_COMPACT_KEY: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
 /// `ANTHROPIC_DEFAULT_{SONNET,OPUS,FABLE,HAIKU}_MODEL{,_NAME,_DESCRIPTION}`.
@@ -29,7 +29,7 @@ pub(crate) const PIN_KEYS: &[&str] = &[
 const SONNET_DESCRIPTION_KEY: &str = "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION";
 const HAIKU_DESCRIPTION_KEY: &str = "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION";
 
-/// Every literal value an earlier bro wrote for a pin key. Closed, historical
+/// Every literal value the replaced tool wrote for a pin key. Closed, historical
 /// list: pins pooltime wrote (up to 1.48) are recognised by shape in [`is_pin_value`].
 const LEGACY_PIN_VALUES: &[&str] = &[
     "claude-sonnet-5[1m]",
@@ -43,7 +43,7 @@ const LEGACY_PIN_VALUES: &[&str] = &[
     "Fable 5.1 · Most capable for your hardest and longest-running tasks",
 ];
 
-/// `claude-<family>-<digit><[\w.-]*>[1m]` (bro's `^claude-sonnet-\d[\w.-]*\[1m\]$`).
+/// `claude-<family>-<digit><[\w.-]*>[1m]` (`^claude-sonnet-\d[\w.-]*\[1m\]$`).
 fn is_family_1m_id(value: &str, family: &str) -> bool {
     let Some(rest) = value
         .strip_prefix("claude-")
@@ -92,7 +92,7 @@ fn id_matches_description(id: &str, family: &str, description: Option<&Value>) -
     })
 }
 
-/// bro's `^Haiku [\d.]+ · Fastest for quick answers$`.
+/// `^Haiku [\d.]+ · Fastest for quick answers$`.
 fn is_haiku_description(value: Option<&Value>) -> bool {
     let Some(s) = value.and_then(Value::as_str) else {
         return false;
@@ -106,7 +106,7 @@ fn is_haiku_description(value: Option<&Value>) -> bool {
     !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
-/// Whether `value` of pin key `k` is one we (or an earlier bro) wrote: a
+/// Whether `value` of pin key `k` is one we (or the replaced tool) wrote: a
 /// historical literal, or the shape a catalog-derived pin has for any model
 /// version. `env` is the block the value sits in, for keys only recognisable by
 /// a sibling (a Sonnet id or a Haiku id/name alone are indistinguishable from a user
@@ -145,7 +145,7 @@ pub(crate) fn is_pin_value(k: &str, value: &Value, env: &Map<String, Value>) -> 
     }
 }
 
-/// Pin keys in `env` holding a recognisable pooltime/bro value. Decided against
+/// Pin keys in `env` holding a recognisably written value. Decided against
 /// the untouched block, since Haiku keys depend on their sibling.
 pub(crate) fn own_pin_keys(env: &Map<String, Value>) -> Vec<&'static str> {
     PIN_KEYS
@@ -156,7 +156,7 @@ pub(crate) fn own_pin_keys(env: &Map<String, Value>) -> Vec<&'static str> {
 }
 
 /// The keys of the Sonnet and Haiku pins pooltime wrote: the model and its description both ours.
-/// Stricter than [`own_pin_keys`], which also knows bro's literals (a bare `claude-opus-5[1m]`,
+/// Stricter than [`own_pin_keys`], which also knows the replaced tool's literals (a bare `claude-opus-5[1m]`,
 /// say) that a user may well write too: for profiles that were perhaps never connected.
 pub(crate) fn derived_pin_keys(env: &Map<String, Value>) -> Vec<&'static str> {
     let own = own_pin_keys(env);
@@ -174,7 +174,7 @@ pub(crate) fn derived_pin_keys(env: &Map<String, Value>) -> Vec<&'static str> {
         .collect()
 }
 
-/// Take the pins `ours` (keys holding values an earlier bro/pooltime wrote) out of `env`: the
+/// Take the pins `ours` (keys holding values we or the replaced tool wrote) out of `env`: the
 /// user's own earlier value (from the snapshot's `prior`) comes back, else the key goes. Any
 /// other pin is left alone. Whether anything changed.
 pub(crate) fn release_pins(
@@ -195,7 +195,7 @@ pub(crate) fn release_pins(
     !ours.is_empty()
 }
 
-/// Delete pin values an earlier bro/pooltime wrote; user values stay.
+/// Delete pin values we or the replaced tool wrote; user values stay.
 pub fn scrub_legacy_pins(env: &mut Map<String, Value>) {
     for k in own_pin_keys(env) {
         env.remove(k);
@@ -203,23 +203,23 @@ pub fn scrub_legacy_pins(env: &mut Map<String, Value>) {
 }
 
 /// Whether a context marker in `env` proves `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is
-/// the value we (or bro) wrote rather than the user's own.
+/// the value we (or the replaced tool) wrote rather than the user's own.
 pub(crate) fn context_is_managed(env: &Map<String, Value>) -> bool {
     let Some(ctx) = env.get(CONTEXT_KEY) else {
         return false;
     };
-    [MARKER_KEY, BRO_MARKER_KEY]
+    [MARKER_KEY, OLD_MARKER_KEY]
         .iter()
         .any(|m| env.get(*m) == Some(ctx))
 }
 
 /// A marker carrying the exact written value lets inherited managed context be
 /// discarded without clobbering a user's own export. Handles both pooltime's and
-/// bro's marker; markers are always removed.
+/// the replaced tool's marker; markers are always removed.
 pub fn scrub_managed_context(env: &mut Map<String, Value>) {
     if context_is_managed(env) {
         env.remove(CONTEXT_KEY);
     }
     env.remove(MARKER_KEY);
-    env.remove(BRO_MARKER_KEY);
+    env.remove(OLD_MARKER_KEY);
 }

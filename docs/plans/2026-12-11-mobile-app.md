@@ -1,6 +1,6 @@
 # pooltime mobile: plan
 
-**Spec:** `docs/specs/2026-12-11-mobile-app.md`. Global constraints of `docs/plans/2026-11-07-pooltime.md`
+**Spec:** `docs/specs/2026-12-11-mobile-app.md`. Global constraints: the gates and invariants in `AGENTS.md`
 apply to Rust changes (gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test`, `scripts/check-docs.sh`). Mobile gates: `./gradlew check` in `apps/mobile` (Android
 host tests + iOS simulator tests on macOS) and the app builds.

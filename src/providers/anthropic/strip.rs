@@ -6,7 +6,7 @@
 //! (fake signature) during thinking-enabled tool-use continuations, so they must be removed.
 //! Every other request is forwarded **byte-identical** to what the client sent.
 //!
-//! # Stash-signature format (ported from bro `codex-translate.ts`; Task 37 must produce it)
+//! # Stash-signature format (Task 37 must produce it)
 //!
 //! A Codex reasoning item `{id, encrypted_content}` is carried on the Anthropic side as a
 //! `thinking` block whose `signature` is the compact JSON text
@@ -37,7 +37,7 @@
 //! and by value-preserving normalisation (insignificant whitespace, string escapes, and the
 //! exponent sign: `1e2` -> `1e+2`).
 //!
-//! Tests ported from bro `upstream/codex-translate.test.ts` `describe("stripCodexThinking")`:
+//! Tests:
 //! - `removes_codex_stashed_and_signature_less_thinking_blocks_keeps_native_ones`
 //! - `drops_an_assistant_message_emptied_by_stripping_interrupted_codex_turn`
 //! - `does_not_strand_a_mid_conversation_system_message_before_a_user_turn`
@@ -292,7 +292,7 @@ mod tests {
         assert!(sig.starts_with(CODEX_STASH_PREFIX));
         assert_eq!(sig, r#"{"id":"rs_1","encrypted_content":"enc\"quoted"}"#);
         assert!(is_codex_stash_signature(&sig));
-        // Extra keys tolerated, as in bro.
+        // Extra keys tolerated.
         assert!(is_codex_stash_signature(
             r#"{"encrypted_content":"e","id":"i","x":1}"#
         ));

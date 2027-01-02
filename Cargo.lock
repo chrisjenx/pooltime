@@ -1535,28 +1535,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness"
-version = "1.96.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
- "toml 1.2.1+spec-1.1.0",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

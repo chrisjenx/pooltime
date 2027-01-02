@@ -19,8 +19,7 @@ claude.ai is already signed in as a different user?
 **Method.** Newest installed binary `~/.local/share/claude/versions/2.1.319` (Mach-O arm64, Bun-compiled; the JS ships
 as readable source inside the binary, header `// Version: 2.1.319`, build `2026-11-05T18:14:18Z`). Read-only. Ran
 `strings -a -n 8` into `$TMPDIR/s1/strings.txt`, then a small Python script (`python3 -I`) that prints a window of
-characters around a pattern. Identifiers below (`sEo`, `Dfe`, ...) are minified names valid for 2.1.319 only. Cross-checked
-against bro's `pool/src/config.ts` and `pool/src/upstream/oauth-token.ts` (read-only).
+characters around a pattern. Identifiers below (`sEo`, `Dfe`, ...) are minified names valid for 2.1.319 only.
 
 #### Authorize URL builder (`sEo`, contains `searchParams.append("code","true")`)
 
@@ -65,8 +64,8 @@ Production endpoint table (`nn()` resolves to this object when not overridden by
 | Authorize host (`loginWithClaudeAi` true, the default) | `https://claude.com/cai/oauth/authorize` |
 | Authorize host (`loginWithClaudeAi` false, `--console`) | `https://platform.claude.com/oauth/authorize` (not used by pooltime) |
 | How `loginWithClaudeAi` is chosen | `claude auth login`: `H = forcedMethod ? forcedMethod==="claudeai" : !consoleFlag`; default is claude.ai. CLI help: `--claudeai` "Use Claude subscription (default)", `--console` "Use Anthropic Console (API usage billing)", `--email <email>` "Pre-populate email address on the login page" (maps to `login_hint`), `--sso` "Force SSO login flow" (maps to `login_method=sso`) |
-| `client_id` | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` (matches bro `oauthClientId`) |
-| Token URL | `https://platform.claude.com/v1/oauth/token` (matches bro `oauthTokenUrl`) |
+| `client_id` | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` |
+| Token URL | `https://platform.claude.com/v1/oauth/token` |
 | Manual redirect URL | `https://platform.claude.com/oauth/code/callback` |
 | Automatic redirect URL | `http://localhost:<port>/callback` (note `localhost`, not `127.0.0.1`; the listener binds `127.0.0.1` on an ephemeral port, `listen(0,"127.0.0.1")`, and only serves path `/callback`) |
 
@@ -152,8 +151,8 @@ let{access_token:j,refresh_token:z=e,expires_in:te}=U.data, Y=Date.now()+te*1000
 ```
 
 - Request JSON: `{"grant_type":"refresh_token","refresh_token":"<rt>","client_id":"9d1c250a-...","scope":"<space-separated>"}`
-  (+ optional `expires_in`). `Content-Type: application/json`. **Timeout 30 000 ms** (bro uses 20 s,
-  `TOKEN_REFRESH_TIMEOUT_MS`, and omits `scope`; omitting `scope` works in production today, so `scope` is optional, but
+  (+ optional `expires_in`). `Content-Type: application/json`. **Timeout 30 000 ms** (omitting
+  `scope` works in production today, so `scope` is optional, but
   sending the same scope set Claude Code sends is the safest match).
 - Response fields consumed: `access_token`, `refresh_token` (**defaults to the old token if absent**, see S2 static
   evidence), `expires_in`, `refresh_token_expires_in`, `scope`, and `account.{uuid,email_address}` / `organization.uuid`.
@@ -175,8 +174,8 @@ let{access_token:j,refresh_token:z=e,expires_in:te}=U.data, Y=Date.now()+te*1000
 | `oauth_refresh_request_failed` | anything else (network, timeout, 5xx) |
 
 Mapping for pooltime: `invalid_grant` → `needs_login` (terminal, stop retrying that token); `account_on_hold` →
-`access_denied` with the restricted-page link; the rest are transient (`network`, backoff). bro's matcher also accepts the
-nested `{"error":{"type":"invalid_grant"}}` envelope; keep both shapes.
+`access_denied` with the restricted-page link; the rest are transient (`network`, backoff). Also accept the
+nested `{"error":{"type":"invalid_grant"}}` envelope.
 
 #### Profile (`/api/oauth/profile`)
 
@@ -201,8 +200,8 @@ await Wt.get(n,{headers:{"User-Agent":ui(),Authorization:`Bearer ${e}`,"Content-
 #### User-Agent / version
 
 `ui()` returns `` `claude-code/${VERSION}` `` with `VERSION:"2.1.319"` → **UA string `claude-code/2.1.319`**. This is the UA
-Claude Code sends to the profile, roles, create_api_key and (per bro lessons) usage endpoints. bro's configured
-`usageUserAgent` is stale (`claude-code/2.1.207`), so the UA default must be updated, and kept configurable.
+Claude Code sends to the profile, roles, create_api_key and the usage endpoint. So the UA default must be kept
+current, and configurable.
 
 ### S1 live (Step 2): login_hint behavior — **pending, needs user**
 
@@ -236,26 +235,26 @@ Claude Code sends to the profile, roles, create_api_key and (per bro lessons) us
 
 ## S2 — Does Anthropic rotate the refresh token on refresh?
 
-**Question.** When bro refreshes an account, does the stored refresh token change (rotation)? If yes, two processes that
-refresh the same account (bro and pooltime during the shadow run) would invalidate each other, so the shadow run must keep
-account sets disjoint (spec §16 already requires disjointness; this spike only confirms the reason).
+**Question.** When a pool refreshes an account, does the stored refresh token change (rotation)? If yes, two processes that
+refresh the same account (two pools holding one account) would invalidate each other, so no two pools may hold
+the same account.
 
 ### Method
 
 - Read-only fingerprinting by the controller (not this task), no credential file was read by the implementer. For each
-  `~/.claude-max-pool/accounts/*/.credentials.json`: record `sha256(refreshToken)` truncated to 16 hex chars, plus the file
+  stored `.credentials.json` of the accounts: record `sha256(refreshToken)` truncated to 16 hex chars, plus the file
   mtime. The script was `python3 -I <job tmp>/s2.py` (re-run it unchanged to re-check; it never prints a token).
-- Re-check about 6 h later, or earlier if bro's next refresh has bumped an mtime.
+- Re-check about 6 h later, or earlier if the next refresh has bumped an mtime.
 - Interpretation rules:
   - mtime advanced and fingerprint changed → refresh token **rotates**.
-  - mtime advanced and fingerprint identical → **no rotation** (bro rewrites the file with `refresh_token ?? current` on every
-    refresh: `pool/src/upstream/oauth-token.ts`, `mgr.updateOAuthCreds`, so an advanced mtime proves a write happened).
+  - mtime advanced and fingerprint identical → **no rotation** (the file is rewritten with `refresh_token ?? current` on every
+    refresh, so an advanced mtime proves a write happened).
   - mtime not advanced → no information for that account (compare only accounts whose mtime advanced). Accounts
     whose mtime is days old look dormant or dead and are not usable as evidence.
 
 ### Baseline
 
-For each account of a running bro pool, the script recorded a truncated `sha256(refreshToken)` and the mtime of its credentials
+For each account of a running pool, the script recorded a truncated `sha256(refreshToken)` and the mtime of its credentials
 file. The files are rewritten as each access token nears its expiry, so the next refresh lands about one access-token lifetime
 later.
 
@@ -275,8 +274,6 @@ later.
    that differs from the one sent implies the server hands out a **new** refresh token on refresh.
 4. A "known dead refresh token" set is kept (`cs.has(se.refreshToken)` → `known_dead_refresh_token`), i.e. after an
    `invalid_grant` that token is never tried again.
-5. bro's own header comment says "a rotating refresh_token is never spent twice in parallel" and its refresh falls back to
-   `current.refreshToken` if the response omits one, the same defensive shape.
 
 ### Conclusion
 
@@ -288,32 +285,18 @@ single-use. Design consequences (all already implemented or required):
 
 - Persist the new refresh token atomically (temp + fsync + rename) **before** using the new access token, and use
   compare-and-swap semantics against the old value (Claude Code does exactly this), serialising refreshes per account
-  in-process (bro's per-account in-flight lock) and across processes when the credential file is shared.
-- Never let bro and pooltime refresh the same account concurrently: shadow-run disjointness (spec §16) is **mandatory**
-  (it already is); do not relax it even if S2 returns "no rotation", because Anthropic can change this server side.
-- A pooltime-imported copy of a bro account must be treated as a fork of the refresh-token chain: after the first refresh
-  by either side, the other side's copy may be dead (`invalid_grant`). Import must therefore either move the account
-  (stop bro using it) or run a fresh pooltime login for it.
+  in-process (a per-account in-flight lock) and across processes when the credential file is shared.
+- Never let two pools refresh the same account concurrently, even if S2 returns "no rotation", because Anthropic can
+  change this server side.
+- A copied account is a fork of the refresh-token chain: after the first refresh by either side, the other side's copy
+  may be dead (`invalid_grant`). So accounts are moved, not mirrored.
 
 ### S2: tasks this changes
 
 - **Task 15 (OAuth refresh):** store returned `refresh_token`; CAS write; per-account refresh lock; fall back to the old token
   only if the response omits one; classify `invalid_grant` as terminal.
-- **Import task(s) (bro import) and shadow-run tasks:** disjoint account sets, no shared refresh chain; document that
-  imported accounts are moved, not mirrored.
+- **Moving accounts:** no shared refresh chain; accounts are moved, not mirrored.
 - **Credential store task(s):** atomic write ordering as above.
-
----
-
-## Cross-check with bro (read-only)
-
-| Value | Claude Code 2.1.319 binary | bro `pool/src/config.ts` |
-|---|---|---|
-| client_id | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` (`oauthClientId`, line 171) |
-| token URL | `https://platform.claude.com/v1/oauth/token` | same (`oauthTokenUrl`, line 170) |
-| refresh timeout | 30 000 ms | 20 000 ms (`tokenRefreshTimeoutMs`, line 173) |
-| refresh body | `grant_type, refresh_token, client_id, scope` | `grant_type, refresh_token, client_id` (no scope) |
-| UA | `claude-code/2.1.319` | `claude-code/2.1.207` (stale, line 198) |
 
 ---
 

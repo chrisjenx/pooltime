@@ -10,7 +10,7 @@
 # 2. Every `pooltime <subcommand>` named in a code span or a sh/bash/plain code block is a real
 #    subcommand (from `pooltime --help`, run with a clean environment), and for the command
 #    groups also a real second-level subcommand. Flags are not checked.
-# 3. Every relative link in those files (and harness/README.md) points at a file that exists,
+# 3. Every relative link in those files points at a file that exists,
 #    and its `#anchor` at a heading of that file.
 # 4. Every config key in `src/config.rs` is named in its table's section of
 #    docs/configuration.md.
@@ -205,7 +205,7 @@ anchors() {
 }
 
 links=0
-for f in $files harness/README.md; do
+for f in $files; do
     # Inline code spans are not links. One may wrap onto the next lines of its paragraph, list
     # item or quote, so whether a span is open is carried from line to line until a new one starts.
     prose "$f" | awk '

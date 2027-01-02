@@ -8,7 +8,7 @@ does not parse or has an out-of-range value is an error. Precedence:
 Durations are strings: `"15m"`, `"2500ms"`, `"1h"`. Restart the daemon after editing
 (`pooltime service restart`; a changed `port` or `host` needs `pooltime service install`, since
 the service's supervisor keeps the socket it bound). Some values are also written by pooltime itself: `[[profiles]]` by
-`connect`, `proxy_key` on first connect, `[routing]` tuning from the dashboard or `import bro`.
+`connect`, `proxy_key` on first connect, `[routing]` tuning from the dashboard.
 
 ## Environment variables
 
@@ -40,7 +40,7 @@ The background service sets only `POOLTIME_HOME`; put anything else it needs in 
 | Key | Default | Meaning |
 |---|---|---|
 | `host` | `"127.0.0.1"` | IP address to bind (a non-loopback address needs a `proxy_key`, else the daemon refuses to start) |
-| `port` | `3460` | port (must not be 0; bro uses 3456, so both can run side by side) |
+| `port` | `3460` | port (must not be 0) |
 | `proxy_key` | generated on first `connect` | key Claude Code sends as `ANTHROPIC_AUTH_TOKEN`; the running daemon enforces a key `connect` generates at once, no restart |
 
 `pooltime serve --host/--port` override these for one run.

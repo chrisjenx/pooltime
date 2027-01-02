@@ -1,4 +1,4 @@
-//! Codex usage poll (`wham/usage`) and model catalog discovery (`codex/models`) (Task 39, INV §4):
+//! Codex usage poll (`wham/usage`) and model catalog discovery (`codex/models`) (Task 39):
 //! strict catalog validation, additive merge into the model table, hot reload into `/v1/models`
 //! and routing without a restart, and the usage poll's last-check-only gate.
 

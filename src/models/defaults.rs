@@ -1,4 +1,4 @@
-//! Bundled defaults (INV §5): the model table and the family mappings, plus the
+//! Bundled defaults: the model table and the family mappings, plus the
 //! effort vocabularies they are validated against. Refreshed at build time.
 
 use super::mapping::Mapping;
@@ -73,7 +73,7 @@ fn frontier(id: &str, upstream: &str) -> RouteDef {
 }
 
 /// The bundled model table. Codex values were checked against the authenticated catalog
-/// (bro, 2026-09-22); GPT-6/GPT-5.6 872K maximums are the input side of the opt-in 1M
+/// (2026-09-22); GPT-6/GPT-5.6 872K maximums are the input side of the opt-in 1M
 /// budget. GPT-6 ships Astra/Sol/Luna only (no Terra).
 pub fn default_routes() -> Vec<RouteDef> {
     vec![

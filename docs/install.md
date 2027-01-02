@@ -100,8 +100,7 @@ pooltime setup
 
 It is safe to re-run. In order it:
 
-1. **Accounts**: does nothing if pooltime already has one; otherwise offers to import from bro
-   (when `~/.claude-max-pool` or `~/.bro` exists), else signs in a first Claude account.
+1. **Accounts**: does nothing if pooltime already has one; otherwise signs in a first Claude account.
 2. **Service**: offers to install the background service (launchd on macOS, systemd `--user` on
    Linux) and waits for it to answer.
 3. **Profiles**: connects the Claude Code profiles you pick (see [Profiles](profiles.md)).

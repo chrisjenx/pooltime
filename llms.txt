@@ -16,7 +16,6 @@ Rules for agents:
   and do not run sign-in commands under a short tool timeout (see step 4).
 - Only connect the Claude Code profiles the user names. Do not use `pooltime connect --all` unless
   they ask for every ~/.claude* profile.
-- If bro-cli is in use, the user must stop it (`bro pool down`) before pooltime serves imported accounts.
 - These steps need pooltime v1.0.0 or later. `pooltime --version` shows the version; upgrade first
   if it is older.
 
@@ -57,7 +56,7 @@ dot). List the candidates and ask the user which to connect:
 ls -d ~/.claude*
 ```
 
-(`~/.claude.json` is a file, not a profile; `~/.claude-max-pool` is bro's pool, not a profile.)
+(`~/.claude.json` is a file, not a profile.)
 
 ## 4. Sign in accounts (the human must act)
 
@@ -115,20 +114,12 @@ the same timeout advice).
 
 `pooltime setup` with `--yes` never asks; it does only what the flags say. Flags:
 
-- `--import-bro`: import accounts/settings from bro-cli (when ~/.claude-max-pool or ~/.bro exists and
-  pooltime has no accounts yet).
-- `--account NAME`: sign in a first Claude account (when pooltime has none and nothing is imported).
+- `--account NAME`: sign in a first Claude account (when pooltime has none).
   This is a sign-in: see step 4. Optional `--email EMAIL`, `--mode callback|paste` (paste: the
   user runs it in their own terminal, see step 4).
 - `--service`: install the background service (launchd on macOS, systemd --user on Linux).
 - `--connect PROFILES`: comma-separated profile ids from step 3 (`default,claude-personal`).
 - `--yes` / `-y`: never ask; also binds a first sign-in to the account without asking.
-
-Migrating from bro (ask the user to run `bro pool down` first):
-
-```sh
-pooltime setup --import-bro --service --connect default --yes
-```
 
 Fresh install, after the user signed in an account in step 4:
 
@@ -221,4 +212,3 @@ pooltime accounts --help
 - Deploy keys (`pooltime secrets`): https://github.com/chrisjenx/pooltime/blob/main/docs/secrets.md
 - Phone app: https://github.com/chrisjenx/pooltime/blob/main/docs/mobile.md
 - Remote access (Tailscale, reverse proxy): https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md
-- Migrating from bro: https://github.com/chrisjenx/pooltime/blob/main/docs/migrating-from-bro.md

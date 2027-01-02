@@ -1,5 +1,5 @@
-//! Settings `env` override with per-profile snapshots (INV §6). Ported from
-//! bro's `settings.test.js`; everything runs under tempdirs, never the real home.
+//! Settings `env` override with per-profile snapshots.
+//! Everything runs under tempdirs, never the real home.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -96,10 +96,9 @@ fn mode_of(p: &std::path::Path) -> u32 {
     fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
-// ---- snapshot file location (bro defaultPaths* tests) ----
+// ---- snapshot file location  ----
 
-/// bro `defaultPaths follows CLAUDE_CONFIG_DIR` + `legacy state filename`: the
-/// settings target is the profile's own settings.json, the snapshot is
+/// The settings target is the profile's own settings.json, the snapshot is
 /// `run/profiles/<id>.json` (the default profile is `default.json`).
 #[test]
 fn snapshot_file_is_run_profiles_id_json() {
@@ -116,7 +115,6 @@ fn snapshot_file_is_run_profiles_id_json() {
     );
 }
 
-/// bro `defaultPaths gives each profile its own state file` + `not dot-mangled`.
 #[test]
 fn snapshot_files_are_distinct_per_profile_and_not_dot_mangled() {
     let f = Fix::new();
@@ -135,7 +133,6 @@ fn snapshot_files_are_distinct_per_profile_and_not_dot_mangled() {
 
 // ---- apply / clear ----
 
-/// bro `clearing one profile leaves another profile's override intact`.
 #[test]
 fn profiles_do_not_cross_contaminate() {
     let f = Fix::new();
@@ -171,7 +168,6 @@ fn apply_adds_env_keys_and_preserves_other_settings() {
     assert!(is_connected(&p, &f.snaps));
 }
 
-/// bro `poolEnvBlock writes only the max-context fallback, never global auto-compact`.
 #[test]
 fn max_context_writes_value_and_marker_never_auto_compact() {
     let f = Fix::new();
@@ -185,7 +181,6 @@ fn max_context_writes_value_and_marker_never_auto_compact() {
     assert!(MANAGED_KEYS.contains(&"CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
 }
 
-/// bro `apply sets only the base URL and token unless ... context or pins are given`.
 #[test]
 fn apply_sets_only_base_url_and_token_without_pins_or_context() {
     let f = Fix::new();
@@ -197,7 +192,6 @@ fn apply_sets_only_base_url_and_token_without_pins_or_context() {
     );
 }
 
-/// bro `apply and clear restore user context settings exactly`.
 #[test]
 fn apply_and_clear_restore_user_context_settings_exactly() {
     let f = Fix::new();
@@ -214,7 +208,6 @@ fn apply_and_clear_restore_user_context_settings_exactly() {
     assert_eq!(env(&p), user);
 }
 
-/// bro `an apply without catalog context removes bro fallback but preserves the user snapshot`.
 #[test]
 fn apply_without_context_removes_fallback_but_preserves_user_snapshot() {
     let f = Fix::new();
@@ -230,7 +223,6 @@ fn apply_without_context_removes_fallback_but_preserves_user_snapshot() {
     assert_eq!(env(&p)["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "333000");
 }
 
-/// bro `apply retires an old pool auto-compact value using its existing snapshot`.
 #[test]
 fn apply_retires_old_auto_compact_value_using_existing_snapshot() {
     let f = Fix::new();
@@ -255,8 +247,7 @@ fn apply_retires_old_auto_compact_value_using_existing_snapshot() {
     assert!(env(&p).get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
 }
 
-/// bro `an older snapshot backfills the new max-context key before overwrite`,
-/// and the brief's `snapshot_once_then_backfill`.
+/// An older snapshot backfills the new max-context key before overwrite.
 #[test]
 fn snapshot_once_then_backfill() {
     let f = Fix::new();
@@ -284,7 +275,6 @@ fn snapshot_once_then_backfill() {
     assert_eq!(env(&p)["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "333000");
 }
 
-/// bro `clear preserves user max context absent from a legacy managed snapshot`.
 #[test]
 fn clear_preserves_user_max_context_absent_from_legacy_snapshot() {
     let f = Fix::new();
@@ -327,9 +317,8 @@ fn clear_removes_marker_proven_context_with_no_prior_entry() {
     }
 }
 
-/// bro `apply scrubs model pins written by an earlier bro`.
 #[test]
-fn apply_scrubs_model_pins_written_by_an_earlier_bro() {
+fn apply_scrubs_model_pins_written_by_the_replaced_tool() {
     let f = Fix::new();
     let p = f.with_settings(
         ".claude",
@@ -359,9 +348,8 @@ fn apply_scrubs_model_pins_written_by_an_earlier_bro() {
     assert_eq!(e["ANTHROPIC_BASE_URL"], URL);
 }
 
-/// bro `apply scrubs old bro pins even when no state file survived`.
 #[test]
-fn apply_scrubs_old_bro_pins_even_when_no_snapshot_survived() {
+fn apply_scrubs_old_pins_even_when_no_snapshot_survived() {
     let f = Fix::new();
     let p = f.with_settings(
         ".claude",
@@ -383,7 +371,6 @@ fn apply_scrubs_old_bro_pins_even_when_no_snapshot_survived() {
     );
 }
 
-/// bro `apply and clear leave a user-set ANTHROPIC_DEFAULT_FABLE_MODEL alone`.
 #[test]
 fn apply_and_clear_leave_user_set_fable_pin_alone() {
     let f = Fix::new();
@@ -400,9 +387,8 @@ fn apply_and_clear_leave_user_set_fable_pin_alone() {
     );
 }
 
-/// bro `clear removes pins an earlier bro wrote and the user never set`.
 #[test]
-fn clear_removes_pins_an_earlier_bro_wrote_and_user_never_set() {
+fn clear_removes_pins_the_replaced_tool_wrote_and_user_never_set() {
     let f = Fix::new();
     let p = f.with_settings(
         ".claude",
@@ -419,7 +405,7 @@ fn clear_removes_pins_an_earlier_bro_wrote_and_user_never_set() {
     assert_eq!(settings(&p), json!({"model": "opus"}));
 }
 
-/// A recognisable bro pin with no prior entry at all (snapshot predates the key) goes too.
+/// A recognisable old pin with no prior entry at all (snapshot predates the key) goes too.
 #[test]
 fn clear_removes_recognisable_pin_without_prior_entry() {
     let f = Fix::new();
@@ -443,7 +429,6 @@ fn clear_removes_recognisable_pin_without_prior_entry() {
     );
 }
 
-/// bro `clear restores a file that had no env block`.
 #[test]
 fn clear_restores_a_file_that_had_no_env_block() {
     let f = Fix::new();
@@ -455,7 +440,6 @@ fn clear_restores_a_file_that_had_no_env_block() {
     assert!(!is_connected(&p, &f.snaps));
 }
 
-/// bro `clear restores a pre-existing user ANTHROPIC_BASE_URL exactly`.
 #[test]
 fn clear_restores_pre_existing_user_base_url_exactly() {
     let f = Fix::new();
@@ -472,7 +456,7 @@ fn clear_restores_pre_existing_user_base_url_exactly() {
     assert!(e.get("ANTHROPIC_AUTH_TOKEN").is_none());
 }
 
-/// bro `clear is a no-op when nothing is managed`; also creates no files.
+/// Also creates no files.
 #[test]
 fn clear_is_a_noop_when_nothing_is_managed() {
     let f = Fix::new();
@@ -498,8 +482,7 @@ fn clear_is_a_noop_when_nothing_is_managed() {
     assert!(f.snap_exists(&p));
 }
 
-/// bro `apply creates settings.json when absent, clear removes empty env`, and the
-/// brief's `clear_restores_and_drops_empty_env`.
+/// Apply creates `settings.json` when absent, clear removes the empty `env`.
 #[test]
 fn clear_restores_and_drops_empty_env() {
     let f = Fix::new();
@@ -514,7 +497,6 @@ fn clear_restores_and_drops_empty_env() {
     assert!(!f.snap_exists(&p));
 }
 
-/// bro `apply twice keeps the original snapshot`.
 #[test]
 fn apply_twice_keeps_the_original_snapshot() {
     let f = Fix::new();
@@ -538,8 +520,7 @@ fn apply_twice_keeps_the_original_snapshot() {
 
 // ---- pins ----
 
-/// bro `apply does not snapshot bro's Haiku pin when no state file survived`, and the
-/// brief's `own_pins_never_snapshotted`.
+/// A Haiku pin we or the replaced tool wrote is never snapshotted, also with no snapshot left.
 #[test]
 fn own_pins_never_snapshotted() {
     let f = Fix::new();
@@ -569,7 +550,7 @@ fn own_pins_never_snapshotted() {
     assert_eq!(settings(&p), json!({}));
 }
 
-/// Same for a pooltime/bro-managed context value (the marker proves it) when the
+/// Same for a managed context value (the marker proves it) when the
 /// snapshot was lost; a bare matching number without a marker stays the user's.
 #[test]
 fn own_context_value_never_snapshotted() {
@@ -765,7 +746,6 @@ fn drop_old_pins_removes_only_pooltimes_own() {
     assert!(!r.settings_json.exists());
 }
 
-/// bro `a future derived Sonnet pin is recognised as bro's when no snapshot survived`.
 #[test]
 fn future_sonnet_pin_recognised_as_ours_when_no_snapshot_survived() {
     let f = Fix::new();
@@ -782,8 +762,7 @@ fn future_sonnet_pin_recognised_as_ours_when_no_snapshot_survived() {
 
 // ---- skip-unchanged / snapshot handling ----
 
-/// bro `apply leaves settings.json byte-for-byte alone when nothing changed`, and the
-/// brief's `unchanged_env_skips_write`.
+/// Apply leaves `settings.json` byte-for-byte alone when nothing changed.
 #[test]
 fn unchanged_env_skips_write() {
     let f = Fix::new();
@@ -829,7 +808,7 @@ fn snapshot_file_is_0600_in_a_0700_profiles_dir() {
     assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
 }
 
-/// An unreadable snapshot is left alone (bro: "matches the original behaviour"):
+/// An unreadable snapshot is left alone:
 /// apply still points the profile at the pool but never writes over the file and
 /// has no prior to restore; clear then sees nothing managed.
 #[test]
@@ -941,9 +920,9 @@ fn is_connected_needs_managed_snapshot_and_base_url() {
     assert!(!is_connected(&p, &f.snaps));
 }
 
-// ---- scrub (bro scrubLegacyPins / scrubManagedContext) ----
+// ---- scrub ----
 
-/// bro `scrubManagedContext removes only an inherited value proven to be bro-managed`.
+/// Only an inherited value proven to be managed goes.
 #[test]
 fn scrub_managed_context_removes_only_proven_value() {
     for marker in [
@@ -971,16 +950,16 @@ fn scrub_managed_context_removes_only_proven_value() {
     );
 }
 
-/// bro `scrubLegacyPins drops bro's Haiku pin as a unit and keeps a user Haiku pin`.
+/// An old Haiku pin goes as a unit; a user's Haiku pin stays.
 #[test]
 fn scrub_legacy_pins_drops_haiku_pin_as_a_unit_and_keeps_user_pin() {
-    let mut bros = map(json!({
+    let mut theirs = map(json!({
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 5.5 · Fastest for quick answers",
     }));
-    scrub_legacy_pins(&mut bros);
-    assert!(bros.is_empty());
+    scrub_legacy_pins(&mut theirs);
+    assert!(theirs.is_empty());
 
     let user = json!({
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
@@ -1029,7 +1008,7 @@ fn scrub_legacy_pins_recognises_historical_literals_and_shapes() {
 
 /// Snapshot lost while settings.json already holds exactly what we would write:
 /// those are ours, never "the user's", so clear must not restore a dead URL.
-/// A different port or bro's URL cannot be proven ours and is left as-is.
+/// A different port or the replaced tool's URL cannot be proven ours and is left as-is.
 #[test]
 fn own_base_url_and_token_never_snapshotted() {
     let f = Fix::new();

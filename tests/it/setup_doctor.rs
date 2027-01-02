@@ -142,7 +142,7 @@ impl Machine {
 
     fn serve(&self) -> Served {
         let mut child = procs::spawn(
-            self.command(&["serve", "--i-stopped-bro"])
+            self.command(&["serve", "--old-pool-stopped"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null()),
@@ -332,7 +332,7 @@ async fn setup_noninteractive_full_path() {
             "tokens must never be printed:\n{out}"
         );
 
-        // Step 1: no bro install, so the first account is signed in.
+        // Step 1: no accounts, so the first account is signed in.
         assert!(line_with(&out, "Signed in").contains(EMAIL), "{out}");
         assert_eq!(fake.requests_to(TOKEN_PATH).len(), 1);
         // Step 2: the service definition is written and loaded.

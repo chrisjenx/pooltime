@@ -2,19 +2,15 @@
 
 Date: 2026-11-07 · Owner: `chrisjenx` · Status: draft for approval
 
-Companion: [`2026-11-07-pooltime-parity-inventory.md`](2026-11-07-pooltime-parity-inventory.md) — the full
-behavior inventory of today's bro-cli pool. It is the "don't regress" checklist and is part of this spec.
-
 **§16 (binding implementation rules from the Fable review) overrides any earlier section it conflicts with.**
 
 ---
 
 ## 1. What this is, and why
 
-**pooltime** is a new, public, from-scratch Rust replacement for the `bro` CLI and its Bun pool server. It pools
-several LLM subscription accounts (Claude Max today, ChatGPT/Codex too, others later) behind one local
-Anthropic-compatible endpoint that Claude Code talks to. It lives in a new repo, `github.com/chrisjenx/pooltime`
-(never PR'd against upstream `JustSuperHuman/bro-cli`).
+**pooltime** is a public Rust pool for several LLM subscription accounts (Claude Max today, ChatGPT/Codex too,
+others later) behind one local Anthropic-compatible endpoint that Claude Code talks to. It lives in
+`github.com/chrisjenx/pooltime`.
 
 Why now — what actually hurts today (all verified on a live pool on 2026-11-07):
 
@@ -28,12 +24,12 @@ Why now — what actually hurts today (all verified on a live pool on 2026-11-07
 - **Errors are swallowed.** Failover lines don't say why; ~700 connection errors in the log carry no time, account,
   or request; usage-check failures say "see logs" while logging nothing.
 - **Account states unclear in the UI.**
-- bro needs Node + Bun; the user wants something faster, lighter, and easier to install and live with.
+- The user wants something light, and easy to install and live with.
 
 What the user checks day to day: **how much 7-day allowance is left across subscriptions** — because pricing and
 workload changes make usage differ a lot from week to week, and the number of subscriptions should follow it.
 
-How it is used: the pool is started once (`bro start` today) and `claude` agents run separately, in multiple Claude
+How it is used: the pool is started once and `claude` agents run separately, in multiple Claude
 Code profiles. A launcher is not needed.
 
 ### Success looks like
@@ -43,12 +39,11 @@ Code profiles. A launcher is not needed.
 2. One glance answers "how many subs' worth am I burning per week, and do I need more or fewer?"
 3. When a request fails, the user (or Claude via MCP) can see exactly what happened, per attempt.
 4. A newcomer can install and set it up from the README — or by pasting one prompt into their coding agent.
-5. Every bro behavior is either ported with a test or consciously dropped, proven by a parity checklist plus a
-   side-by-side harness against the old pool; pooltime is measurably lighter (memory, startup, added latency).
+5. It is light (memory, startup, added latency).
 
 ### Goals
 - Single static-ish Rust binary; macOS (arm64, x86_64) and Linux (x86_64, arm64).
-- Full Anthropic + Codex parity with bro's direct OAuth path (see inventory §1–§6).
+- Full Anthropic + Codex support over direct OAuth.
 - Provider plug-in architecture so Grok etc. can be added as one module.
 - Clear account health, expiry countdowns, proactive alerts, seamless re-login.
 - Weekly "subs burned" analytics with history.
@@ -63,7 +58,7 @@ Code profiles. A launcher is not needed.
   mode dispatches background sessions through the `claude` CLI; see `2026-11-30-fleet.md`.
 - The legacy CLI-subprocess backend and the OpenAI-format `/v1/chat/completions` endpoint (it only worked through
   that legacy path). The architecture should allow an OpenAI-format *inbound* adapter later.
-- Alternative routing strategies (`expiring`, `headroom`) — only the default weighted strategy is ported.
+- Alternative routing strategies (`expiring`, `headroom`) — only the default weighted strategy.
 - Long-lived (`setup-token`-style, 1-year, inference-only) tokens — **parked**, see §13.
 - Any telemetry leaving the machine, except opt-in fleet mode reporting to the user's own server
   (`2026-11-30-fleet.md`).
@@ -72,7 +67,7 @@ Code profiles. A launcher is not needed.
 - An account dies and nothing tells the user.
 - Prompts, responses, or tokens written to logs or the journal.
 - Unbounded disk growth.
-- Regressing a hard-won streaming/failover quirk (inventory) — e.g. benching an account on a header-less 429,
+- Regressing a hard-won streaming/failover quirk — e.g. benching an account on a header-less 429,
   erroring a response stream after client disconnect, pull-driven keep-alives, altering Anthropic SSE bytes.
 - Claude Code left pointing at a dead endpoint.
 - Using browser profiles per account (user found this too aggressive).
@@ -84,10 +79,10 @@ Code profiles. A launcher is not needed.
 | Topic | Decision |
 |---|---|
 | Name | **pooltime** — repo, binary, command. Repo `github.com/chrisjenx/pooltime`. |
-| Language | Rust, rewrite from scratch (not a line-by-line port); improve as we go. |
+| Language | Rust. |
 | Audience | **Public**; others must be able to install it. |
 | Platforms | macOS + Linux. Windows explicitly not wanted. |
-| Providers | Carry over Codex/ChatGPT at full parity; design for future providers (Grok…). |
+| Providers | Codex/ChatGPT as well as Claude; design for future providers (Grok…). |
 | Launch model | **No launcher.** Pool runs as a background service; user runs plain `claude`. |
 | Startup | Start at login, as a user choice. |
 | Claude Code profiles | Manage an explicit list. For example: `~/.claude-personal` and `~/.claude` (default) connected; `~/.claude-work` left off. |
@@ -98,8 +93,7 @@ Code profiles. A launcher is not needed.
 | MCP scope | Check usage; see which accounts need re-login (and start re-login); tweak priority/weight (e.g. burn an account sooner). |
 | Debugging | Builder adds what's needed (proposal accepted: journal, timeline, structured logs, doctor). |
 | Retention | Nothing grows forever; everything capped/pruned. |
-| Validation | Parity checklist + side-by-side harness + live shadow run + perf numbers (proposal accepted). |
-| Cutover milestone | **Milestone 1 = full working pooling proxy at parity with bro, including Claude Code settings management and the dashboard UI.** The user switches off bro after M1 passes validation (§11). The extra improvements come in follow-up milestones (§14). |
+| Milestone | **Milestone 1 = full working pooling proxy, including Claude Code settings management and the dashboard UI.** The extra improvements come in follow-up milestones (§14). |
 | Distribution | `curl \| sh` install script and/or Homebrew. **No signed/notarized macOS app**, no Apple publishing. |
 
 ---
@@ -110,7 +104,7 @@ Code profiles. A launcher is not needed.
 - Install: GitHub Release prebuilt binaries; Homebrew tap (`brew install chrisjenx/tap/pooltime`); `curl | sh`
   installer; `cargo install pooltime`.
 - `pooltime setup` — interactive, idempotent wizard:
-  1. Import from bro if `~/.claude-max-pool` / `~/.bro` exist (offer), else add first account (sign-in).
+  1. Add a first account (sign-in).
   2. Offer to install the background service (launchd LaunchAgent on macOS, systemd `--user` unit on Linux).
   3. Choose Claude Code profiles to connect (auto-detect `~/.claude*` dirs containing `settings.json`, plus
      `$CLAUDE_CONFIG_DIR`); show current state of each.
@@ -134,7 +128,6 @@ pooltime disconnect [<profile>...]     # restore each profile's prior settings
 pooltime models list|refresh
 pooltime statusline                    # prints the status line segment (for Claude Code statusLine)
 pooltime doctor
-pooltime import bro                    # migrate from bro-cli state
 pooltime logs [--follow] [--request <id>]
 ```
 
@@ -162,11 +155,11 @@ Each state shows **since when** and **why** (the classified reason). Model-scope
 is shown as a badge, not an account state. Dead accounts never display stale usage as healthy headroom.
 
 ### Expiry awareness
-- Read `refreshTokenExpiresAt` (Anthropic) at import/login, and track `refresh_token_expires_in` from token
+- Read `refreshTokenExpiresAt` (Anthropic) at login, and track `refresh_token_expires_in` from token
   responses using Claude Code's rule (stored expiry = `min(old, new)`; default 30 days if absent).
 - Mark an account **Needs login** at its expiry time proactively, not on the next failed refresh.
 - Codex: use whatever expiry signal exists; otherwise detect death by `invalid_grant` / `refresh_token_reused` on
-  refresh (bro lacks this).
+  refresh.
 
 ### Alerts
 - **Dashboard**: banner ("2 accounts need login · 1 expires today [Re-login all]"); broken/expiring accounts sort
@@ -187,7 +180,7 @@ is shown as a badge, not an account state. Dead accounts never display stale usa
   at `https://platform.claude.com/v1/oauth/token` (JSON). Exact parameter set/values to be lifted from current
   Claude Code (verified present in Claude Code 2.1.319's `sEo` authorize-URL builder: `orgUUID`, `login_hint`,
   `login_method` params exist).
-- The account's email is captured at first login/import (via the OAuth profile endpoint or token response) and
+- The account's email is captured at first login (via the OAuth profile endpoint or token response) and
   stored with the account.
 - After exchange, pooltime **verifies the identity** (email/org) matches the account; on mismatch it refuses to save,
   explains ("you're signed in to claude.ai as X; sign out and sign in as Y"), and offers to retry.
@@ -205,7 +198,7 @@ is shown as a badge, not an account state. Dead accounts never display stale usa
 
 ### Credential hardening
 - pooltime owns its credential store (its own dir, files mode 0600); no dependency on Claude Code config dirs or the
-  macOS Keychain at runtime. (Import still reads bro's files/Keychain items.)
+  macOS Keychain at runtime.
 - Atomic writes (temp + fsync + rename) for every state file.
 - Single-writer guarantee: one refresh in flight per account, and a cross-process lock so two pooltime processes
   can't refresh the same account.
@@ -238,8 +231,7 @@ is shown as a badge, not an account state. Dead accounts never display stale usa
   JSON lines in files; rotated by size and age. Optional time-boxed debug mode that captures request/response
   *headers* (secrets redacted) — never bodies.
 - **Error classification everywhere**: DNS, TLS, connect, reset, idle timeout, deadline vs upstream 4xx/5xx
-  classes. No swallowed errors; every catch either handles, classifies+records, or propagates. (Inventory §10 lists
-  the specific bro gaps to close.)
+  classes. No swallowed errors; every catch either handles, classifies+records, or propagates.
 - **Dashboard**: "Recent requests" (filter errors; click → attempt chain), events timeline, per-account error rate
   and latency percentiles, storage used.
 - **MCP**: "why did my last request fail", "connection errors today".
@@ -277,19 +269,15 @@ One internal management layer; three front-ends that can never disagree.
 
 ## 8. Claude Code integration
 
-- `connect`/`disconnect` per profile, managing the `env` block of `<profile>/settings.json` exactly as inventory §6
-  describes (per-profile snapshot, backfill, never snapshot own pins, restore on disconnect, skip unchanged writes),
-  but with **atomic writes**.
+- `connect`/`disconnect` per profile, managing the `env` block of `<profile>/settings.json` (per-profile snapshot,
+  backfill, never snapshot own pins, restore on disconnect, skip unchanged writes), with **atomic writes**.
 - Catalog-derived Sonnet/Haiku pins, Fable cache-row rewrite in `<profile>/.claude.json`, max-context key, legacy
-  pin scrubbing — ported as-is (inventory §6), including "unreachable catalog → change nothing".
-- **All connected profiles are kept in sync** whenever the catalog changes (bro only refreshed the profile it was
-  run from; the others could stay stale for weeks).
+  pin scrubbing, including "unreachable catalog → change nothing".
+- **All connected profiles are kept in sync** whenever the catalog changes, not only the one a command ran from.
 - Claude Code has no fallback for an unreachable base URL: profiles are only left connected while the service is
   installed; `service uninstall` disconnects all profiles; `doctor` and the status line flag "connected but pool
   down".
 - Status line segment and MCP registration are added per connected profile, composing with existing config.
-- Import hands over bro's existing override snapshots (`~/.bro/pool-settings*.json`) so `disconnect` still restores
-  the user's original pre-bro values.
 
 ---
 
@@ -302,50 +290,17 @@ One internal management layer; three front-ends that can never disagree.
   health, alerts, analytics, journal, dashboard, MCP must not contain provider-specific branches beyond data.
 - **Inbound** is Anthropic `/v1/messages` + `/v1/models` (+ health). Inbound format as a seam so an OpenAI-format
   front door can be added later.
-- Streaming invariants (inventory §1, §4): Anthropic SSE bytes forwarded unchanged post-commit; pre-commit buffer
+- Streaming invariants: Anthropic SSE bytes forwarded unchanged post-commit; pre-commit buffer
   64 KiB; keep-alives (Codex) driven by a timer independent of upstream reads; terminal event closes immediately;
   client disconnect never surfaces as an error or crash; idle watchdogs instead of blunt fetch timeouts.
 - State: one SQLite DB for journal, timeline, usage history, alert de-dup; small files (or DB) for account creds
   and config. All writes crash-safe.
-- Config: one TOML config file with documented defaults; env overrides (`POOLTIME_*`). Default port: builder's call
-  (avoid colliding with bro's 3456 so both can run during the shadow run).
+- Config: one TOML config file with documented defaults; env overrides (`POOLTIME_*`). Default port: builder's call.
 - Graceful drain on SIGTERM (up to 10 min, second signal forces); `/health` proves identity before anyone trusts or
   kills a listener.
 
 ---
 
-## 10. Migration from bro
-
-`pooltime import bro` (also offered by `setup`):
-- Accounts from `~/.claude-max-pool/accounts/*`: Anthropic creds from `.credentials.json` or the macOS Keychain item
-  `Claude Code-credentials-<sha256(dir)[:8]>`; `refreshTokenExpiresAt`; Codex `openai-auth.json`; `routing.json`
-  priority/weight.
-- `usage.json` markers/snapshots (so dead accounts stay dead), `models.json` routes + mappings, `tuning.json`.
-- `~/.bro/pool-settings*.json` override snapshots → pooltime's per-profile snapshots.
-- Import is read-only on bro's files. Note the rotation hazard: once pooltime refreshes an imported account, bro's
-  copy is stale — so import should make clear bro must be stopped (`bro pool down`) before pooltime serves those
-  accounts, except during the shadow run (§11), where the two must not share accounts *or* must accept that only
-  one refreshes (builder decides; simplest: shadow run uses re-logged or a subset of accounts).
-
----
-
-## 11. Validation (proving no regression)
-
-1. **Parity checklist** `docs/parity.md` in the pooltime repo: every item in the inventory and every bro test
-   (~650) mapped to a pooltime test or marked dropped-with-reason.
-2. **Differential harness** (bro hard-codes some Codex URLs in `pool/src/upstream/codex-constants.ts` /
-   `codex-models.ts`; adding env overrides to the user's bro fork so it can point at the fake upstream is fine):
-   a fake Anthropic + Codex upstream that replays scripted scenarios (quota 429, header-less
-   429 refusal, overload with/without retry-after, 403 billing vs generic, invalid_grant, mid-stream cut, client
-   disconnect, Codex reasoning round-trip, oversized `response.created`, silent upstream needing keep-alives,
-   cross-provider fallback…) against both bro and pooltime, diffing what the client receives (byte-for-byte where
-   passthrough is required) and the resulting account state.
-3. **Live shadow run**: pooltime on a different port with real accounts; a few real Claude Code sessions pointed at
-   it; compare journals/behavior before cutover.
-4. **Performance**: memory at idle and under load, startup time, added latency (TTFB overhead) — bro vs pooltime,
-   numbers recorded in the repo.
-
----
 
 ## 12. Documentation
 
@@ -353,7 +308,7 @@ One internal management layer; three front-ends that can never disagree.
   accounts is the user's responsibility under each provider's terms), "paste this into your coding agent to set me
   up" prompt.
 - `docs/`: short task-focused pages — install, add account, re-login, read the dashboard, connect Claude Code
-  profiles, debug a failed request, configuration reference, retention, migrating from bro, adding a provider
+  profiles, debug a failed request, configuration reference, retention, adding a provider
   (contributors), architecture overview.
 - LLM-friendly: `AGENTS.md` (build/test/architecture for coding agents working on the repo) and `llms.txt` with
   exact, copy-pasteable, non-interactive setup steps (flags for every wizard prompt).
@@ -376,20 +331,19 @@ One internal management layer; three front-ends that can never disagree.
 
 ## 14. Milestones
 
-**M1 — parity & cutover (user switches off bro after this).** Full working pool at parity with bro:
+**M1 — full working pool:**
 - Anthropic + Codex proxying, routing, failover, streaming invariants, usage/rate-limit tracking, model table,
-  mappings, classifier, catalog discovery (inventory §1–§5), on the provider-trait architecture (§9) from day one.
-- Account management: add/login/import/remove/priority/weight. pooltime's own sign-in flows are needed here anyway
+  mappings, classifier, catalog discovery, on the provider-trait architecture (§9) from day one.
+- Account management: add/login/remove/priority/weight. pooltime's own sign-in flows are needed here anyway
   (it no longer shells out to `claude`); `login_hint` + identity check are cheap to include.
 - Claude Code settings management for multiple profiles (§8), including keeping all connected profiles in sync.
-- Dashboard UI at least at bro's level (overview, routing, settings, account detail).
-- Background service install, `doctor` basics, `import bro`.
+- Dashboard UI (overview, routing, settings, account detail).
+- Background service install, `doctor` basics.
 - Correctness hardening that is part of "working" rather than an extra: atomic writes, no swallowed errors,
   structured logs with request IDs, bounded log rotation, Codex dead-login detection.
-- Validation gate (§11): parity checklist complete, differential harness green, shadow run done, perf numbers.
 - Minimal README + install script/Homebrew so it can be installed the way users will install it.
 
-**Follow-ups (after cutover), roughly in order of the user's pain:**
+**Follow-ups, roughly in order of the user's pain:**
 1. Account health states, expiry countdowns, proactive Needs-login, dashboard banner, `relogin --expiring/--all`.
 2. Alerts: status line segment, macOS notifications.
 3. Request journal + account timeline + debugging views + `doctor` full + retention/downsampling.
@@ -407,16 +361,16 @@ the journal, timeline, and history).
 
 Crate choices; internal module layout; DB schema; exact CLI flag names and dashboard layout within the intent
 above; default port; exact retention numbers within the stated shape; how "Erroring" thresholds are computed;
-whether "Disabled" state ships in v1; how the shadow run avoids double-refreshing shared accounts; Homebrew tap
+whether "Disabled" state ships in v1; Homebrew tap
 mechanics; dashboard visual design (must keep states unambiguous and the 7-day picture first).
 
 ### Calls I made (not explicitly decided by the user — check these)
 - MIT license; Homebrew tap + curl installer + cargo.
 - Notifications via `terminal-notifier` when present (clickable), `osascript` fallback (not clickable).
 - Headless/SSH sign-in fallback (paste-code for Claude; documented port-forward for Codex).
-- What goes in M1 vs follow-ups beyond "proxy parity + settings + UI" (§14) — e.g. I put structured logging,
+- What goes in M1 vs follow-ups beyond "proxy + settings + UI" (§14) — e.g. I put structured logging,
   atomic writes, and Codex dead-login detection in M1 as correctness; health states/alerts/analytics/MCP after.
-- Drop `/v1/chat/completions`, legacy CLI backend, non-default routing strategies, the launcher.
+- Drop `/v1/chat/completions`, the CLI backend, non-default routing strategies, the launcher.
 - Timed (auto-reverting) weighting overrides via MCP/CLI.
 - MCP can't remove accounts, read tokens, or change Claude Code connection.
 - Management API/MCP require a local key; bind 127.0.0.1.
@@ -431,7 +385,7 @@ mechanics; dashboard visual design (must keep states unambiguous and the 7-day p
 
 ## 16. Binding implementation rules (from the Fable review, 2026-11-07)
 
-These override earlier sections where they conflict. User-decided scope (M1 = proxy parity + settings + dashboard;
+These override earlier sections where they conflict. User-decided scope (M1 = proxy + settings + dashboard;
 everything else eventually built) is unchanged; the review's suggested scope cuts were **not** adopted except where
 noted.
 
@@ -442,10 +396,9 @@ noted.
   `login_hint` selects/pre-fills the account. (S2) check whether Anthropic rotates refresh tokens on refresh
   (compare stored refresh token before/after on one account). Record results in `docs/spikes.md`; adjust only the
   affected tasks.
-- **M1a** Anthropic proxy + accounts + settings/profiles + import + dashboard (Claude-only cutover possible).
-  **M1b** Codex translation/catalog/login. **M1c** differential harness + perf numbers + shadow run → cutover.
+- **M1a** Anthropic proxy + accounts + settings/profiles + dashboard.
+  **M1b** Codex translation/catalog/login.
 - The dashboard's **7-day-left per account + pool total** (current snapshots only) is in M1; history/forecast later.
-- Parity doc maps **by inventory item**, citing the bro test names that cover it (not 650 separate rows).
 
 ### Profiles & Claude Code files
 - A profile is `{settings_dir, claude_json_path}`: `claude_json_path = ~/.claude.json` when
@@ -478,9 +431,9 @@ noted.
   as "≈", never used to sideline).
 - Refresh failure classes include `invalid_grant`, `refresh_token_reused` (Codex), "account on hold"
   (`oauth_refresh_account_on_hold` → billing), network, 5xx, other. Refresh timeout: 30 s (Claude Code's value).
-- Identity: at import/login, `GET {api_base}/api/oauth/profile` (Bearer, Claude Code UA, `Cache-Control: no-cache`)
+- Identity: at login, `GET {api_base}/api/oauth/profile` (Bearer, Claude Code UA, `Cache-Control: no-cache`)
   → store `account.uuid`, `account.email`, `organization.uuid`. Match on `account.uuid` (email for display and
-  `login_hint`). Accounts with no baseline (e.g. dead at import): first login shows the email and asks to bind;
+  `login_hint`). Accounts with no baseline: first login shows the email and asks to bind;
   verification enforced afterwards.
 - **All sign-in flows run inside the daemon** via the management API (the daemon opens the browser with
   `open`/`xdg-open`); `pooltime accounts login` is a thin client; in-process only when no daemon is running.
@@ -497,7 +450,7 @@ noted.
 - SSE parser handles `\n`, `\r\n`, `\r`, multi-line `data:`, comment lines, 8 MiB line cap.
 - Pre-commit buffering is bounded by size (64 KiB) **and** by the idle watchdog. `message_start` commits; `ping`
   never does. Codex exception: the Codex stream commits on the first content frame (not `message_start`) so a
-  created→failed upstream can fail over; see `docs/parity.md`.
+  created→failed upstream can fail over.
 - Response bodies are produced by a spawned task feeding a channel; keep-alive pings come from an interval in that
   task and never await upstream. Client disconnect = channel send fails → `client_cancelled`: release reservation
   (via `Drop` guard), journal it, **never** record an account error. No state mutation may live after an `.await`
@@ -517,26 +470,6 @@ noted.
 - `pooltime open` / `setup` print `http://127.0.0.1:<port>/?k=<key>`; the server exchanges it for an HttpOnly,
   SameSite=Strict cookie. Reads may be unauthenticated; all mutations require cookie or key. Reject requests whose
   `Host`/`Origin` isn't `127.0.0.1:<port>` / `localhost:<port>` (DNS rebinding). No CORS.
-
-### Import & shadow run
-- Snapshot mapping: `~/.bro/pool-settings.json` ↔ `~/.claude`; `pool-settings.<stem>.<sha256(resolved dir)[:8]>.json`
-  where stem = basename with leading dots stripped. Unmatched snapshots (e.g.
-  `pool-settings.<stem>.<hash>.json` of a profile that is gone) are reported as orphans, not applied. Restore
-  semantics: `null` → delete key; drop empty `env`.
-- `usage.json` `deadRefreshToken` is a fingerprint (sha256[:16]) of the rejected refresh token: seed
-  `needs_login` only if it matches the current token.
-- Sticky-session keys import as `anthropic:<full metadata.user_id string>` (then hashed per the privacy rule).
-- Keychain read via `security find-generic-password -s "Claude Code-credentials-<sha256(dir)[:8]>" -w` (may prompt).
-- Import never deletes bro's files or Keychain items; it prints a cleanup command.
-- **Shadow run uses a disjoint account set** (e.g. two accounts re-logged into pooltime only). `pooltime serve`
-  refuses to serve imported accounts while a bro pool answers `/health` on its port unless `--i-stopped-bro`.
-
-### Differential harness
-- Compare **semantic SSE event sequences** + status + selected headers + resulting account state, with an explicit
-  allowlist of expected differences (`X-Pool-Account`, request ids, `date`, ping timing, and every intended fix in
-  inventory §10). Byte-exactness of Anthropic passthrough is asserted by pooltime unit tests, not by the harness.
-- bro already honors `ANTHROPIC_API_BASE_URL` and `CLAUDE_OAUTH_TOKEN_URL`; the bro-fork patch only needs env
-  overrides for the Codex URLs (`codex-constants.ts`, `codex-models.ts`). It's a dedicated plan task.
 
 ### Service
 - launchd plist: `RunAtLoad`, `KeepAlive`, `ThrottleInterval`, `ExitTimeOut` = 600, stdout/stderr to pooltime's log

@@ -781,7 +781,7 @@ pub(crate) async fn routing(
 
 /// Clear a billing block and re-poll usage now, so a reactivated subscription rejoins the
 /// rotation without waiting for the sweeper. If it is still not entitled the block returns.
-/// An account whose stored state was unreadable (`unverified`, INV §10.9) first gets a forced
+/// An account whose stored state was unreadable (`unverified`) first gets a forced
 /// token refresh, so it can self-heal even when usage polling is off: success marks it verified,
 /// `invalid_grant` re-establishes its dead marker, a transient failure leaves it unverified.
 async fn recheck(State(app): State<Arc<AppState>>, Path(raw): Path<String>) -> Response {

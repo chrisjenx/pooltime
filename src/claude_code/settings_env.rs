@@ -1,6 +1,5 @@
 //! Point a Claude Code profile's `settings.json` `env` block at the pool, and
-//! undo it exactly (INV §6; port of bro `settings.js` `applyPoolEnv` /
-//! `clearPoolEnv`). Only `env` is touched; every other setting is preserved.
+//! undo it exactly. Only `env` is touched; every other setting is preserved.
 //!
 //! Reversibility rests on a per-profile snapshot ([`super::snapshot`]) of the
 //! user's prior values for every managed key, taken once and backfilled for keys
@@ -17,7 +16,7 @@ use serde_json::{Map, Value};
 use super::safe_write::read_top_key;
 use super::scrub::{
     context_is_managed, derived_pin_keys, is_pin_value, own_pin_keys, release_pins,
-    AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY, MARKER_KEY, PIN_KEYS,
+    AUTO_COMPACT_KEY, CONTEXT_KEY, MARKER_KEY, OLD_MARKER_KEY, PIN_KEYS,
 };
 use super::snapshot::{self, Snapshot, SnapshotState};
 use super::{patch_json, patch_json_mode, Profile};
@@ -27,10 +26,10 @@ use crate::fsutil::{Busy, WriteOutcome};
 const BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
 const AUTH_TOKEN_KEY: &str = "ANTHROPIC_AUTH_TOKEN";
 
-/// Every `env` key pooltime manages (INV §6): the connection pair, the context
+/// Every `env` key pooltime manages: the connection pair, the context
 /// fallback and its marker, the model pin keys (no longer written; an earlier
 /// version's pins are removed), and the retired auto-compact window.
-/// bro's own marker (`BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS`) is additionally
+/// The replaced tool's marker ([`OLD_MARKER_KEY`]) is additionally
 /// treated as managed for snapshot/cleanup, but is never written.
 pub const MANAGED_KEYS: &[&str] = &[
     BASE_URL_KEY,
@@ -52,9 +51,9 @@ pub const MANAGED_KEYS: &[&str] = &[
     AUTO_COMPACT_KEY,
 ];
 
-/// Managed keys plus bro's marker: what snapshot, restore and cleanup cover.
+/// Managed keys plus the replaced tool's marker: what snapshot, restore and cleanup cover.
 fn cleanup_keys() -> impl Iterator<Item = &'static str> {
-    MANAGED_KEYS.iter().copied().chain([BRO_MARKER_KEY])
+    MANAGED_KEYS.iter().copied().chain([OLD_MARKER_KEY])
 }
 
 /// The full `env` mutation, in one place so apply and any dry-run report agree.
@@ -89,16 +88,16 @@ fn env_of(settings: &Map<String, Value>) -> anyhow::Result<Option<Map<String, Va
 }
 
 /// The value to remember as the user's own for `k`: `null` when absent or when
-/// it is recognisably ours (a pin we or bro wrote, a marker-proven context
+/// it is recognisably ours (a pin we or the replaced tool wrote, a marker-proven context
 /// value, a marker, or exactly the base URL / token we are about to write), so
 /// our own values are never restored as "the user's". A URL on a different port
-/// (the daemon moved) or bro's URL cannot be proven ours and is kept as found.
+/// (the daemon moved) or the replaced tool's URL cannot be proven ours and is kept as found.
 fn snapshot_value(k: &str, env: &Map<String, Value>, block: &EnvBlock) -> Value {
     let Some(v) = env.get(k) else {
         return Value::Null;
     };
     let ours = match k {
-        MARKER_KEY | BRO_MARKER_KEY => true,
+        MARKER_KEY | OLD_MARKER_KEY => true,
         BASE_URL_KEY => v.as_str() == Some(block.base_url.as_str()),
         AUTH_TOKEN_KEY => v.as_str() == Some(block.auth_token.as_str()),
         CONTEXT_KEY => context_is_managed(env),
@@ -117,7 +116,7 @@ fn snapshot_value(k: &str, env: &Map<String, Value>, block: &EnvBlock) -> Value 
 ///
 /// Snapshot handling: absent -> created (0600, in a 0700 `run/profiles`);
 /// present -> backfilled; present but unreadable -> left untouched, and the
-/// apply proceeds with *no* prior to restore (bro's behaviour: the user asked to
+/// apply proceeds with *no* prior to restore (the user asked to
 /// connect, and overwriting the corrupt file could destroy whatever it holds).
 /// A corrupt `settings.json` or a non-object `env` is an error and nothing is
 /// written. `Ok(GaveUp)` means Claude Code kept rewriting the file; the snapshot
@@ -250,7 +249,7 @@ pub fn drop_old_pins(p: &Profile, snaps: &Paths) -> anyhow::Result<WriteOutcome>
 ///
 /// Keys without a prior entry (a snapshot written before the key was managed):
 /// the connection pair and the markers are removed; pin keys only when the value
-/// is a recognisable bro/pooltime pin; the context value only when a marker
+/// is a recognisably written pin; the context value only when a marker
 /// proves it is ours; the retired auto-compact window is left alone. Anything
 /// else could be the user's own.
 ///
@@ -308,7 +307,7 @@ fn clear_once(
             }
             None => {
                 let ours = match k {
-                    BASE_URL_KEY | AUTH_TOKEN_KEY | MARKER_KEY | BRO_MARKER_KEY => true,
+                    BASE_URL_KEY | AUTH_TOKEN_KEY | MARKER_KEY | OLD_MARKER_KEY => true,
                     CONTEXT_KEY => ctx_ours,
                     _ => false,
                 };
@@ -357,8 +356,8 @@ mod tests {
             assert!(MANAGED_KEYS.contains(k), "{k}");
         }
         assert!(MANAGED_KEYS.contains(&MARKER_KEY));
-        assert!(!MANAGED_KEYS.contains(&BRO_MARKER_KEY));
-        assert!(cleanup_keys().any(|k| k == BRO_MARKER_KEY));
+        assert!(!MANAGED_KEYS.contains(&OLD_MARKER_KEY));
+        assert!(cleanup_keys().any(|k| k == OLD_MARKER_KEY));
         let mut seen = std::collections::HashSet::new();
         assert!(cleanup_keys().all(|k| seen.insert(k)), "duplicate key");
     }

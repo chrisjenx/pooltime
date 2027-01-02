@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Directory name of bro's pool config dir; never a Claude Code profile.
+/// Directory name of the replaced tool's pool; never a Claude Code profile.
 const POOL_DIR: &str = ".claude-max-pool";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl Profile {
 }
 
 /// `home/.claude` and `home/.claude-*` directories that contain a
-/// `settings.json`, excluding bro's `.claude-max-pool`, sorted by directory
+/// `settings.json`, excluding `.claude-max-pool` (the pool directory of the tool pooltime replaced), sorted by directory
 /// name (so `.claude` comes first).
 pub fn discover(home: &Path) -> Vec<Profile> {
     let Ok(entries) = std::fs::read_dir(home) else {

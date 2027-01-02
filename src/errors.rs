@@ -151,7 +151,7 @@ impl FailReason {
         }
     }
 
-    /// Whether failing over to the *other* provider is sensible (INV §5): quota,
+    /// Whether failing over to the *other* provider is sensible: quota,
     /// surfaced overload, and transport failures yes; `UpstreamRejected` never
     /// (the request itself is bad, the other provider would reject it too). A failed DNS lookup
     /// and a passing refresh failure are (the other provider is another host).

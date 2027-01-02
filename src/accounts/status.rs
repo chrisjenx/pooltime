@@ -1,4 +1,4 @@
-//! Per-account runtime state, status derivation and persistence (INV §2-§3, §10.1).
+//! Per-account runtime state, status derivation and persistence.
 //!
 //! [`StateBook`] is the in-memory map of [`AccountState`] with write-through to the
 //! `account_state` table. Status is *derived* from state on demand ([`AccountStatus`]);
@@ -334,7 +334,7 @@ pub struct AccountState {
     pub billing_blocked_at: Option<OffsetDateTime>,
     /// `sha256(rejected refresh token)[..16]` (hex); a re-login clears it.
     pub dead_refresh_fp: Option<String>,
-    /// Set when this account's persisted row was unreadable at load (INV §10.9): the lost row may
+    /// Set when this account's persisted row was unreadable at load: the lost row may
     /// have held `dead_refresh_fp`, so the account fails closed (`NeedsLogin`) until a successful
     /// poll, token refresh, or re-login clears it, or a rejected refresh token replaces it.
     pub unverified: bool,
@@ -504,7 +504,7 @@ fn last_needed_login(store: &Store) -> anyhow::Result<Vec<AccountId>> {
 
 impl StateBook {
     /// Load every persisted row. A row that fails to parse never fails startup, but it also
-    /// never yields `Ready` (it may have held the dead-token marker, INV §10.9): its raw text is
+    /// never yields `Ready` (it may have held the dead-token marker): its raw text is
     /// copied to `account_state_quarantine`, the row is replaced with an `unverified` state
     /// (status `NeedsLogin`, reason `state_unreadable`), and a `warn` names the account id only.
     /// The account recovers on its next successful usage poll or token refresh (the sweeper still
@@ -714,7 +714,7 @@ impl StateBook {
     }
 
     /// Earliest future reset among the account-wide windows the stored snapshot reports spent,
-    /// with its key (bro `blockingWindowReset`).
+    /// with its key.
     pub fn blocking_window(
         &self,
         id: &AccountId,
@@ -851,7 +851,7 @@ impl StateBook {
     }
 
     /// Whether this account's persisted state was unreadable at load and nothing has proven it
-    /// healthy since (INV §10.9). The usage sweeper keeps polling such accounts so they recover.
+    /// healthy since. The usage sweeper keeps polling such accounts so they recover.
     pub fn is_unverified(&self, id: &AccountId) -> bool {
         self.lock().get(id).is_some_and(|e| e.state.unverified)
     }
@@ -896,7 +896,7 @@ impl StateBook {
     }
 
     /// Replace the duration-keyed windows with a whole-account header snapshot (Codex
-    /// `x-codex-*`, bro replace mode): a window it no longer reports is dropped, non-duration
+    /// `x-codex-*`, replace mode): a window it no longer reports is dropped, non-duration
     /// windows carry over. Unlike [`StateBook::replace_poll_snapshot`] nothing but the snapshot
     /// changes. Callers skip empty snapshots (they would wipe the known windows).
     pub fn replace_header_snapshot(&self, id: &AccountId, s: RateLimitSnapshot) {

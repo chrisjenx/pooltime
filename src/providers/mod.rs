@@ -170,8 +170,7 @@ pub trait Provider: Send + Sync {
 
 /// True when an upstream 403/error message indicates an entitlement problem
 /// (organization / subscription / billing / credit balance) rather than a generic
-/// refusal. Deliberately narrow, case-insensitive substring match (INV §1; bro
-/// `isEntitlementRefusal`): anything unmatched stays a generic access denial.
+/// refusal. Deliberately narrow, case-insensitive substring match: anything unmatched stays a generic access denial.
 pub fn is_entitlement_message(msg: &str) -> bool {
     let m = msg.to_lowercase();
     ["organization", "subscription", "billing", "credit balance"]
@@ -247,7 +246,6 @@ mod tests {
     #[test]
     fn entitlement_detection_is_narrow() {
         for (msg, want) in [
-            // From bro's anthropic.test.ts.
             (
                 "OAuth authentication is currently not allowed for this organization.",
                 true,

@@ -49,7 +49,7 @@ impl fmt::Debug for Credentials {
 }
 
 /// `credentials.json` exists but cannot be used. Never mapped to "logged out":
-/// callers surface it as an account status reason (INV §10.9).
+/// callers surface it as an account status reason.
 #[derive(Debug, thiserror::Error)]
 pub enum CredsError {
     /// `error` is a sanitized description; it never echoes file content.
