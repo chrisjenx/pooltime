@@ -467,26 +467,28 @@ fn what_was_stopped_halfway_is_taken_back() {
     let m = Mac::new(CLAUDE);
     m.start_pool();
     let before = m.theirs();
-    let begun = || {
+    let begun = |file: &str| {
         let mut t = m.assistant();
         t.shows("Turn it on? [Y/n]");
         t.keys("y\r");
         let end = Instant::now() + WAIT;
-        while !m.at("pt/fleet/view.toml").exists() {
+        while !m.at("pt/fleet").join(file).exists() {
             t.text();
             assert!(Instant::now() < end, "{}", t.text());
             std::thread::sleep(Duration::from_millis(5));
         }
         t
     };
-    let mut t = begun();
-    t.keys("\x03");
-    let text = t.shows("To try again: pooltime assistant");
-    assert!(text.contains("All of it was undone"), "{text}");
-    assert_eq!(t.ends(), Some(1));
-    m.is_as_before(&before);
-
-    drop(begun());
+    // The first while the pool restarts.
+    for file in ["alone.json", "view.toml"] {
+        let mut t = begun(file);
+        t.keys("\x03");
+        let text = t.shows("To try again: pooltime assistant");
+        assert!(text.contains("All of it was undone"), "{text}");
+        assert_eq!(t.ends(), Some(1));
+        m.is_as_before(&before);
+    }
+    drop(begun("view.toml"));
     let record = fs::read_to_string(m.at("pt/fleet/alone.json")).unwrap();
     assert!(record.contains("between"), "{record}");
     let (ok, said) = m.run(&["fleet", "off", "--yes"]);
@@ -625,6 +627,16 @@ fn what_is_in_the_way_is_said_and_nothing_is_changed() {
     t.keys("n\r");
     assert_eq!(t.ends(), Some(1));
     assert_eq!(all(), before);
+    // It joined a fleet while the question stood.
+    let mut t = m.assistant();
+    t.shows("Turn it on? [Y/n]");
+    let agent = m.at("pt/fleet/agent.toml");
+    fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    fs::write(&agent, "token = \"x\"\n").unwrap();
+    t.keys("y\r");
+    t.shows("How to set both up:");
+    assert_eq!(fs::read_to_string(&agent).unwrap(), "token = \"x\"\n");
+    assert!(!m.at("pt/fleet/alone.json").exists());
 }
 
 #[test]

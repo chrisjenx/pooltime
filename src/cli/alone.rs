@@ -400,7 +400,7 @@ fn question(profile: &str) -> [String; 2] {
 }
 
 const UNDO: &str =
-    "Undo it with: pooltime fleet off. Your phone and other machines can be added later.";
+    "Undo it with: pooltime fleet off\nYour phone and other machines can be added later.";
 const ASSISTANT: &str = "pooltime assistant";
 const OFF: &str = "pooltime fleet off";
 
@@ -488,8 +488,8 @@ pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::R
     for l in wrap(&does, 80) {
         println!("{l}");
     }
-    for l in wrap(UNDO, 80) {
-        said.grey(&l);
+    for l in UNDO.lines() {
+        said.grey(l);
     }
     println!();
     if !std::io::stdin().is_terminal() {
@@ -511,10 +511,22 @@ pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::R
         );
         return Ok(Next::Over(1));
     }
+    // Or this Mac joined a fleet: that one's files would be written over.
+    let cfg = Config::load_file(paths)?;
+    let loaded = service_loaded(&env, &SystemRunner);
+    if in_a_fleet(paths, &cfg.fleet, record.as_ref(), loaded) {
+        return Ok(Next::NotHere);
+    }
+    // Heard from here on, also while a step blocks.
+    let mut stops = stops()?;
     said.meanwhile("Turning it on. This can take a minute…");
+    let [int, term, hup] = &mut stops;
     let went = tokio::select! {
+        biased;
+        _ = int.recv() => Err(anyhow::anyhow!("it was stopped")),
+        _ = term.recv() => Err(anyhow::anyhow!("it was stopped")),
+        _ = hup.recv() => Err(anyhow::anyhow!("it was stopped")),
         went = turn_on(paths, &env, new, ports, dir) => went,
-        _ = stopped() => Err(anyhow::anyhow!("it was stopped")),
     };
     let Err(e) = went else {
         said.over();
@@ -538,20 +550,14 @@ pub async fn offer(paths: &Paths, dir: &Path, ports: Option<Ports>) -> anyhow::R
     Ok(Next::Over(1))
 }
 
-/// Ctrl+C, or the terminal is closed.
-async fn stopped() {
+/// Ctrl+C, being told to stop, and a closed terminal.
+fn stops() -> std::io::Result<[tokio::signal::unix::Signal; 3]> {
     use tokio::signal::unix::{signal, SignalKind};
-    let hear = |kind| async move {
-        match signal(kind) {
-            Ok(mut s) => drop(s.recv().await),
-            Err(_) => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        () = hear(SignalKind::interrupt()) => {}
-        () = hear(SignalKind::terminate()) => {}
-        () = hear(SignalKind::hangup()) => {}
-    }
+    Ok([
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::hangup())?,
+    ])
 }
 
 const FINISH: &str = "Finish that with: pooltime fleet off";
@@ -960,7 +966,7 @@ async fn agent_gone(paths: &Paths, env: &Env, record: &mut Record) -> anyhow::Re
     if record.service && service::runs_from(&job, env) {
         service::uninstall(&job, paths, service::Options::default())
             .context("its background service could not be removed")?;
-        let gone = async || (!service_loaded(env, &SystemRunner)).then_some(());
+        let gone = async || (!service::runs_from(&job, env)).then_some(());
         until(UP_WITHIN, gone)
             .await
             .context("its background service still runs")?;
@@ -970,11 +976,27 @@ async fn agent_gone(paths: &Paths, env: &Env, record: &mut Record) -> anyhow::Re
     if AgentConfig::path(&fleet).exists() {
         let tools = "the tools are still in Claude Code";
         let cfg = AgentConfig::load(&fleet)?;
-        super::agent::restore_held(&fleet, &cfg, false).await?;
+        let (_, all) = super::agent::restore_held(&fleet, &cfg, false).await?;
+        ensure!(
+            all,
+            "an MCP sign-in is not back in Claude Code yet: pooltime agent mcp adopt --restore"
+        );
         agent::inference::restore_direct(&cfg, record.config_dir.clone(), Some(&paths.home));
         super::agent::unbroker_all(&fleet).context(tools)?;
         let left = agent::mcp::load_fleet(&fleet, &profile.id).written;
         ensure!(left.is_none(), "{tools}");
+        // An agent that was killed may have written it without a note of it.
+        let url = tools_url(&cfg, &profile.id);
+        if profile.claude_json.exists() {
+            crate::claude_code::patch_json_keys(&profile.claude_json, 0o600, &[SERVERS], |top| {
+                let all = top.get_mut(SERVERS).and_then(Value::as_object_mut);
+                all.is_some_and(|all| {
+                    let its = all.get(FLEET_MCP_NAME);
+                    its.is_some_and(|v| is_fleet_entry(v) && v["url"] == url)
+                        && all.shift_remove(FLEET_MCP_NAME).is_some()
+                })
+            })?;
+        }
         // One that was removed by hand comes back with the next yes.
         agent::mcp::forget_fleet(&fleet, &profile.id)?;
     }
@@ -1054,7 +1076,12 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
         return Ok(1);
     };
     let env = Env::from_process(paths)?;
-    let since = record.joined_since(&fleet)?;
+    // One that can't be read is touched by nothing, and [`undo`] says so once the tokens are revoked.
+    let known = record.joined_since(&fleet);
+    let since = *known.as_ref().unwrap_or(&Since {
+        agent: true,
+        view: true,
+    });
     let view = ViewConfig::load(&fleet).ok().filter(|_| !since.view);
     let its = match AgentConfig::load(&fleet).ok().filter(|_| !since.agent) {
         Some(c) => vec![c.machine],
@@ -1109,7 +1136,7 @@ pub async fn off(paths: &Paths, yes: bool) -> anyhow::Result<i32> {
         }
     }
     println!();
-    if since.agent || since.view {
+    if known.is_ok() && (since.agent || since.view) {
         println!("This Mac joined another fleet since. What belongs to that stays as it is.\n");
     }
     if unread {
