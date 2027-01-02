@@ -310,6 +310,10 @@ data class OpenQuestion(
     val at: Long? = null,
 )
 
+/** The first question of a dialog, and how many more there are with it. */
+@Serializable
+data class DialogLine(val text: String = "", val more: Int = 0)
+
 @Serializable
 data class AskedQuestion(
     val question: String = "",
@@ -344,6 +348,8 @@ data class FleetSession(
     val dialog: String? = null,
     /** Several question dialogs of it are open: nobody knows which of them it waits at. */
     val dialogs: Boolean = false,
+    /** What its one open dialog asks, there before that has an id; null from older agents. */
+    val asked: DialogLine? = null,
     /** That dialog in full, only where the conversation doesn't have it; null from older agents. */
     val question: OpenQuestion? = null,
     /** The permission prompts of it that can be answered from here, the oldest first: their ids alone. */
