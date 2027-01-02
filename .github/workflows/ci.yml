@@ -68,6 +68,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: fmt
         run: cargo fmt --check
+      - name: the app's and server's examples only gain
+        run: python3 scripts/check-examples.py
       - name: when macOS is needed
         run: |
           sh scripts/tests/ci-needs-macos-test.sh
