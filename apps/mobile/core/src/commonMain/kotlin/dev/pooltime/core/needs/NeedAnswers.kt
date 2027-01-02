@@ -318,8 +318,9 @@ class NeedAnswers(
                 }
             }
             now = now.copy(step = GivenStep.There, there = clock(), why = null)
-            update(now) { now }
+            // Before the step is kept, which writes both at once: the app may be gone the next moment.
             arrived(now)
+            update(now) { now }
             expire(now)
             return true
         } catch (e: CancellationException) {
