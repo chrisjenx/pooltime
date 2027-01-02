@@ -67,7 +67,7 @@ pub struct AppState {
     pub debug: DebugMode,
     /// Classifier marker-drift warning throttle.
     pub drift: classifier::DriftWarner,
-    /// Round-robin cursor for exact score ties (shared by every pick, like bro's).
+    /// Round-robin cursor for exact score ties (shared by every pick).
     pub cursor: AtomicUsize,
     /// Live routing knobs (seeded from `cfg.routing`, edited by `POST /api/v1/tuning`).
     tuning: RwLock<Tuning>,

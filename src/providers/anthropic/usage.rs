@@ -1,5 +1,4 @@
-//! Ground-truth usage poll (`GET {origin}/api/oauth/usage`) and the periodic sweeper (INV §3,
-//! §10.2).
+//! Ground-truth usage poll (`GET {origin}/api/oauth/usage`) and the periodic sweeper.
 //!
 //! The endpoint reports the same data as Claude Code's `/usage`. It needs a Claude Code `User-Agent`
 //! and `anthropic-beta: oauth-2025-04-20` (anything else lands in a throttled bucket), and it is
@@ -14,7 +13,7 @@
 //! account per TTL. Failed checks are not gated (the sweeper retries them each interval).
 //!
 //! Every failure is classified ([`UsageError::label`]), recorded as the account's `usage_check`
-//! error and logged with `tracing::warn!`; nothing from the upstream body is kept (INV §10.2).
+//! error and logged with `tracing::warn!`; nothing from the upstream body is kept.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +34,7 @@ use crate::models::{family_of as model_family_of, MODEL_FAMILIES};
 use crate::providers::{is_entitlement_message, ProviderId, UsageError};
 use crate::upstream::Limits;
 
-/// Sweep cadence in production (INV §3): also once at startup.
+/// Sweep cadence in production: also once at startup.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Lower bound for the fetch timeout (config floor).
 const MIN_FETCH_TIMEOUT: Duration = Duration::from_millis(250);
@@ -359,7 +358,7 @@ async fn sweep_once(provider: &AnthropicProvider) {
         .filter(|a| a.provider == ProviderId::Anthropic)
         .filter(|a| {
             let creds_ok = matches!(provider.reg.read_creds(&a.id), Ok(Some(_)));
-            // An account whose stored state was unreadable (INV §10.9) reads `NeedsLogin` but is
+            // An account whose stored state was unreadable reads `NeedsLogin` but is
             // still polled: the poll or its token refresh is what proves it healthy again.
             let needs_login = provider.state.status(&a.id, creds_ok, now)
                 == AccountStatus::NeedsLogin
@@ -401,7 +400,7 @@ mod tests {
 
     // ---- mapper -------------------------------------------------------------
 
-    /// Trimmed from a real /api/oauth/usage capture (bro `usage.test.ts`).
+    /// Trimmed from a real /api/oauth/usage capture.
     fn sample() -> Value {
         json!({
             "five_hour": {"utilization": 39.0, "resets_at": "2026-07-13T07:59:59.883087+00:00"},
@@ -954,7 +953,7 @@ mod tests {
         assert!(fx.usage_check(&dead.id).is_none());
     }
 
-    /// INV §10.9 recovery: an account whose persisted state was corrupt reads `needs_login` but
+    /// Recovery: an account whose persisted state was corrupt reads `needs_login` but
     /// the sweeper still polls it, and the successful poll returns it to `ready`.
     #[tokio::test]
     async fn sweeper_polls_unverified_account_and_recovers_it() {

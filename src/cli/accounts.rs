@@ -120,7 +120,6 @@ pub enum AccountsCmd {
     /// --transfer takes the accounts out of this pool as it exports them (`accounts reclaim`
     /// puts them back). While this pool runs, a plain export is refused unless --transfer or
     /// --copy (a backup) is given.
-    /// Not the same as `pooltime import bro`, which migrates from bro-cli.
     Export(super::transfer::ExportArgs),
     /// Add the accounts and settings from an `accounts export` file (works with or without a
     /// running daemon). Existing accounts and settings are kept unless --replace.

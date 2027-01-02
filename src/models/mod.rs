@@ -33,7 +33,7 @@ pub struct RouteDef {
     pub context_window: Option<u32>,
     pub max_context_window: Option<u32>,
     pub supported_efforts: Vec<String>,
-    /// Per-route source tier -> Codex effort overrides (bro `effortMap`), sanitised on load.
+    /// Per-route source tier -> Codex effort overrides, sanitised on load.
     /// See [`effective_effort`].
     #[serde(
         default,
@@ -45,7 +45,7 @@ pub struct RouteDef {
 
 /// Codex effort to send for a source effort `tier` (`default`, `low`, ... `max`).
 ///
-/// Bro parity: when a mapping row applies (`mapping` is the active row from
+/// When a mapping row applies (`mapping` is the active row from
 /// [`ModelTable::mapping_for`]), its `effort` map **replaces** the route's `effort_map`
 /// entirely, so a tier the row lacks passes through 1:1 and the route's own map is never
 /// consulted. With no mapping row the route's `effort_map` applies. In both cases a tier

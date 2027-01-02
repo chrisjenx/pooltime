@@ -1,14 +1,14 @@
-//! Context carry (INV §4): the previous Codex turn's context size seeds the next turn's
+//! Context carry: the previous Codex turn's context size seeds the next turn's
 //! `message_start.usage.input_tokens`, so Claude Code's context meter does not read 0 while a
 //! Codex response streams (Codex reports usage only at the terminal event).
 //!
-//! Ported from bro `openai-codex.ts` (`ContextUsageCache`). An LRU of [`ContextCarry::CAPACITY`]
+//! An LRU of [`ContextCarry::CAPACITY`]
 //! entries keyed by `(session hash, route id)`. The session is the request's
 //! `metadata.user_id`; it is hashed on the way in (`routing::sessions::session_key`, the same
 //! scheme as sticky sessions) so raw user ids are never held. No session (absent or empty) never
 //! carries. The value is `input + cached + output` of the last *successful* turn with terminal
 //! input usage ([`CodexToAnthropic::context_tokens`]); `completed` and `incomplete` terminals
-//! both count, failed / cancelled / truncated streams never update it (bro parity).
+//! both count, failed / cancelled / truncated streams never update it.
 //!
 //! The handle is `Clone` (shared `Arc<Mutex<_>>`); in-memory only.
 //!
@@ -71,7 +71,7 @@ impl Default for ContextCarry {
 }
 
 impl ContextCarry {
-    /// bro `MAX_CONTEXT_USAGE_ENTRIES`.
+    /// Most entries kept.
     pub const CAPACITY: usize = 1000;
 
     pub fn new() -> Self {

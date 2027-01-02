@@ -16,7 +16,7 @@ One Rust binary. `pooltime serve` is a tokio/axum daemon on `127.0.0.1:3460` tha
 
 The CLI commands that show or change a running pool (`status`, `accounts`, `models`, `open`, bare
 `pooltime`, ...) are thin clients of the management API. Others are not: they work on files, the
-background service, releases or the fleet (`logs`, `disconnect`, `statusline`, `import bro`,
+background service, releases or the fleet (`logs`, `disconnect`, `statusline`,
 `doctor`, `secrets`, `service`, `update`, `plugin`, `server`, `agent`, `view`, `fleet`, `ssh`,
 sign-in when no daemon runs).
 
@@ -41,7 +41,6 @@ sign-in when no daemon runs).
 | `secrets/` | deploy keys from a Bitwarden collection, read through `bw` in a private state folder (`bw.rs`) with the fleet account's login kept in a private file, `~/.pooltime/secrets/creds` (`store.rs`); `run.rs` runs a command with them, its output masked (`mask.rs`); `guard.rs` the guard rules for Claude Code profiles (kept current by the fleet agent, `fleet/agent/guard_rules.rs`); `home.rs` whose home that is (the user database's, never `$HOME` alone); `fleet_login.rs` saves the fleet server's login there (the fleet agent's side is `fleet/agent/secrets_login.rs`); `Secret`, the value type that never prints. The command is `pooltime secrets setup`, `share`, `list`, `run` and `guard` (`cli/secrets.rs`, no async runtime); see [Deploy keys](secrets.md) |
 | `service/` | launchd and systemd unit rendering and control; `service restart`; `service install`'s in-place vs full-restart decision (`install`); the shared in-place supervisor upgrade (`upgrade`) |
 | `supervisor/` | `serve --supervise`: owns the port, runs worker generations, hands over on `SIGHUP`, respawns crashed workers; `proto` (control messages, `run/supervisor.json`) |
-| `import/` | `bro.rs`: plan and apply a bro-cli import |
 | `upstream.rs` | HTTP client with header-wait, per-read idle and per-attempt deadlines; no decompression |
 | `dnswatch.rs` | per-host DNS health of upstream sends: after a host's lookup fails, fail fast but let one real lookup through every 2 s (at most 5 s of skipping), one log line per host outage, lasting outages for `doctor` and the status API |
 | `sse.rs` | SSE parser (observer for Anthropic, parser for Codex translation) |
@@ -55,8 +54,7 @@ sign-in when no daemon runs).
 | `background.rs`, `util.rs` | the daemon's blocking background work; small shared helpers |
 | `fleet/` | fleet mode: `server/` (registry, placement, routes), `agent/` (the machine's side: reports, commands, moves, cleanup), `view/` (the `pooltime view` screen), `claude/` (reading and driving Claude Code), `proto.rs` (what they say to each other), `route.rs` (by the server's name or directly), `ssh/` and `tunnel/`; see [Fleet mode](fleet.md) |
 
-Outside `src/`: `web/` (dashboard), `harness/` (differential harness against bro; see
-[harness report](harness-report.md)), `tests/it/` (integration tests in one binary, in-process
+Outside `src/`: `web/` (dashboard), `tests/it/` (integration tests in one binary, in-process
 fake upstreams in `tests/support/`), `crates/` (the plugin protocol, the Slack plugin, release
 signing), `apps/mobile/` (the [phone app](mobile.md)), `plugins/` (pooltime's Claude Code plugin),
 `deploy/ansible/` ([fleet rollout](fleet-rollout.md)), `scripts/`, `packaging/homebrew/`,
@@ -156,8 +154,7 @@ and asks before ([design](specs/2026-11-13-seamless-restart.md#service-install-o
 `transferred/<time>/<name>/` (accounts an `export --transfer` took out). See
 [Install](install.md#data-directory).
 
-Related: [Adding a provider](adding-a-provider.md), [`AGENTS.md`](../AGENTS.md), [parity](parity.md),
-[performance](perf.md).
+Related: [Adding a provider](adding-a-provider.md), [`AGENTS.md`](../AGENTS.md).
 
 ## `POST /v1/messages/count_tokens`
 

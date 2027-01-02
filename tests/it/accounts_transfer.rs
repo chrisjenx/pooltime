@@ -108,7 +108,7 @@ impl Home {
 
     fn serve(&self) -> Served {
         let mut child = procs::spawn(
-            self.command(&["serve", "--i-stopped-bro"])
+            self.command(&["serve", "--old-pool-stopped"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null()),
         );

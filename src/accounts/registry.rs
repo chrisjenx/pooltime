@@ -59,8 +59,8 @@ pub struct AccountMeta {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_override: Option<TimedOverride>,
-    /// Set by `pooltime import` (credentials copied from bro). While bro's pool answers on its
-    /// port, `serve` refuses to run with such accounts unless `--i-stopped-bro` (spec §16).
+    /// Set on accounts an earlier version migrated from the pool it replaced. While that pool
+    /// answers on its port, `serve` refuses to run with such accounts unless `--old-pool-stopped`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub imported: bool,
 }
@@ -350,11 +350,11 @@ mod tests {
     fn imported_flag_defaults_false_and_round_trips() {
         let (_d, _p, reg) = setup();
         reg.upsert(meta("plain")).unwrap();
-        let mut m = meta("from-bro");
+        let mut m = meta("migrated");
         m.imported = true;
         reg.upsert(m).unwrap();
         assert!(!reg.get(&id("plain")).unwrap().imported);
-        assert!(reg.get(&id("from-bro")).unwrap().imported);
+        assert!(reg.get(&id("migrated")).unwrap().imported);
         let toml = fs::read_to_string(reg.dir(&id("plain")).join("account.toml")).unwrap();
         assert!(!toml.contains("imported"), "false is not written: {toml}");
         // A pre-existing account.toml without the key still loads.

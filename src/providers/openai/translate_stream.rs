@@ -1,8 +1,7 @@
 //! Codex Responses SSE -> Anthropic Messages SSE (INV §4 "Stream translation"). Pure and
 //! synchronous: no IO, no timers, no logging.
 //!
-//! Ported from bro `codex-translate.ts` (`CodexToAnthropicStream`); the proxy side (Task 38)
-//! owns the transport, the 64 KiB pre-commit buffer, the timer-driven keep-alive and teardown.
+//! The proxy side (Task 38) owns the transport, the 64 KiB pre-commit buffer, the timer-driven keep-alive and teardown.
 //!
 //! # Event mapping
 //! The event type is `data.type`, else the SSE `event:` name; data that is not JSON is dropped.
@@ -11,7 +10,7 @@
 //! - `response.output_item.added` -> `content_block_start` for `message` (text),
 //!   `function_call` (tool_use: id = `call_id` / `id` / `tu_<index>`, `input: {}`) and
 //!   `reasoning` (thinking). Other item types are dropped. Opening a block while one is still
-//!   open closes the old one first (bro left it dangling).
+//!   open closes the old one first.
 //! - `response.output_text.delta` -> `text_delta`; `response.function_call_arguments.delta` ->
 //!   `input_json_delta`; `response.reasoning_summary_text.delta` -> `thinking_delta`. Each only
 //!   applies to an open block of the matching kind; otherwise it is dropped.
@@ -160,7 +159,7 @@ impl StreamError {
 /// Map a Codex / OpenAI error code or type onto the Anthropic error-type set
 /// (`rate_limit_error`, `overloaded_error`, `invalid_request_error`, `authentication_error`,
 /// `permission_error`, `not_found_error`, `request_too_large`, `api_error`). Rate-limit wording
-/// in the type or `message` (bro `isRateLimit`) wins; unknown codes are `api_error`.
+/// in the type or `message` wins; unknown codes are `api_error`.
 pub fn anthropic_error_type(codex_type: &str, message: &str) -> &'static str {
     const ANTHROPIC: [&str; 8] = [
         "rate_limit_error",
@@ -383,8 +382,8 @@ impl CodexToAnthropic {
         }
     }
 
-    /// The non-streaming Anthropic message folded from the accumulated blocks (bro
-    /// `toAnthropicMessage`). Unchecked: prefer [`CodexToAnthropic::into_message`].
+    /// The non-streaming Anthropic message folded from the accumulated blocks.
+    /// Unchecked: prefer [`CodexToAnthropic::into_message`].
     pub fn to_message(mut self) -> Value {
         self.close_block(None);
         self.message_json()
@@ -507,7 +506,7 @@ impl CodexToAnthropic {
                 if status_incomplete || ty == "response.incomplete" {
                     // Truncation must not read as a clean finish. Truncated tool args are
                     // expected under a token cap (the stop reason already says so), but not
-                    // under any other incompleteness, e.g. a content filter (INV §4).
+                    // under any other incompleteness, e.g. a content filter.
                     let reason = response
                         .pointer("/incomplete_details/reason")
                         .and_then(Value::as_str);
@@ -713,7 +712,7 @@ fn generated_msg_id() -> String {
     format!("msg_{nanos:x}")
 }
 
-/// A string field; numbers/bools are stringified (bro `String(x)`), null/absent is `None`.
+/// A string field; numbers/bools are stringified, null/absent is `None`.
 fn str_field(v: &Value, key: &str) -> Option<String> {
     match v.get(key)? {
         Value::String(s) => Some(s.clone()),

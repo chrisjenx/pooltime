@@ -4,8 +4,7 @@ A Claude Code *profile* is a settings directory: `~/.claude` (id `default`) or a
 (id `claude-<name>`) that contains a `settings.json`. Its state file is `~/.claude.json` for
 `~/.claude`, and `<dir>/.claude.json` for every other directory.
 
-To see which you have: `ls -d ~/.claude*` (ignore `~/.claude.json`, a file, and bro's
-`~/.claude-max-pool`), or `pooltime connect` with the pool running.
+To see which you have: `ls -d ~/.claude*` (ignore `~/.claude.json`, a file), or `pooltime connect` with the pool running.
 
 Connecting a profile points Claude Code at the pool; disconnecting puts back exactly what was there.
 
@@ -40,10 +39,10 @@ What `connect` writes, in the `env` block of `<profile>/settings.json`:
 | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:<port>` |
 | `ANTHROPIC_AUTH_TOKEN` | the pool's proxy key (random, generated once) |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | the smallest Codex context window, when Codex routes are served |
-| `POOLTIME_MANAGED_MAX_CONTEXT_TOKENS` | marker written next to it, so pooltime can tell its own context value from one you set (bro's `BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS` is recognised and cleaned up too) |
+| `POOLTIME_MANAGED_MAX_CONTEXT_TOKENS` | marker written next to it, so pooltime can tell its own context value from one you set (the marker `BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS`, which an earlier pool tool wrote, is recognised and cleaned up too) |
 
 No model is pinned: `opus`, `sonnet` and `haiku` are Claude Code's own aliases, so they move to a new
-Claude release with Claude Code. Pins that bro or pooltime up to 1.48 wrote are recognised and removed
+Claude release with Claude Code. Pins that pooltime up to 1.48, or the pool tool it replaced, wrote are recognised and removed
 (on the next sync, or by the machine's fleet agent); pins you set yourself are left alone.
 
 It also refreshes Claude Code's cached Fable model rows in `.claude.json`. The values it replaces are

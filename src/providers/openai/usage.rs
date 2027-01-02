@@ -1,5 +1,5 @@
 //! Codex ground-truth usage poll (`GET chatgpt.com/backend-api/wham/usage`, `openai.usage_url`)
-//! and its sweeper (INV §4 "Codex responses"; bro `codex-usage.ts`).
+//! and its sweeper (INV §4 "Codex responses").
 //!
 //! The endpoint is the ChatGPT-subscription analogue of Anthropic's `/api/oauth/usage`:
 //! `rate_limit.{primary,secondary}_window` with `used_percent` (0-100, stored as a 0-1 fraction),
@@ -43,8 +43,7 @@ use crate::upstream::{Limits, UpstreamResponse};
 /// Lower bound for the fetch timeout (same floor as the Anthropic poll).
 const MIN_FETCH_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Windows from a parsed `wham/usage` body, or `None` when it reports none (bro
-/// `mapCodexUsageResponse`).
+/// Windows from a parsed `wham/usage` body, or `None` when it reports none.
 pub fn map_codex_usage(json: &Value, now: OffsetDateTime) -> Option<RateLimitSnapshot> {
     let rl = json.get("rate_limit").filter(|v| v.is_object())?;
     let limited = rl.get("limit_reached") == Some(&Value::Bool(true))
@@ -59,7 +58,7 @@ pub fn map_codex_usage(json: &Value, now: OffsetDateTime) -> Option<RateLimitSna
         let Some(w) = rl.get(field).filter(|v| v.is_object()) else {
             continue;
         };
-        // A window without a usage figure is skipped (bro keeps it with `utilization: null`; our
+        // A window without a usage figure is skipped (our
         // `Window` has no "unknown" utilization, and 0% would claim headroom nobody reported).
         let Some(used) = num(w, "used_percent") else {
             continue;
@@ -291,7 +290,7 @@ mod tests {
 
     #[test]
     fn weekly_in_primary_is_7d_and_unenforced_100_is_allowed() {
-        // Trimmed from a real capture (bro codex-usage.test.ts).
+        // Trimmed from a real capture.
         let body = json!({"plan_type": "plus", "rate_limit": {
             "allowed": true, "limit_reached": false,
             "primary_window": {"used_percent": 100, "limit_window_seconds": 604800,

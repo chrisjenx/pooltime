@@ -127,7 +127,7 @@ pub(super) fn override_json(o: &TimedOverride) -> Value {
 
 pub(super) fn account_json(v: &AccountView, now: OffsetDateTime) -> Value {
     let dead = v.status == AccountStatus::NeedsLogin;
-    // A dead account never shows leftover usage as headroom (INV §10).
+    // A dead account never shows leftover usage as headroom.
     let windows: &[Window] = match (&v.state.snapshot, dead) {
         (Some(s), false) => &s.windows,
         _ => &[],
@@ -157,7 +157,7 @@ pub(super) fn account_json(v: &AccountView, now: OffsetDateTime) -> Value {
         ),
         _ => (None, None, None, None),
     };
-    // Usage freshness follows the windows: nothing for a dead account (INV §10).
+    // Usage freshness follows the windows: nothing for a dead account.
     let snap = v.state.snapshot.as_ref().filter(|_| !dead);
     let check = v.state.usage_check.as_ref();
     json!({

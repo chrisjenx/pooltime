@@ -17,7 +17,7 @@ const BOOT_BUDGET: Duration = Duration::from_secs(10);
 /// A `pooltime serve` command over a temp home (never the real `$HOME`).
 fn serve_cmd(home: &TempDir, port: u16) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
-    c.args(["serve", "--i-stopped-bro", "--port", &port.to_string()])
+    c.args(["serve", "--old-pool-stopped", "--port", &port.to_string()])
         .env("POOLTIME_HOME", home.path().join("pt"))
         .env("HOME", home.path())
         .env_remove("POOLTIME_PORT")
@@ -197,7 +197,7 @@ impl Home {
 
     fn serve(&self) -> Served {
         let mut child = procs::spawn(
-            self.command(&["serve", "--i-stopped-bro"])
+            self.command(&["serve", "--old-pool-stopped"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null()),
@@ -1641,4 +1641,27 @@ fn a_moved_profile_loses_its_remote_record_when_another_one_fails() {
     h.cli(&["connect", "--local", "claude-a", "claude-b"])
         .success();
     assert!(recorded_ids(&h).is_empty());
+}
+
+#[test]
+fn removed_import_commands_are_refused_as_unknown() {
+    let home = TempDir::new().unwrap();
+    for (args, says) in [
+        (&["import", "bro"][..], "unrecognized subcommand 'import'"),
+        (
+            &["setup", "--import-bro"][..],
+            "unexpected argument '--import-bro'",
+        ),
+    ] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.args(args)
+            .env("POOLTIME_HOME", home.path().join("pt"))
+            .env("HOME", home.path())
+            .stdin(Stdio::null());
+        procs::assert(&mut c)
+            .failure()
+            .code(2)
+            .stderr(predicate::str::contains(says));
+    }
+    assert!(!home.path().join("pt").exists(), "nothing was started");
 }

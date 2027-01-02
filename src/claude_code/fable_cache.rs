@@ -1,5 +1,4 @@
-//! Refresh Claude Code's cached Fable picker rows (INV §6; port of bro
-//! `settings.js` `refreshCachedFableRow{,File}`).
+//! Refresh Claude Code's cached Fable picker rows.
 //!
 //! The Fable row is not built in: it is `additionalModelOptionsCache` in the
 //! profile's `.claude.json`, written by a bootstrap call that needs a live
@@ -93,7 +92,7 @@ mod tests {
         Profile::from_dir(&dir.join(".claude-work"), dir)
     }
 
-    // bro: refreshCachedFableRow rewrites only the version-bearing parts of a stale row
+    // Only the version-bearing parts of a stale row are rewritten.
     #[test]
     fn fable_rows_rewritten_in_place_only() {
         let fable = Newest {
@@ -141,7 +140,7 @@ mod tests {
         assert!(!refresh_rows(&mut Map::new(), &fable));
     }
 
-    // bro: refreshCachedFableRowFile rewrites .claude.json in place and leaves a missing file alone
+    // `.claude.json` is rewritten in place; a missing file is left alone.
     #[test]
     fn rewrite_fable_rows_updates_claude_json_and_leaves_missing_file_alone() {
         let dir = tempfile::tempdir().unwrap();

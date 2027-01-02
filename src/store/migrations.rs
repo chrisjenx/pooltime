@@ -67,7 +67,7 @@ CREATE TABLE alerts_sent (
 );
 ";
 
-/// Schema v2 (INV §10.9): raw `account_state` rows that failed to parse are copied here before the
+/// Schema v2: raw `account_state` rows that failed to parse are copied here before the
 /// account is reset, so a corrupt row is recoverable by hand. `ts` is unix seconds.
 const V2: &str = "
 CREATE TABLE account_state_quarantine (

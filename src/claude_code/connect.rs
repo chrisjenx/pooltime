@@ -1,5 +1,5 @@
 //! Connect / disconnect Claude Code profiles and keep them in sync with the
-//! pool (spec §16 "Profiles & Claude Code files"; INV §6).
+//! pool (spec §16 "Profiles & Claude Code files").
 //!
 //! - [`connect`] needs a healthy pool (its own `/health` must pass the identity
 //!   check), makes sure a random proxy key exists, writes the `env` override with

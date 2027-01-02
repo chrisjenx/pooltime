@@ -100,7 +100,7 @@ pooltime accounts remove work     # asks first; --yes to skip
 `accounts export` writes every account (its saved sign-in, identity, priority, weight and any
 temporary weight) plus `config.toml` and `models.toml` to one passphrase-encrypted file;
 `accounts import` adds them on the other machine, so you do not have to sign every account in
-again. (Not to be confused with `pooltime import bro`, which migrates from bro-cli.)
+again.
 
 > **The export file holds live refresh tokens.** Anyone with the file and the passphrase can use
 > your subscriptions. Pick a strong passphrase, move the file over a channel you trust, and

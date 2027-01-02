@@ -1,7 +1,6 @@
 //! `pooltime setup`: the idempotent first-run wizard (spec §3 "Install & setup").
 //!
-//! 1. **Accounts.** Nothing to do when pooltime already has an account. Otherwise import from bro
-//!    when `~/.claude-max-pool` or `~/.bro` exists (asked; `--import-bro`), else sign in a first
+//! 1. **Accounts.** Nothing to do when pooltime already has an account. Otherwise sign in a first
 //!    Claude account (`--account NAME`, with `accounts login`'s `--email`, `--mode` and `--code`;
 //!    asked for interactively). Non-interactive without `--account` skips with a note.
 //! 2. **Service.** Nothing to do when it is already installed; else install it (asked;
@@ -18,11 +17,10 @@
 //!
 //! Interactive means stdin is a terminal and `--yes` is not given; `--yes` also binds a first
 //! sign-in to the account without asking. Every step reuses the command that does the same job
-//! (`import bro`, `accounts login`, `service install`, `connect`, `doctor`, `open`). Exit 1 when a
+//! (`accounts login`, `service install`, `connect`, `doctor`, `open`). Exit 1 when a
 //! step or a doctor check fails.
 
 use std::io::{IsTerminal, Write};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -30,7 +28,6 @@ use clap::Args;
 use super::accounts::{self, Mode, SignInFlags};
 use super::client::{self, Client};
 use super::doctor::{self, Check, Level};
-use super::import::{self, BroArgs, ImportCmd};
 use super::service::{self as service_cli, InstallArgs, ServiceCmd};
 use super::{connect, open};
 use crate::accounts::Registry;
@@ -40,10 +37,7 @@ use crate::service::{Backend, Env, SystemRunner};
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct SetupArgs {
-    /// Import accounts and settings from bro-cli (when it is installed).
-    #[arg(long)]
-    pub import_bro: bool,
-    /// Sign in this first Claude account (when pooltime has none and nothing is imported).
+    /// Sign in this first Claude account (when pooltime has none).
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
     /// The first account's email (pre-filled on the sign-in page).
@@ -156,10 +150,6 @@ async fn account_count(paths: &Paths) -> usize {
     Registry::load(paths).map_or(0, |r| r.list().len())
 }
 
-fn bro_installed(home: &Path) -> bool {
-    home.join(".claude-max-pool").is_dir() || home.join(".bro").is_dir()
-}
-
 async fn accounts_step(paths: &Paths, args: &SetupArgs, interactive: bool) -> Check {
     match accounts_step_inner(paths, args, interactive).await {
         Ok(c) => c,
@@ -181,29 +171,6 @@ async fn accounts_step_inner(
             format!("{n} already set up (nothing to do)"),
         ));
     }
-    let bro = crate::config::home_dir().is_some_and(|h| bro_installed(&h));
-    if bro
-        && (args.import_bro
-            || ask(
-                interactive,
-                "bro-cli is installed. Import its accounts and settings?",
-            )
-            .await?)
-    {
-        let cmd = ImportCmd::Bro(BroArgs {
-            dry_run: false,
-            bro_pool: None,
-            bro_home: None,
-        });
-        return Ok(match import::run(paths, cmd).await? {
-            0 => Check::new(Level::Ok, label, "imported from bro"),
-            _ => Check::new(Level::Fail, label, "the bro import did not run (see above)"),
-        });
-    }
-    let mut note = String::new();
-    if args.import_bro && !bro {
-        note = " (no bro install found to import)".into();
-    }
     let name = match &args.account {
         Some(n) => Some(n.clone()),
         None if interactive => {
@@ -214,7 +181,7 @@ async fn accounts_step_inner(
         None => None,
     };
     let Some(name) = name else {
-        return Ok(Check::new(Level::Warn, label, format!("none added{note}"))
+        return Ok(Check::new(Level::Warn, label, "none added".to_string())
             .hint("`pooltime accounts login <name>`, or re-run setup with `--account <name>`"));
     };
     let flags = SignInFlags {
@@ -226,14 +193,10 @@ async fn accounts_step_inner(
     let saved =
         accounts::login(paths, daemon.as_ref(), &name, args.email.as_deref(), &flags).await?;
     Ok(if saved {
-        Check::new(Level::Ok, label, format!("signed in '{name}'{note}"))
+        Check::new(Level::Ok, label, format!("signed in '{name}'"))
     } else {
-        Check::new(
-            Level::Fail,
-            label,
-            format!("'{name}' was not signed in{note}"),
-        )
-        .hint(format!("`pooltime accounts login {name}`"))
+        Check::new(Level::Fail, label, format!("'{name}' was not signed in"))
+            .hint(format!("`pooltime accounts login {name}`"))
     })
 }
 

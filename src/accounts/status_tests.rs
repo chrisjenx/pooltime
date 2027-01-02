@@ -710,7 +710,7 @@ fn quarantine_rows(store: &Store) -> Vec<(String, Option<String>)> {
         .unwrap()
 }
 
-/// INV §10.9: a corrupt row may have held the dead-token marker, so it must never read as
+/// A corrupt row may have held the dead-token marker, so it must never read as
 /// Ready. It is quarantined (raw bytes kept), the account fails closed as `needs_login`, and
 /// the next proof of health (a successful poll or refresh, or a re-login) restores it.
 #[tokio::test]
@@ -956,7 +956,7 @@ fn usage_check_error_is_recorded_as_label_only() {
 }
 
 #[test]
-fn window_duration_parses_keys_like_bro() {
+fn window_duration_parses_keys() {
     use time::Duration;
     assert_eq!(window_duration("5h"), Some(Duration::hours(5)));
     assert_eq!(window_duration("7d"), Some(Duration::days(7)));

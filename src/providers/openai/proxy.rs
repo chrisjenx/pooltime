@@ -1,5 +1,5 @@
 //! `impl Provider for OpenAiProvider`: one Codex Responses attempt on one account and the INV §4
-//! response classification (port of bro `tryCodexAccount`).
+//! response classification.
 //!
 //! The Anthropic body is translated first ([`to_codex_request`] with the route's resolved
 //! effort, `Route::effort`); a translation error is the caller's fault: **400
@@ -26,7 +26,7 @@
 //!
 //! Decision (spec §16 "decide"): a Codex 5xx is terminal within the Codex pool after the
 //! same-account backoff, exactly like an Anthropic overload; the cross-provider hop rule (5xx is
-//! hop-eligible) still applies. Recorded in `docs/parity.md`.
+//! hop-eligible) still applies.
 //!
 //! Privacy: the legible upstream message ([`describe_codex_error`]) reaches the client in the
 //! response body only. Logs and `ErrorRecord`s carry the status, a classified reason and the
@@ -225,7 +225,7 @@ impl OpenAiProvider {
             let UpstreamResponse { headers, body, .. } = resp;
             return stream::read_prefix(self, call, headers, body).await;
         }
-        // Like bro: an error body that dies mid-read is classified as if empty.
+        // An error body that dies mid-read is classified as if empty.
         let bytes = resp.body.read_all().await.unwrap_or_default();
         let b = Buffered {
             status,
@@ -462,7 +462,7 @@ fn is_auth_refusal(s: StatusCode) -> bool {
     matches!(s.as_u16(), 401 | 403)
 }
 
-/// One legible line for a Codex non-OK body (bro `describeCodexError`): the backend's `detail`,
+/// One legible line for a Codex non-OK body: the backend's `detail`,
 /// else `error.message`, else `message`, else the raw body (trimmed), capped at 300 chars,
 /// tagged with the account when one is given. For the client response only: never log or persist it.
 pub fn describe_codex_error(status: u16, body: &str, account: Option<&str>) -> String {

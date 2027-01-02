@@ -48,7 +48,6 @@ mod fleet_ssh;
 mod fleet_sync;
 mod fleet_uploads;
 mod fleet_view;
-mod import_bro;
 mod journal;
 mod mcp;
 mod mgmt_api;

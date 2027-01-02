@@ -1,5 +1,4 @@
-//! Codex rate-limit windows from response headers (INV §4 "Codex responses"; bro
-//! `parseCodexRateLimitSnapshot`, `durationToWindowKey`, `resetAtFromCodexHeaders`).
+//! Codex rate-limit windows from response headers .
 //!
 //! Codex reports two rolling windows in `x-codex-{primary,secondary}-{used-percent,
 //! window-minutes,reset-at}`. A window's key comes from its **duration**, not its slot: under
@@ -131,8 +130,7 @@ pub fn codex_quota_reset(
     }
 }
 
-/// A rate-limit error *event* inside a 200 stream counts like a 429 (bro `markRateLimited` ->
-/// `blockingWindowReset`): the response's windows are re-applied as rejected (a full window is
+/// A rate-limit error *event* inside a 200 stream counts like a 429: the response's windows are re-applied as rejected (a full window is
 /// spent now), then the account is benched until the soonest spent window's future reset, else
 /// for `cooldown`. Returns the bench end.
 pub(crate) fn bench_for_rate_limit_event(

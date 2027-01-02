@@ -9,7 +9,7 @@
 //! | 2xx stream, initial `overloaded_error` event | as a 529 below (same-account backoff, surfaced as **529**) |
 //! | 2xx stream, transport fault / EOF / idle before commit | as a transport failure below (`Retry`) |
 //! | 429 without quota signal | `Terminal(UpstreamRejected)`, replay + `x-pool-upstream-rejected: 1`, no state change |
-//! | 429 with quota signal, or any other status whose `"{type}\n{message}"` has rate-limit wording (bro) | bench (reset: explicit -> blocking window -> cooldown), `Retry(Quota)` |
+//! | 429 with quota signal, or any other status whose `"{type}\n{message}"` has rate-limit wording | bench (reset: explicit -> blocking window -> cooldown), `Retry(Quota)` |
 //! | 529 / 500 / 503 | same-account backoff ([`super::overload`]), then `Terminal(Overloaded)` replaying the last upstream error, recorded once, no sideline |
 //! | 403 | entitlement wording -> billing block, else access-denied cooldown; `Retry` |
 //! | 401 | refresh (forced unless someone already rotated the token) and retry once; a second 401 is "other" |
@@ -332,7 +332,7 @@ impl AnthropicProvider {
                 Err(k) => Step::Outcome(transport_outcome(call, k, request_id(&headers))),
             };
         }
-        // Like bro: an error body that dies mid-read is classified as if empty.
+        // An error body that dies mid-read is classified as if empty.
         let bytes = resp.body.read_all().await.unwrap_or_default();
         self.classify_error(
             call,
@@ -417,7 +417,7 @@ impl AnthropicProvider {
                 "anthropic upstream error"
             );
         };
-        // bro `classifyHttpError`: a 429 is quota only with a quota signal; any other status is
+        // A 429 is quota only with a quota signal; any other status is
         // quota when "{error.type}\n{message}" has rate-limit wording - checked before the
         // overload and 403 rules.
         let quota = if code == 429 {
@@ -862,7 +862,7 @@ pub(super) fn error_fields(text: &str) -> (Option<String>, String) {
     (kind, message)
 }
 
-/// Unsanitized `error.type` for rate-limit wording checks only (bro default `api_error` for a
+/// Unsanitized `error.type` for rate-limit wording checks only (`api_error` by default for a
 /// non-429). Never log it; use [`error_fields`]' sanitized type for that.
 fn raw_error_type(text: &str) -> String {
     serde_json::from_str::<serde_json::Value>(text)

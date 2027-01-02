@@ -5,7 +5,7 @@ user, read [`llms.txt`](llms.txt) instead; to make a pool, fleet or phone reacha
 follow [docs/remote-access.md](docs/remote-access.md#for-coding-agents).)
 
 pooltime is a Rust daemon + CLI that pools Claude Max and ChatGPT/Codex subscription accounts behind
-one local Anthropic-compatible endpoint for Claude Code. It replaces the pool in bro-cli.
+one local Anthropic-compatible endpoint for Claude Code.
 
 ## Set up a checkout
 
@@ -26,7 +26,7 @@ Contributors use their own address, or GitHub's `noreply` one (GitHub, Settings 
 
 ```sh
 cargo build                                   # debug binary at target/debug/pooltime
-cargo test                                    # unit + integration tests (also the harness crate's unit tests)
+cargo test                                    # unit + integration tests
 cargo nextest run                             # the same as CI runs them: a process per test, so none disturbs another; heavier than `cargo test`
 cargo test --test it proxy_anthropic::        # one integration-test module (tests/it/proxy_anthropic.rs)
 claude plugin test plugins/pooltime           # the plugin's hooks module (needs Claude Code)
@@ -40,8 +40,8 @@ through, gives local runs low priority. A test that starts a script makes it wit
 `script()` (`tests/support/scripts.rs`; `crate::test_scripts` in unit tests): macOS checks each newly
 written executable for about 0.6 s, one at a time for the whole machine.
 
-Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin),
-`harness/` and, under `crates/`, `pooltime-plugin` (the plugin protocol), `pooltime-plugin-slack` and
+Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin)
+and, under `crates/`, `pooltime-plugin` (the plugin protocol), `pooltime-plugin-slack` and
 `pooltime-release-sign`.
 
 ## Gates (all green before every commit)
@@ -52,14 +52,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test <module>::                         # what the change touches; CI runs the whole suite
 scripts/check-docs.sh                         # doc blocks tagged `sh run`, subcommands, links and anchors, config keys
 scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines, no made-up author
-```
-
-When you change proxy, streaming, routing or account-state behaviour and have a copy of the bro-cli
-branch that `harness/README.md` names (it is no longer public), also run the differential harness
-against bro (needs `bun`; not part of CI). Without that copy, say in the PR that it was not run:
-
-```sh
-cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt and clippy on one Linux machine, and the tests and the docs check on Linux
@@ -182,11 +174,9 @@ See [docs/architecture.md](docs/architecture.md) for the module map and request 
   `src/logging.rs`, `src/errors.rs`; `src/release.rs` installs a release tarball checked against
   `SHA256SUMS` (fleet agents' and `server self-update`'s updates).
 - `web/` dashboard (vanilla JS, embedded); `tests/it/` integration tests, one module per file,
-  linked into a single test binary (`tests/it/main.rs`), with fake upstreams in `tests/support/`;
-  `harness/` differential harness.
+  linked into a single test binary (`tests/it/main.rs`), with fake upstreams in `tests/support/`.
 
-Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier sections) and
-`docs/specs/2026-11-07-pooltime-parity-inventory.md`; parity map in `docs/parity.md`.
+Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier sections).
 
 ## Invariants (do not break)
 
@@ -194,7 +184,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - Binary/command `pooltime`. Data dir `~/.pooltime` (override `POOLTIME_HOME`), mode 0700;
   credentials, DB and config 0600.
 - Env overrides use the `POOLTIME_` prefix only; generic `PORT`/`HOST` are ignored.
-- Default bind `127.0.0.1:3460` (bro uses 3456; both must run side by side).
+- Default bind `127.0.0.1:3460`.
 - Utilization is a **0–1 fraction** internally; every parser normalizes.
 - Never log or persist prompt/response bodies, tokens, or upstream error messages: only error type,
   classified reason and upstream `request-id`. The exception is time-boxed debug mode, which logs
@@ -247,9 +237,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   allowed source; no CORS. The MCP token is never the management key. `/v1/*` refuses any
   `Origin` and (on a loopback bind) a non-loopback `Host`; the proxy key `connect` generates is
   enforced at once.
-- Import is read-only on bro's files and Keychain items.
 - Tests: `cargo test`; **no network** (fake upstreams on `127.0.0.1:0`, wiremock); tempdirs only,
-  never the real `$HOME`, `~/.claude*`, `~/.bro` or `~/.claude-max-pool`.
+  never the real `$HOME` or `~/.claude*`.
 - Integration tests share one process under `cargo test`: add a file as a `mod` in
   `tests/it/main.rs`; never mutate the process environment (`std::env::set_var`), pass env to child
   `Command`s instead.
@@ -263,8 +252,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
   - Many cases that mostly wait run at once.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,
-  `~/.claude-*`) or bro's state while developing or testing; set `HOME`/`POOLTIME_HOME` to a temp
-  dir for any manual run of `connect`, `setup` or `import`.
+  `~/.claude-*`) while developing or testing; set `HOME`/`POOLTIME_HOME` to a temp
+  dir for any manual run of `connect` or `setup`.
 - Tests that capture tracing output with `with_default` must first call
   `crate::test_support::ensure_callsites_stay_enabled()`.
 - MIT license. Conventional commits and PR titles (`feat(scope): ...`, `fix(...)`, `docs: ...`; the

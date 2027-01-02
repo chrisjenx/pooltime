@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pooltime::server::health::{
-    check_bro_shadow, check_bro_shadow_within, preflight, probe_within, Probe, StartupError,
+    check_old_pool, check_old_pool_within, preflight, probe_within, Probe, StartupError,
 };
 use pooltime::server::Outcome;
 use serde_json::{json, Value};
@@ -562,9 +562,9 @@ async fn second_instance_refuses_to_start() {
 }
 
 #[tokio::test]
-async fn bro_answering_blocks_imported_accounts_unless_flag() {
+async fn an_old_pool_answering_blocks_migrated_accounts_unless_flag() {
     let pool = Pool::new();
-    let bro = serve(|_| async {
+    let old = serve(|_| async {
         let mut r = axum::response::Response::new(axum::body::Body::from(
             r#"{"status":"ok","accounts":2,"available":2,"pending":0}"#,
         ));
@@ -576,39 +576,35 @@ async fn bro_answering_blocks_imported_accounts_unless_flag() {
     })
     .await;
 
-    // No imported accounts: bro running is irrelevant.
-    check_bro_shadow(&pool.reg, bro.port(), false)
-        .await
-        .unwrap();
+    // No imported accounts: an old pool running is irrelevant.
+    check_old_pool(&pool.reg, old.port(), false).await.unwrap();
 
     let mut imported = pooltime::accounts::AccountMeta::new(
-        "from-bro".parse().unwrap(),
+        "migrated".parse().unwrap(),
         pooltime::providers::ProviderId::Anthropic,
     );
     imported.imported = true;
     pool.reg.upsert(imported).unwrap();
 
-    let err = check_bro_shadow(&pool.reg, bro.port(), false)
+    let err = check_old_pool(&pool.reg, old.port(), false)
         .await
-        .expect_err("bro answers and imported accounts exist");
+        .expect_err("the old pool answers and imported accounts exist");
     assert!(
-        matches!(err, StartupError::BroRunning { port } if port == bro.port()),
+        matches!(err, StartupError::OldPoolRunning { port } if port == old.port()),
         "{err:?}"
     );
-    assert!(err.to_string().contains("--i-stopped-bro"), "{err}");
+    assert!(err.to_string().contains("--old-pool-stopped"), "{err}");
 
-    check_bro_shadow(&pool.reg, bro.port(), true).await.unwrap();
+    check_old_pool(&pool.reg, old.port(), true).await.unwrap();
 
-    // Nothing answering on bro's port: fine.
+    // Nothing answering on the old pool's port: fine.
     let free_port = support::procs::free_port();
-    check_bro_shadow(&pool.reg, free_port, false).await.unwrap();
+    check_old_pool(&pool.reg, free_port, false).await.unwrap();
 
-    // A listener that is not a bro pool (a dev server answering 200 to everything) does not block.
+    // A listener that is not an old pool (a dev server answering 200 to everything) does not block.
     let spa =
         serve(|_| async { axum::response::Response::new(axum::body::Body::from("<html>")) }).await;
-    check_bro_shadow(&pool.reg, spa.port(), false)
-        .await
-        .unwrap();
+    check_old_pool(&pool.reg, spa.port(), false).await.unwrap();
 }
 
 /// A listener that accepts connections and never answers (a saturated or wedged server).
@@ -625,7 +621,7 @@ async fn silent_listener() -> std::net::SocketAddr {
 }
 
 #[tokio::test]
-async fn slow_bro_counts_as_running() {
+async fn a_slow_old_pool_counts_as_running() {
     let pool = Pool::new();
     let silent = silent_listener().await;
     assert_eq!(
@@ -642,17 +638,20 @@ async fn slow_bro_counts_as_running() {
     );
 
     let mut imported = pooltime::accounts::AccountMeta::new(
-        "from-bro".parse().unwrap(),
+        "migrated".parse().unwrap(),
         pooltime::providers::ProviderId::Anthropic,
     );
     imported.imported = true;
     pool.reg.upsert(imported).unwrap();
     let t = Duration::from_millis(300);
-    let err = check_bro_shadow_within(&pool.reg, silent.port(), false, t)
+    let err = check_old_pool_within(&pool.reg, silent.port(), false, t)
         .await
-        .expect_err("a wedged listener on bro's port may be bro");
-    assert!(matches!(err, StartupError::BroRunning { .. }), "{err:?}");
-    check_bro_shadow_within(&pool.reg, silent.port(), true, t)
+        .expect_err("a wedged listener on the old pool's port may be that pool");
+    assert!(
+        matches!(err, StartupError::OldPoolRunning { .. }),
+        "{err:?}"
+    );
+    check_old_pool_within(&pool.reg, silent.port(), true, t)
         .await
         .unwrap();
 }
@@ -935,7 +934,7 @@ mod mgmt {
         assert_eq!(v["accounts"][2]["seven_day_used"], Value::Null);
         assert_eq!(v["accounts"][2]["windows"], json!([]));
 
-        // Plan, tier, last used, usage freshness and counters (bro's account drawer).
+        // Plan, tier, last used, usage freshness and counters (the account details).
         let a = &v["accounts"][0];
         assert_eq!(a["plan"], "max");
         assert_eq!(a["tier"], "default_claude_max_20x");

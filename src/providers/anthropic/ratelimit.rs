@@ -18,7 +18,7 @@ const UNIFIED_PREFIX: &str = "anthropic-ratelimit-unified-";
 /// Model-scope of a window key: the tokens that are not a duration token, joined with `-`
 /// (`7d-fable` -> `fable`, `5h` -> `None`). Tolerates either token order and `_` separators.
 ///
-/// Like bro's `windowModelOf`, a key with no duration token at all (`overage`) is "scoped" to its
+/// A key with no duration token at all (`overage`) is "scoped" to its
 /// own name: it then never binds a request for a real model family. That is deliberate: Claude
 /// responses routinely carry `overage-status: rejected` (extra usage not enabled), which must not
 /// read as a spent account-wide window.
@@ -105,8 +105,7 @@ pub fn parse_unified_headers(h: &HeaderMap, now: OffsetDateTime) -> Option<RateL
     })
 }
 
-/// Whether a 429 is a per-account quota refusal rather than a per-request one (INV §1; bro
-/// `classifyHttpError`): any `anthropic-ratelimit-unified-*` header, a `retry-after` header, or
+/// Whether a 429 is a per-account quota refusal rather than a per-request one: any `anthropic-ratelimit-unified-*` header, a `retry-after` header, or
 /// rate-limit wording in the error message. The error *type* alone proves nothing (Anthropic also
 /// answers `rate_limit_error` for requests it refuses outright), so only `error.message` - or, when
 /// the body is not an error envelope, the first 500 characters of it - is sniffed.
@@ -123,8 +122,8 @@ fn error_message(body: &str) -> String {
         .unwrap_or_else(|| body.chars().take(500).collect())
 }
 
-/// Rate-limit wording (bro `isRateLimit`, case-insensitive): `rate_limit`, `rate limit`,
-/// `usage limit`, `limit reached`, `too many requests`. For a non-429 response bro applies it to
+/// Rate-limit wording (case-insensitive): `rate_limit`, `rate limit`,
+/// `usage limit`, `limit reached`, `too many requests`. For a non-429 response it applies to
 /// `"{error.type}\n{error.message}"`.
 pub fn has_rate_limit_wording(text: &str) -> bool {
     let t = text.to_lowercase();

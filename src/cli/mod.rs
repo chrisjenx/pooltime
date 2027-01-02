@@ -12,7 +12,6 @@ pub mod dialog_hook;
 pub mod doctor;
 pub mod fleet;
 pub mod fleet_update;
-pub mod import;
 pub mod keys;
 pub mod logs;
 pub mod models;
@@ -118,9 +117,6 @@ pub enum Command {
     /// Run the daemon as a background service (launchd on macOS, systemd on Linux).
     #[command(subcommand)]
     Service(service::ServiceCmd),
-    /// Migrate from another tool (bro-cli).
-    #[command(subcommand)]
-    Import(import::ImportCmd),
     /// First-run wizard: accounts, background service, Claude Code profiles, then doctor.
     Setup(setup::SetupArgs),
     /// Check the installation: one line per check, exit 1 on any failure.
@@ -202,9 +198,10 @@ pub struct ServeFlags {
     /// IP address to bind.
     #[arg(long)]
     pub host: Option<IpAddr>,
-    /// Confirm the bro pool is stopped, so imported accounts may be served.
-    #[arg(long)]
-    pub i_stopped_bro: bool,
+    /// Confirm that the pool these accounts were migrated from is stopped, so they may be served.
+    // The alias is what installed services and supervisors pass.
+    #[arg(long, alias = "i-stopped-bro")]
+    pub old_pool_stopped: bool,
     /// Run as a supervisor that owns the port and runs the daemon as worker processes, so
     /// `pooltime service restart` hands over to a new worker without closing the port (what the
     /// background service runs).
@@ -384,7 +381,6 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             // Short blocking calls to launchctl/systemctl.
             Command::Service(cmd) => service::run(&paths, cmd),
             // Blocking file and Keychain reads, then the identity fetches.
-            Command::Import(cmd) => import::run(&paths, cmd).await,
             Command::Setup(args) => setup::run(&paths, args).await,
             Command::Doctor { no_version_check } => {
                 doctor::run(&paths, &doctor::Options::from_env(no_version_check)).await
@@ -435,6 +431,18 @@ fn reexec_probe(paths: &Paths) -> i32 {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// Installed supervisors and hand-edited services pass the flag's earlier spelling.
+    #[test]
+    fn serve_takes_both_spellings_of_old_pool_stopped() {
+        for flag in ["--old-pool-stopped", "--i-stopped-bro"] {
+            let cli = Cli::try_parse_from(["pooltime", "serve", flag]).unwrap();
+            assert!(
+                matches!(&cli.command, Some(Command::Serve(f)) if f.old_pool_stopped),
+                "{flag}"
+            );
+        }
+    }
 
     #[test]
     fn cli_move_parses_target_and_force() {

@@ -55,8 +55,7 @@ pub const PREFIX_CAP: usize = 64 * 1024;
 /// Chunks queued towards the client before the pump waits for it.
 const CHANNEL_CAPACITY: usize = 16;
 
-/// Classification of an SSE `error` event (`error.type` / `error.message`, bro
-/// `classifySseError`).
+/// Classification of an SSE `error` event (`error.type` / `error.message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SseErrorKind {
     RateLimit,

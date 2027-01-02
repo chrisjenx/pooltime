@@ -1,4 +1,4 @@
-//! ChatGPT (Codex) PKCE sign-in, as the Codex CLI does it (bro `openai-login.ts`, codex-rs
+//! ChatGPT (Codex) PKCE sign-in, as the Codex CLI does it (codex-rs
 //! `login/src/server.rs`): bind the localhost redirect listener on 1455, else 1457, **before**
 //! building `redirect_uri = http://localhost:<port>/auth/callback` (only those ports are
 //! registered for the client id); authorize with the Codex CLI's parameters; exchange the code
@@ -140,8 +140,8 @@ impl OpenAiSignIn {
         (Pkce::generate(), random_token())
     }
 
-    /// The authorize URL, parameters as the Codex CLI's `build_authorize_url` (bro
-    /// `openai-login.ts`). No `login_hint`: the Codex CLI does not send one.
+    /// The authorize URL, parameters as the Codex CLI's `build_authorize_url`.
+    /// No `login_hint`: the Codex CLI does not send one.
     fn authorize_url(
         &self,
         redirect_uri: &str,

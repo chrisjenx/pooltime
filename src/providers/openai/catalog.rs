@@ -1,4 +1,4 @@
-//! Codex model catalog discovery (INV §4 "Catalog discovery"; bro `codex-models.ts`).
+//! Codex model catalog discovery (INV §4 "Catalog discovery").
 //!
 //! `GET {openai.api_base}/models?client_version=<CODEX_CLIENT_VERSION>` per signed-in OpenAI
 //! account, bounded by [`CATALOG_TIMEOUT`], retried once with a refreshed token on 401/403.
@@ -41,7 +41,7 @@ use crate::providers::ProviderId;
 use crate::server::AppState;
 use crate::upstream::{join_url, Limits, UpstreamResponse};
 
-/// `client_version` the catalog is requested for (bro `CODEX_MODELS_URL`).
+/// `client_version` the catalog is requested for.
 pub const CODEX_CLIENT_VERSION: &str = "0.200.0";
 /// Path of the catalog under `openai.api_base`.
 pub const MODELS_PATH: &str = "/models";

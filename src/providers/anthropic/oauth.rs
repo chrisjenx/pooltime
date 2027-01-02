@@ -14,7 +14,7 @@ use crate::config::AnthropicCfg;
 use crate::errors::RefreshErrorKind;
 use crate::providers::refresh::{Env, RefreshResult, TokenEndpoint};
 
-/// Used when the token response omits `expires_in` (bro's default).
+/// Used when the token response omits `expires_in`.
 const DEFAULT_EXPIRES_IN_SECS: i64 = 3600;
 /// Upper bound on server-supplied lifetimes so date arithmetic can never overflow.
 const MAX_LIFETIME_SECS: i64 = 10 * 365 * 86_400;
@@ -84,7 +84,7 @@ impl TokenEndpoint for AnthropicCfg {
             tracing::error!("anthropic token_url is not a valid URL");
             RefreshErrorKind::Other
         })?;
-        // Claude Code 2.1.319 sends `scope` (bro omits it). Prefer the scopes this credential was
+        // Claude Code 2.1.319 sends `scope`. Prefer the scopes this credential was
         // granted (always requestable); fall back to the configured set.
         let scope = if cur.scopes.is_empty() {
             self.scope.clone()
@@ -357,7 +357,7 @@ mod tests {
     }
 
     /// Like [`fx`], but the account's stored state is unreadable, so it loads `unverified`
-    /// (INV §10.9).
+    ///.
     async fn fx_unverified(c: Credentials) -> Fx {
         let mut f = fx(c);
         let store = Arc::new(Store::open(&f._dir.path().join("unverified.db")).unwrap());

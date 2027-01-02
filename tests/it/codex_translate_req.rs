@@ -1,7 +1,6 @@
 //! Anthropic Messages -> Codex Responses request translation (Task 36).
 //!
-//! Ported from bro `pool/src/upstream/codex-translate.test.ts` (request side). Name mapping
-//! (bro test -> Rust test) is listed in the Task 36 report. Pure function: no network, no IO.
+//! Pure function: no network, no IO.
 
 use pooltime::models::{effective_effort, Mapping, RouteDef};
 use pooltime::providers::anthropic::codex_stash_signature;
@@ -25,7 +24,7 @@ fn route_with(upstream: &str, supported: &[&str]) -> RouteDef {
     }
 }
 
-/// Conservative `none..xhigh` route (bro's DEFAULT_CODEX_SUPPORTED_EFFORTS).
+/// Conservative `none..xhigh` route (the default supported efforts).
 fn route(upstream: &str) -> RouteDef {
     route_with(upstream, &["none", "low", "medium", "high", "xhigh"])
 }
@@ -530,7 +529,7 @@ fn pass_through_max_on_a_limited_gpt_5_4_mini_route_clamps_to_xhigh() {
     assert_eq!(out["reasoning"], json!({ "effort": "xhigh" }));
 }
 
-// ---------------------------------------------------------------- additional (not in bro)
+// ---------------------------------------------------------------- additional
 
 #[test]
 fn override_wins_over_the_requests_own_effort_signal() {

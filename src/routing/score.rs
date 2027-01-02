@@ -1,10 +1,9 @@
-//! Pure scoring pieces of the weighted strategy (INV §2, port of bro `manager.ts`
-//! `scoreWeightedRows` / `candidateExpiryReset` / `candidateGateHeadroom`).
+//! Pure scoring pieces of the weighted strategy .
 //!
 //! Binding windows for a request are the account-wide ones (`model == None`) plus those
-//! scoped to the requested `family` (bro `bindingWindows`); windows of other families never
+//! scoped to the requested `family`; windows of other families never
 //! influence the score. Windows whose reset is already in the past are treated as
-//! refreshed and ignored, as in bro.
+//! refreshed and ignored.
 
 use time::{Duration, OffsetDateTime};
 

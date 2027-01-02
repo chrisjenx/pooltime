@@ -1,4 +1,4 @@
-//! Same-account backoff for transient upstream overload (529/500/503, INV §1).
+//! Same-account backoff for transient upstream overload (529/500/503).
 //!
 //! Full jitter over an exponential ceiling: delay for retry `n` (0-based) is
 //! `rand[0,1) * min(cap, base * 2^n)`. A `retry-after` the upstream sent wins, capped at `cap`
@@ -80,8 +80,7 @@ pub fn retry_after_at(h: &HeaderMap, now: OffsetDateTime) -> Option<OffsetDateTi
 }
 
 /// Explicit reset time the response states: `retry-after`, else the first parseable
-/// `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-reset` (RFC 3339), as bro's
-/// `resetAtFromHeaders`.
+/// `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-reset` (RFC 3339).
 pub fn explicit_reset(h: &HeaderMap, now: OffsetDateTime) -> Option<OffsetDateTime> {
     retry_after_at(h, now).or_else(|| {
         [

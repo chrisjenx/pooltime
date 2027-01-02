@@ -139,7 +139,7 @@ pub fn collect(paths: &Paths, now: OffsetDateTime) -> anyhow::Result<Collected> 
                 None
             }
         };
-        // bro's shadow check belongs to the machine the bro import ran on.
+        // The old pool check belongs to the machine those accounts were migrated on.
         meta.imported = false;
         accounts.push(BundledAccount { meta, credentials });
     }
@@ -901,7 +901,7 @@ mod tests {
         let a = &b.accounts[0];
         assert_eq!(a.meta.id.as_str(), "acct-a");
         assert_eq!((a.meta.weight, a.meta.priority), (2.5, 7));
-        assert!(!a.meta.imported, "bro's import flag stays behind");
+        assert!(!a.meta.imported, "the migration flag stays behind");
         assert_eq!(a.credentials.as_ref(), Some(&creds(ProviderId::Anthropic)));
         assert_eq!(a.login(NOW), Login::Usable);
         assert_eq!(b.accounts[1].login(NOW), Login::NeedsSignIn);

@@ -40,7 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// All routes, with `state` applied but no middleware.
 pub fn routes(state: Arc<AppState>) -> Router {
     // Auth is a route layer on the handler only, so a wrong method answers 405 before any
-    // credential check (bro parity) and the key is never consulted for health.
+    // credential check and the key is never consulted for health.
     let messages = post(inference::messages)
         .route_layer(from_fn_with_state(state.clone(), auth::require_proxy_key))
         .fallback(|| async { method_not_allowed("POST") });
@@ -160,7 +160,7 @@ pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
 /// bytes (forwarded upstream, compressed again per provider) and the parsed value.
 ///
 /// hyper has no ingress idle timer here, so an accepted inference request is never cut off while
-/// it waits on an upstream; this is the point where bro disabled its timer.
+/// it waits on an upstream.
 // The error is the response to send as-is; boxing it would only add noise for callers.
 #[allow(clippy::result_large_err)]
 pub async fn read_json(headers: &HeaderMap, body: Body) -> Result<(Bytes, Value), Response> {

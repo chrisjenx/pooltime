@@ -1,12 +1,12 @@
-//! Live Claude model catalog for `GET /v1/models` (INV §5).
+//! Live Claude model catalog for `GET /v1/models`.
 //!
 //! Anthropic's `GET /v1/models` accepts the same Claude Code OAuth token the pool already holds,
 //! so the Claude side of the listing is read from upstream instead of a hand-kept table.
 //!
-//! Token choice (INV §10.8): any account that is not `NeedsLogin`, in a stable order (Ready
+//! Token choice: any account that is not `NeedsLogin`, in a stable order (Ready
 //! accounts first, then by id). Never `choose()` (this is not inference traffic and must not touch
 //! affinity, reservations or scores), and never an account whose refresh token is known dead:
-//! bro's lookup hammered those accounts' refresh endpoint on every listing. A not-yet-dead account
+//! that would hammer its refresh endpoint on every listing. A not-yet-dead account
 //! with an expiring token is refreshed through the normal [`AnthropicProvider::access_token`]
 //! path (gated, single in-flight, cancel-safe); a rejected listing request never forces a refresh.
 //!
@@ -37,7 +37,7 @@ pub const ANTHROPIC_OWNER: &str = "anthropic-claude-max-pool";
 pub const MODELS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 const MODELS_PATH: &str = "/v1/models?limit=1000";
-/// Floor for the per-request bound (the shared `usage_fetch_timeout` knob, like bro).
+/// Floor for the per-request bound (the shared `usage_fetch_timeout` knob).
 const MIN_FETCH_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Cache plus the single-flight gate. The async mutex is held across the fetch, so concurrent
@@ -213,7 +213,7 @@ impl AnthropicProvider {
 }
 
 /// Rows of an upstream list body: entries without a string `id` are dropped; an empty result is a
-/// failure (bro: `models.length ? models : null`).
+/// failure.
 fn parse_models(body: &str) -> Result<Vec<Value>, String> {
     let root: Value = serde_json::from_str(body).map_err(|_| "parse:invalid_json".to_string())?;
     let data = root
