@@ -6,21 +6,24 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 
 use super::super::allow::Choice;
-use super::super::app::{edit_op, is_newline, within, Action, App};
+use super::super::app::{
+    edit_op, image_file, is_newline, put_image, referenced, within, Action, App,
+};
 use super::super::input::Input;
 use super::super::model::plain;
 use super::super::ui::input_room;
 use super::levels::SAYS;
 use super::rows::{first_of_more, Builder, NoTurn};
 use super::{
-    asked, attach, data, pictures, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open, Page, Read,
-    Said, Spot, Stroke, TOO_SOON,
+    asked, attach, data, pictures, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open, Page,
+    Pictures, Read, Said, Spot, Stroke, Unsent, TOO_SOON,
 };
 use crate::fleet::list::levels::{Area, Level};
 use crate::fleet::list::state::State;
 use crate::fleet::list::{Answer, Running, MAX_TEXT};
 use crate::fleet::prompt::MAX_WORDS;
 use crate::util::now_ms;
+use std::path::PathBuf;
 
 /// Within this long a second Esc clears what is typed.
 const ESC_TWICE: Duration = Duration::from_millis(1500);
@@ -837,7 +840,59 @@ impl App {
         if self.page().setting_up().is_some() {
             return self.setup_paste(text);
         }
+        if let Some(path) = image_file(text) {
+            let typing = self.page().typing();
+            if matches!(typing, Typing::Field | Typing::Tell(_) | Typing::Own(_)) {
+                return self.page_image(path, now);
+            }
+        }
         self.prompt_before();
+        self.page_pasting(now);
+        let p = self.page();
+        p.input().paste(text, false);
+        if p.find.is_some() {
+            p.at = Spot::Nowhere;
+        }
+        self.prompt_follow();
+    }
+
+    /// A picture was pasted or dropped, or Ctrl+V read one: it goes into words for the assistant.
+    pub(in crate::fleet::view) fn page_image(&mut self, path: PathBuf, now: Instant) {
+        if self.reads_script() || self.page().setting_up().is_some() {
+            self.page().note("a picture can't go in here", now);
+            return;
+        }
+        let why = match self.page().typing() {
+            Typing::Field | Typing::Tell(_) => None,
+            Typing::Own(Key::Prompt(..)) => Some("only words can go with a Deny"),
+            Typing::Own(Key::Change(_)) => Some("a picture can't go in this answer"),
+            Typing::Own(_) => {
+                Some("no picture in this answer yet: ctrl+p answers in the browser, with pictures")
+            }
+            Typing::Find | Typing::Rule(_) | Typing::Limit => Some("a picture can't go in here"),
+        };
+        if let Some(why) = why {
+            self.page().note(why, now);
+            return;
+        }
+        self.prompt_before();
+        self.page_pasting(now);
+        let p = self.page();
+        let about = match p.typing() {
+            Typing::Tell(n) => Some(n),
+            _ => None,
+        };
+        let images = p.words.pictures.entry(about).or_default();
+        let input = match about {
+            Some(n) => p.words.tell.entry(n).or_default(),
+            None => &mut p.words.field,
+        };
+        put_image(input, images, path);
+        self.prompt_follow();
+    }
+
+    /// Before something pasted goes where the owner types.
+    fn page_pasting(&mut self, now: Instant) {
         self.typed_beside(now);
         let p = self.page();
         (p.sure, p.entered, p.arrow) = (None, None, None);
@@ -846,11 +901,6 @@ impl App {
         digits.chars().for_each(|d| p.input().insert(d));
         p.words.failed = None;
         p.view.loose.set(false);
-        p.input().paste(text, false);
-        if p.find.is_some() {
-            p.at = Spot::Nowhere;
-        }
-        self.prompt_follow();
     }
 
     /// Something is typed. With an open prompt it goes into the field, but on Deny, and takes a picked
@@ -1055,6 +1105,9 @@ impl App {
             };
         }
         p.note = None;
+        if ctrl && key.code == KeyCode::Char('v') {
+            return Action::PasteImage;
+        }
         match key.code {
             KeyCode::Enter if !is_newline(key) => p.sure = unsure,
             KeyCode::Esc | KeyCode::Left if unsure.is_some() => return Action::None,
@@ -1488,8 +1541,22 @@ impl App {
             }
             _ => None,
         };
+        // Pictures go into the assistant's folder: without its session the words stay.
+        let images = p.words.pictures.get(&about).cloned().unwrap_or_default();
+        let images = referenced(&text, images);
+        let list = p.list.clone();
+        let read = self.page_read().filter(|_| !images.is_empty());
+        let to = read.and_then(|r| data::assistant(self, r));
+        let to = to.map(|s| s.info.session_id.clone());
+        let p = self.page();
+        if to.is_none() && !images.is_empty() {
+            let why = "Not sent: the assistant's session isn't there to take a picture.";
+            p.words.failed = Some(why.into());
+            return Action::None;
+        }
         p.words.failed = None;
         p.input().clear();
+        p.words.pictures.remove(&about);
         // The next `enter` is not to allow what was behind those words.
         p.not_on_allow();
         let missing = about.is_some_and(|n| p.lacks(n));
@@ -1504,10 +1571,30 @@ impl App {
         }
         // Words that may have arrived go under the id they had: they are kept once.
         let retry = &mut p.words.retry;
-        let again = retry.iter().position(|(t, a, _)| *t == text && *a == about);
-        let send_id = match again {
-            Some(i) => retry.remove(i).2,
-            None => crate::util::random_hex(16),
+        let same = |u: &Unsent| {
+            let had = u.pictures.as_ref().map_or(&[][..], |w| &w.images);
+            u.text == text && u.about == about && had == images
+        };
+        let again = retry.iter().position(same).map(|i| retry.remove(i));
+        let pictures = to.map(|to| Pictures {
+            images,
+            wrote: None,
+            to,
+        });
+        let (send_id, pictures) = match (again, pictures) {
+            (Some(u), Some(new)) => match u.pictures {
+                // Their paths are in the folder of the session that it was then.
+                Some(was) if was.wrote.is_some() && was.to != new.to => {
+                    (crate::util::random_hex(16), Some(new))
+                }
+                Some(was) => {
+                    let wrote = was.wrote;
+                    (u.send_id, Some(Pictures { wrote, ..new }))
+                }
+                None => (u.send_id, Some(new)),
+            },
+            (Some(u), None) => (u.send_id, None),
+            (None, new) => (crate::util::random_hex(16), new),
         };
         p.words.said.push(Said {
             send_id: send_id.clone(),
@@ -1516,13 +1603,15 @@ impl App {
             missing,
             stood,
             kept: None,
+            pictures: pictures.clone(),
         });
         Action::Page(Do::Say {
-            list: p.list.clone(),
+            list,
             text,
             send_id,
             about,
             missing,
+            pictures,
         })
     }
 

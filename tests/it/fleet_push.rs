@@ -286,6 +286,49 @@ async fn a_session_that_blocks_pushes_once_to_registered_devices() {
     assert!(f.auth.auth.push_tokens(None).unwrap().is_empty());
 }
 
+/// A session's second question soon after its first is told of too, at the latest once the pause
+/// between two notifications of a session is over.
+#[ignore = "shows a fault: what the pause or the cap holds back is not sent later"]
+#[tokio::test]
+async fn a_second_question_within_the_pause_is_told_once_it_is_over() {
+    let fake = fake().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sa = service_account(dir.path(), &fake);
+    let f = start(Settings {
+        push: PushCfg {
+            min_interval: Duration::from_secs(4),
+            ..push_cfg(&sa, &fake)
+        },
+        ..Settings::default()
+    })
+    .await;
+    f.auth.start_push();
+    let m = f.join(Role::Machine, "mini-1").await;
+    let v = f.join(Role::View, "phone").await;
+    let reg = json!({"token": "live-token", "platform": "android"});
+    let r = f
+        .req("POST", "/fleet/v1/push/register", Some(&v), Some(reg))
+        .await;
+    assert_eq!(r.status(), 200);
+    let mut report = machine("mini-1", &["app"], 1);
+    f.report(&m, &report).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let asks = |needs: &str| (SessionState::Blocked, Some(needs.to_owned()));
+    for (state, needs) in [asks("One?"), (SessionState::Working, None), asks("Two?")] {
+        report.sessions[0].state = state;
+        report.sessions[0].needs = needs;
+        f.report(&m, &report).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+    }
+    // The second one waits still, long after the pause.
+    for _ in 0..12 {
+        f.report(&m, &report).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let sent = fake.fcm().len();
+    assert_eq!(sent, 2, "notifications for two questions");
+}
+
 #[tokio::test]
 async fn a_flag_on_a_working_session_pushes_once_and_never_its_words() {
     let fake = fake().await;

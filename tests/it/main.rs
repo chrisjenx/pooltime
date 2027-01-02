@@ -63,6 +63,7 @@ mod routing;
 mod routing_preview;
 mod service;
 mod setup_doctor;
+mod state_sync;
 mod supervisor;
 mod tunnel;
 mod view_crash;

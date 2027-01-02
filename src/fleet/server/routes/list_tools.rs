@@ -5,7 +5,7 @@
 //! never the model. A program on that machine can still say what it likes, so nothing here does what is
 //! the owner's: no tool takes their yes, makes a message of theirs, or raises what the assistant may do.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use axum::http::HeaderMap;
@@ -17,13 +17,17 @@ use super::fleet_mcp::{find_session, text, tool_error};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::levels::{Area, Decide, Level, Moved, Mover, Propose, Said, What};
 use crate::fleet::list::listed::{mark, Need};
+use crate::fleet::list::news::sessions_on;
 use crate::fleet::list::work::{number, Ask, New, Set, Step, SHOWN};
 use crate::fleet::list::{
     By, Group, LeftOut, Message, Request, Running, Source, Who, Whole, NO_YES,
 };
-use crate::fleet::proto::{start_of, FleetSession, SessionInfo, SESSION_HEADER};
+use crate::fleet::proto::{
+    capability, start_of, FleetSession, SessionInfo, Snapshot, SESSION_HEADER,
+};
+use crate::fleet::runs_on::{self, Hint};
 use crate::fleet::server::covers::{self, Wait};
-use crate::fleet::server::lists::{at_work, Head, ListError};
+use crate::fleet::server::lists::{at_work, in_turn, Head, ListError};
 use crate::fleet::server::FleetState;
 use crate::util::now_ms;
 
@@ -610,6 +614,101 @@ struct Look {
     there: HashSet<String>,
     /// The list's own.
     project: String,
+    /// What the sessions run on, by their ids. Only for a look at the whole list.
+    on: HashMap<String, RunsOn>,
+}
+
+/// What a session runs on.
+struct RunsOn {
+    words: String,
+    /// Its user picked that themselves.
+    picked: bool,
+    /// What the assistant could do about it, where it is the assistant's to change.
+    hint: Option<Hint>,
+}
+
+/// So many sessions at most have a hint in one look: those where it saves most.
+const HINTS: usize = 3;
+
+/// What the sessions of `profile` in `snap` run on.
+fn what_runs(
+    state: &FleetState,
+    snap: &Snapshot,
+    (profile, project): (&str, &str),
+    now: u64,
+) -> HashMap<String, RunsOn> {
+    let all = snap.sessions.iter().chain(&snap.offline_sessions);
+    let its = all.filter(|s| s.info.profile.as_deref() == Some(profile));
+    let one = |s: &FleetSession| {
+        let i = &s.info;
+        let m = i.model_info.as_ref()?;
+        let hint = || {
+            let can = {
+                let reg = state.registry();
+                let has = |what| reg.has_capability(&s.machine, what);
+                let needs = [capability::TUNE, capability::PICKS, capability::OWNER_WORDS];
+                reg.automated(&i.session_id).is_some() && needs.into_iter().all(has)
+            };
+            // Of another project it isn't known whether its user typed in it.
+            let heard = !project.is_empty() && i.project == project;
+            // In the middle of a turn, or its user is to say how it goes on.
+            let dialog = i.dialogs || !i.prompt_hooks.is_empty() || i.dialog.is_some();
+            let asks = covers::asks(i) || (dialog && !i.dialog_ended);
+            let here = s.offline_since.is_none() && i.moving.is_none();
+            if !can || !heard || asks || !here || state.is_owned(&i.session_id) {
+                return None;
+            }
+            runs_on::hint(i, in_turn(state, &s.machine, i), now)
+        };
+        let on = RunsOn {
+            words: runs_on::words(m),
+            picked: runs_on::is_picked(m),
+            hint: hint(),
+        };
+        Some((i.session_id.clone(), on))
+    };
+    its.filter_map(one).collect()
+}
+
+/// The sessions that have their hint shown, each with the request it is shown at: of those on open requests
+/// the ones where it saves most, and none that its user typed in.
+fn hinted(l: &Whole, look: &Look) -> HashMap<String, u64> {
+    if matches!(l.about.running, Running::Paused | Running::Off) {
+        return HashMap::new();
+    }
+    let typed_in = |id: &str| {
+        // Not by picking an answer to what it asked.
+        let typed = |m: &&Message| matches!(m.source, Source::Typed | Source::Relayed) && !m.picked;
+        let mut typed = l.messages.values().filter(typed);
+        typed.any(|m| m.session.as_deref() == Some(id))
+    };
+    let saves = |id: &str| Some(look.on.get(id)?.hint.as_ref()?.saves);
+    let all = sessions_on(l).into_iter();
+    let mut all: Vec<_> = all
+        .filter(|(id, ..)| !typed_in(id))
+        .filter_map(|(id, _, of)| Some((saves(&id)?, id, *of.first()?)))
+        .collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all.truncate(HINTS);
+    all.into_iter().map(|(_, id, n)| (id, n)).collect()
+}
+
+/// `Fix login (opus-5-6, medium, 279k tokens; your user's pick: leave it)`.
+fn on_it(w: &Who, n: u64, look: &Look, hinted: &HashMap<String, u64>) -> String {
+    let Some(on) = look.on.get(&w.id) else {
+        return w.name.clone();
+    };
+    let hint = on.hint.as_ref().filter(|_| hinted.get(&w.id) == Some(&n));
+    let about = [
+        (!on.words.is_empty()).then_some(on.words.as_str()),
+        on.picked.then_some("your user's pick: leave it"),
+        hint.map(|h| h.words),
+    ];
+    let about: Vec<_> = about.into_iter().flatten().collect();
+    match about.is_empty() {
+        true => w.name.clone(),
+        false => format!("{} ({})", w.name, about.join("; ")),
+    }
 }
 
 fn work(
@@ -879,14 +978,19 @@ pub(super) async fn call(
     mask(&mut args);
     let here = state.snapshot();
     let now = now_ms();
+    let shows = name == "list_show";
+    // All of it, not one thing on it.
+    let all = shows && args.get("request").is_none() && args.get("message").is_none();
+    let on = match all {
+        true => what_runs(state, &here, (profile, &project), now),
+        false => HashMap::new(),
+    };
     let look = Look {
         now,
         there: at_work(&here, now),
         project,
+        on,
     };
-    let shows = name == "list_show";
-    // All of it, not one thing on it.
-    let all = shows && args.get("request").is_none() && args.get("message").is_none();
     let asks = name == "list_ask";
     let (deed, work) = match work(state, profile, &session, name, args, look) {
         Ok(w) => w,
@@ -948,6 +1052,10 @@ pub(super) fn ago(now: u64, at: u64) -> String {
 
 /// Request `n` in one line.
 fn line(l: &Whole, n: u64, look: &Look) -> String {
+    line_with(l, n, look, &HashMap::new())
+}
+
+fn line_with(l: &Whole, n: u64, look: &Look, hinted: &HashMap<String, u64>) -> String {
     let r = &l.requests[&n];
     let mut out = format!("R{n} {}", r.title);
     if let Some(p) = r.parent {
@@ -970,7 +1078,7 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
     if let Some(w) = stage.and_then(|s| r.waiting.get(s)) {
         let _ = write!(out, " · its check, {} ago: {}", ago(look.now, w.at), w.why);
     }
-    let who: Vec<_> = r.who.iter().map(|w| w.name.as_str()).collect();
+    let who: Vec<_> = (r.who.iter().map(|w| on_it(w, n, look, hinted))).collect();
     if !who.is_empty() {
         let _ = write!(out, " · {}", who.join(", "));
     }
@@ -1190,7 +1298,8 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
     out.extend(pressed);
     let open = |r: &Request| all || r.closed_at.is_none();
     let rows = l.requests.iter().filter(|(_, r)| open(r));
-    out.extend(rows.map(|(n, _)| line(l, *n, look)));
+    let hinted = hinted(l, look);
+    out.extend(rows.map(|(n, _)| line_with(l, *n, look, &hinted)));
     out.extend(l.about.leaves.iter().map(|(name, x)| {
         let ago = ago(look.now, x.at);
         format!(
@@ -1395,7 +1504,8 @@ mod tests {
 
     use super::*;
     use crate::fleet::proto::{
-        MachineReport, ProfileInfo, SessionInfo, SessionState, PROTOCOL_VERSION, VERSION_HEADER,
+        MachineReport, ProfileInfo, SessionInfo, SessionState, SessionStatus, PROTOCOL_VERSION,
+        VERSION_HEADER,
     };
     use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
     use crate::fleet::server::Settings;
@@ -1979,12 +2089,114 @@ mod tests {
             now: 3,
             there: HashSet::new(),
             project: String::new(),
+            on: HashMap::new(),
         };
         for said in [overview(&l, true, &look), one(&l, 1).unwrap()] {
             assert!(said.contains(NO_YES), "{said}");
         }
         let no = l.close("R1", "done", None, 3).unwrap_err();
         assert!(no.contains(NO_YES), "{no}");
+    }
+
+    /// Seven sessions, each on a request of its own, all long and asleep for two hours on a large model.
+    #[tokio::test]
+    async fn the_list_says_what_sessions_run_on_and_where_a_change_pays_most() {
+        let rig = Rig::new().await;
+        let long = |n: u64| SessionInfo {
+            session_id: format!("s{n}"),
+            name: format!("Job {n}"),
+            profile: Some("claude".into()),
+            project: "o/shop".into(),
+            state: SessionState::Done,
+            finished_at: Some(now_ms() - 2 * 3_600_000),
+            model_info: Some(crate::fleet::proto::ModelInfo {
+                model: Some("claude-opus-5-6".into()),
+                effort: Some("medium".into()),
+                context_tokens: Some(n * 100_000),
+                picked: (n == 7).then_some(1),
+                ..Default::default()
+            }),
+            ..SessionInfo::default()
+        };
+        let all = [capability::TUNE, capability::PICKS, capability::OWNER_WORDS];
+        let report = |can: &[&str], change: fn(&mut SessionInfo)| {
+            let mut sessions: Vec<_> = (1..=7).map(long).collect();
+            change(&mut sessions[4]);
+            let report = MachineReport {
+                machine: "m2".into(),
+                sessions,
+                capabilities: can.iter().map(|c| c.to_string()).collect(),
+                profiles: vec![ProfileInfo {
+                    id: "claude".into(),
+                    ..ProfileInfo::default()
+                }],
+                ..MachineReport::default()
+            };
+            (rig.state.registry()).report("m2", report, Instant::now());
+        };
+        report(&all, |_| ());
+        rig.change(|l| {
+            for n in 1..=7 {
+                let r = json!({"title": format!("Title {n}"), "words": "x", "asked_at": 1,
+                               "who": [{"id": format!("s{n}"), "name": format!("Job {n}")}]});
+                l.requests.insert(n, serde_json::from_value(r).unwrap());
+            }
+            // Its user typed in the sixth.
+            let m =
+                json!({"text": "hi", "at": 1, "source": "typed", "session": "s6", "sorted_at": 1});
+            l.messages.insert(1, serde_json::from_value(m).unwrap());
+            // And only answered the fifth.
+            let m = json!({"text": "yes", "at": 1, "source": "typed", "session": "s5", "sorted_at": 1,
+                           "asked": "Go on?", "picked": true});
+            l.messages.insert(2, serde_json::from_value(m).unwrap());
+        });
+        let hints = |said: &str| -> Vec<u64> {
+            let has = |n: &u64| {
+                let its = format!("Job {n} (");
+                let line = said.lines().find(|l| l.contains(&its));
+                line.unwrap_or_else(|| panic!("no {its} in {said}"))
+                    .contains("; slept over an hour")
+            };
+            (1..=7).filter(has).collect()
+        };
+        // Not the assistant's own.
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(hints(&said).is_empty(), "{said}");
+        for n in 1..=7 {
+            let id = format!("s{n}");
+            (rig.state.update_tag(&id, |_, _| Some(Default::default()))).unwrap();
+        }
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert_eq!(hints(&said), [3, 4, 5], "{said}");
+        assert!(
+            said.contains("Job 1 (opus-5-6, medium, 100k tokens)"),
+            "{said}"
+        );
+        let picked = "Job 7 (opus-5-6, medium, 700k tokens; your user's pick: leave it)";
+        assert!(said.contains(picked), "{said}");
+        // Nor for one that stands at a dialog, is in a turn, or is of another project.
+        let others: [fn(&mut SessionInfo); 4] = [
+            |i| (i.state, i.status) = (SessionState::Working, Some(SessionStatus::Waiting)),
+            |i| (i.state, i.status) = (SessionState::Working, Some(SessionStatus::Busy)),
+            |i| i.dialogs = true,
+            |i| i.project = "o/other".into(),
+        ];
+        for (n, other) in others.into_iter().enumerate() {
+            report(&all, other);
+            let said = rig.tool("list_show", json!({})).await.unwrap();
+            assert_eq!(hints(&said), [2, 3, 4], "{n}: {said}");
+        }
+        // On a machine that can't change it, or doesn't say what its user did.
+        for n in 0..all.len() {
+            let but: Vec<_> = all.into_iter().filter(|c| *c != all[n]).collect();
+            report(&but, |_| ());
+            let said = rig.tool("list_show", json!({})).await.unwrap();
+            assert!(hints(&said).is_empty(), "{said}");
+        }
+        report(&all, |_| ());
+        rig.change(|l| l.about.running = Running::Paused);
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(hints(&said).is_empty(), "{said}");
     }
 
     #[tokio::test]

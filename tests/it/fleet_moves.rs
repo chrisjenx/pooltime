@@ -6,6 +6,9 @@ use pooltime::fleet::proto::{
     MachineReport, MoveEstimate, MoveProgress, MoveSide, MoveStep, MoveSurvey, PackRef,
     QueuedCommand, Snapshot, PROTOCOL_VERSION, VERSION_HEADER,
 };
+use pooltime::fleet::transcript::TranscriptPage;
+use std::time::Duration;
+
 use pooltime::fleet::server::auth::Role;
 use pooltime::fleet::server::uploads::UploadSettings;
 use pooltime::fleet::server::Settings;
@@ -33,6 +36,7 @@ fn mover(name: &str, can_move: bool) -> MachineReport {
     if can_move {
         r.capabilities.extend(MOVES.map(String::from));
     }
+    r.capabilities.push("transcript".into());
     for s in &mut r.sessions {
         s.project = "acme/app".into();
         s.cwd = "/r/app/.claude/worktrees/fix".into();
@@ -982,4 +986,195 @@ async fn a_dry_run_answers_the_findings() {
         .unwrap();
     assert!(row.info.moving.is_none());
     assert!(snap.server_capabilities.iter().any(|c| c == "move_check"));
+}
+
+/// A view's live transcript of [`SID`].
+struct View {
+    body: futures_util::stream::BoxStream<'static, reqwest::Result<bytes::Bytes>>,
+}
+
+impl View {
+    /// The next event's text; `None` once the server ends the stream.
+    async fn next(&mut self) -> Option<String> {
+        use futures_util::StreamExt;
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(10), self.body.next())
+                .await
+                .expect("an event, or the end of the stream")?
+                .unwrap();
+            // The end of a body can come with an empty chunk before it.
+            if !chunk.is_empty() {
+                return Some(String::from_utf8(chunk.to_vec()).unwrap());
+            }
+        }
+    }
+
+    /// Nothing comes and the stream doesn't end for a while (longer than the server takes to
+    /// see where a session is).
+    async fn stays_open(&mut self) {
+        use futures_util::StreamExt;
+        let got = tokio::time::timeout(Duration::from_millis(2500), self.body.next()).await;
+        assert!(got.is_err(), "{got:?}");
+    }
+}
+
+/// Open the transcript of [`SID`] (from `after` on), answering as `machine`, which must hold
+/// it: its page ends at `end`, and the watch from there is taken.
+async fn watch(f: &Fleet, view: &str, machine: &str, after: Option<u64>, end: u64) -> View {
+    use futures_util::StreamExt;
+    let query = after.map_or(String::new(), |a| format!("?after={a}"));
+    let path = format!("/fleet/v1/sessions/{SID}/transcript{query}");
+    let page = CommandResult {
+        ok: true,
+        transcript: Some(TranscriptPage {
+            after: end,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (resp, ()) = tokio::join!(f.req("GET", &path, Some(view), None), async {
+        let q = next_command(f, machine).await;
+        assert!(
+            matches!(&q.command, FleetCommand::Transcript { after: a, .. } if *a == after),
+            "{:?}",
+            q.command
+        );
+        answer(f, machine, &q.id, &page).await;
+    });
+    assert_eq!(resp.status(), 200);
+    let mut seen = View {
+        body: resp.bytes_stream().boxed(),
+    };
+    assert!(seen.next().await.unwrap().starts_with("event: history\n"));
+    let q = next_command(f, machine).await;
+    assert!(
+        matches!(&q.command, FleetCommand::TranscriptWatch { after: a, .. } if *a == end),
+        "{:?}",
+        q.command
+    );
+    let done = CommandResult {
+        ok: true,
+        ..Default::default()
+    };
+    answer(f, machine, &q.id, &done).await;
+    seen
+}
+
+/// `machine` posts new entries of [`SID`], ending at `after`.
+async fn posts(f: &Fleet, machine: &str, after: u64) {
+    let path = format!("/fleet/v1/transcript/{SID}");
+    let push = json!({"entries": [], "after": after});
+    assert_eq!(post(f, machine, &path, Some(push)).await.0, 204);
+}
+
+/// The target reports it has everything: the server commits the move to it.
+async fn commit(f: &Fleet, laptop: &str, mini: &str, id: &str) {
+    let pack = b"pack bytes".to_vec();
+    let sha = hex::encode(Sha256::digest(&pack));
+    let body = json!({"name": "pack.tar", "size": pack.len(), "sha256": sha});
+    let path = format!("/fleet/v1/moves/{id}/pack");
+    let (code, st) = post(f, laptop, &path, Some(body)).await;
+    assert_eq!(code, 200, "{st}");
+    let upload = st["upload_id"].as_str().unwrap().to_owned();
+    let r = f
+        .client
+        .put(format!("{}/fleet/v1/uploads/{upload}/chunks/0", f.base))
+        .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(laptop)
+        .body(pack.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let finish = format!("{path}/{upload}/finish");
+    assert_eq!(post(f, laptop, &finish, None).await.0, 200);
+    let pack_ref = PackRef {
+        upload_id: upload,
+        size: pack.len() as u64,
+        sha256: sha,
+    };
+    let (source, target) = (MoveSide::Source, MoveSide::Target);
+    let step = MoveStep::Uploaded;
+    report_step(f, laptop, "laptop", id, source, step, Some(pack_ref)).await;
+    commands(f, mini).await;
+    let step = MoveStep::Prepared;
+    report_step(f, mini, "mini-1", id, target, step, None).await;
+    commands(f, mini).await;
+}
+
+/// The target lists the session: it was resumed there.
+async fn resumed_on_target(f: &Fleet, mini: &str, id: &str) {
+    let mut r = mover("mini-1", true);
+    r.sessions = mover("laptop", true).sessions;
+    r.moves = vec![MoveProgress {
+        move_id: id.into(),
+        session_id: SID.into(),
+        side: MoveSide::Target,
+        step: MoveStep::Running,
+        detail: None,
+        error: None,
+        pack: None,
+        skipped: Vec::new(),
+        started_job: true,
+        kept: false,
+        git_ask: false,
+        git_pushed: None,
+    }];
+    assert_eq!(f.report(mini, &r).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_transcript_stream_ends_once_the_session_runs_on_another_machine() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    let mut seen = watch(&f, &view, &laptop, None, 100).await;
+    let id = checked_move(&f, &laptop, &mini, &view).await;
+    commands(&f, &laptop).await;
+    commit(&f, &laptop, &mini, &id).await;
+    // Committed, but the target hasn't resumed it: reconnecting would find nothing there yet.
+    seen.stays_open().await;
+    resumed_on_target(&f, &mini, &id).await;
+    assert_eq!(seen.next().await, None, "the old machine's stream ends");
+
+    // The view connects again from where it was, and now hears the new machine.
+    commands(&f, &mini).await;
+    let mut again = watch(&f, &view, &mini, Some(100), 150).await;
+    posts(&f, &mini, 200).await;
+    assert!(again.next().await.unwrap().contains("\"after\":200"));
+}
+
+#[tokio::test]
+async fn what_the_new_machine_posts_is_not_sent_on_a_stream_of_the_old_one() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    let mut seen = watch(&f, &view, &laptop, None, 100).await;
+    let id = checked_move(&f, &laptop, &mini, &view).await;
+    commands(&f, &laptop).await;
+    commit(&f, &laptop, &mini, &id).await;
+    // Another view has the new machine posting from further on: taking this, the old view
+    // would reconnect from 900 and never get what lies between.
+    posts(&f, &mini, 900).await;
+    assert_eq!(seen.next().await, None);
+}
+
+#[tokio::test]
+async fn a_transcript_stream_stays_through_a_move_that_fails() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    let mut seen = watch(&f, &view, &laptop, None, 100).await;
+    let id = checked_move(&f, &laptop, &mini, &view).await;
+    commands(&f, &laptop).await;
+    let (source, step) = (MoveSide::Source, MoveStep::Aborted);
+    report_step(&f, &laptop, "laptop", &id, source, step, None).await;
+    seen.stays_open().await;
+    posts(&f, &laptop, 200).await;
+    assert!(seen.next().await.unwrap().contains("\"after\":200"));
+}
+
+#[tokio::test]
+async fn a_transcript_stream_stays_when_no_machine_lists_the_session() {
+    let (f, laptop, _mini, view) = fleet(true).await;
+    let mut seen = watch(&f, &view, &laptop, None, 100).await;
+    let mut gone = mover("laptop", true);
+    gone.sessions.clear();
+    assert_eq!(f.report(&laptop, &gone).await.status(), 200);
+    // Ended, the view would be told it isn't found, and stop trying for good.
+    seen.stays_open().await;
 }

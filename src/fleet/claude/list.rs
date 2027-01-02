@@ -321,18 +321,15 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok())
         .filter(|p| !crate::fleet::peers::entry::is_standin(&config_dir.join("sessions"), *p));
+    let flags = (job.as_ref())
+        .map(|j| j.respawn_flags.as_slice())
+        .unwrap_or_default();
     let model_info = Some(super::model::info(
         &session_id,
         job.as_ref(),
         transcript.as_deref(),
-        super::tune::current(
-            config_dir,
-            &job_id,
-            job.as_ref()
-                .map(|j| j.respawn_flags.as_slice())
-                .unwrap_or_default(),
-            pid,
-        ),
+        super::tune::current(config_dir, &job_id, flags, pid),
+        super::tune::pick(config_dir, &job_id, flags),
     ));
     // A process that has ended leaves its shells in the job file.
     let background = job
