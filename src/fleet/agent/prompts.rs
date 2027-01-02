@@ -266,6 +266,18 @@ impl Prompts {
         (self.held()).retain(|_, h| h.session != session || (unseen && !h.unseen));
     }
 
+    /// The hooks of `session` there are now, for [`Prompts::let_go_these`].
+    pub fn hooks_of(&self, session: &str) -> HashSet<String> {
+        let held = self.held();
+        let its = held.iter().filter(|(_, h)| h.session == session);
+        its.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// [`Prompts::let_go`] for the hooks `ids` alone: one that came since stays.
+    pub fn let_go_these(&self, ids: &HashSet<String>) {
+        self.held().retain(|id, _| !ids.contains(id));
+    }
+
     /// The prompts of `session` that take an answer, the oldest first.
     pub fn list(&self, session: &str) -> Vec<PermissionPrompt> {
         self.of(&|id| id == session)
@@ -328,6 +340,17 @@ impl Prompts {
         }
         r
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_hook_that_came_since_stays() {
+    let prompts = Prompts::default();
+    prompts.hold("s1", false);
+    let before = prompts.hooks_of("s1");
+    prompts.hold("s1", false);
+    prompts.let_go_these(&before);
+    assert_eq!(prompts.list("s1").len(), 1);
 }
 
 #[cfg(test)]

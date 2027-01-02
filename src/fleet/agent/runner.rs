@@ -888,7 +888,8 @@ fn move_ctx(
             .collect(),
         resend.clone(),
     )
-    .with_login_from(cfg.loaded_from.0.clone());
+    .with_login_from(cfg.loaded_from.0.clone())
+    .with_prompts(profiles.prompts().clone());
     // As `pooltime agent share` last set it: it takes effect without a restart.
     let (dir, share) = (state_dir(cfg), cfg.share.clone());
     ctx.memory_syncs = Arc::new(move || {
@@ -3811,6 +3812,24 @@ where
     }
 }
 
+/// Whether the process that session `session` ran in when a restart of it was asked for, with
+/// outcome `done`, has ended. In doubt it has: a hook of a process that is gone would stay for good.
+async fn process_ended(
+    profiles: &ProfileSet,
+    session: &str,
+    done: &anyhow::Result<CommandResult>,
+) -> bool {
+    use crate::fleet::proto::model_change::AFTER_TURN;
+    match done {
+        Ok(r) => r.model_change.as_deref() != Some(AFTER_TURN),
+        // Refused, or stopped and not started again.
+        Err(_) => match profiles.route(session).await {
+            Ok(p) => !matches!(p.cli.session_row(session).await, Ok((_, true))),
+            Err(_) => true,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_command(
     cfg: &AgentConfig,
@@ -3826,16 +3845,9 @@ async fn run_command(
     // A view may name a resumed session by another of its ids: act on the one reported.
     let canonical = canonical_command(profiles, &queued.command).await;
     let command = canonical.as_ref().unwrap_or(&queued.command);
-    // These end the session's process or take it elsewhere: its prompts are its own again first.
-    if let (
-        Command::Stop { .. }
-        | Command::Remove { .. }
-        | Command::SetModel { .. }
-        | Command::Respawn { .. }
-        | Command::Rewind { dry_run: false, .. }
-        | Command::MoveStart { .. },
-        Some(session),
-    ) = (command, session_of(command))
+    // These end the session's process: its prompts are its own again first.
+    if let (Command::Stop { .. } | Command::Remove { .. }, Some(session)) =
+        (command, session_of(command))
     {
         profiles.prompts().let_go(session, false);
     }
@@ -3843,6 +3855,8 @@ async fn run_command(
     if let Command::Remove { session_id } | Command::RemoveFinished { session_id, .. } = command {
         profiles.words().last(link, session_id).await;
     }
+    // Those of the process a restart would end: one it starts may have a prompt of its own soon.
+    let hooks = session_of(command).map(|s| profiles.prompts().hooks_of(s));
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
@@ -3913,6 +3927,17 @@ async fn run_command(
         }
         command => handle(cfg, profiles, command).await,
     };
+    // These restart it, but not one that stands at a prompt: its hooks go only once it is sure that
+    // the process ended. A move lets them go where it stops the session.
+    if let (
+        Command::SetModel { .. } | Command::Respawn { .. } | Command::Rewind { dry_run: false, .. },
+        Some(session),
+    ) = (command, session_of(command))
+    {
+        if process_ended(profiles, session, &result).await {
+            profiles.prompts().let_go_these(&hooks.unwrap_or_default());
+        }
+    }
     let mut result = match result {
         Ok(r) => r,
         Err(e) => CommandResult::err(format!("{e:#}")),
@@ -7280,8 +7305,7 @@ esac
             .await;
         }
 
-        /// What ends a session's process, or takes it elsewhere, first lets the hooks beside its
-        /// prompts go.
+        /// What ends a session's process lets the hooks beside its prompts go.
         #[tokio::test]
         async fn what_ends_a_session_lets_its_prompts_go() {
             // Moves are marked for the whole process.
@@ -7309,9 +7333,10 @@ esac
                     serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both", "dry_run": true}),
                     false,
                 ),
+                // The move stops it later, and lets them go there.
                 (
                     serde_json::json!({"kind": "move_start", "move_id": "mv1", "to": "mini-1"}),
-                    true,
+                    false,
                 ),
                 (serde_json::json!({"kind": "prompts"}), false),
                 (serde_json::json!({"kind": "reply", "text": "hi"}), false),
@@ -7330,6 +7355,58 @@ esac
                 );
             }
             crate::fleet::claude::lock::clear_moving(SID);
+        }
+
+        /// A session that stands at a prompt is not restarted for any of these, so the hooks stay and
+        /// Allow and Deny with them. One that is restarted lets them go.
+        #[tokio::test]
+        async fn a_session_that_keeps_running_keeps_its_prompts() {
+            const SID: &str = "5e55a7a7-0000-0000-0000-000000000928";
+            let (server, _) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let cwd = f.root().to_string_lossy().into_owned();
+            let job = f.dir(0).join("jobs/5e55a7a7");
+            std::fs::create_dir_all(&job).unwrap();
+            std::fs::write(job.join("state.json"), r#"{"respawnFlags":[]}"#).unwrap();
+            let listed = |state: &str| {
+                let row = serde_json::json!([{
+                    "id": "5e55a7a7", "sessionId": SID, "name": "s", "cwd": cwd,
+                    "kind": "background", "state": state, "pid": 4242,
+                }]);
+                std::fs::write(f.dir(0).join("agents.json"), row.to_string()).unwrap();
+            };
+            let set = Arc::new(f.set());
+            // A move lets them go where it stops the session: the same ones.
+            let moves = Arc::new(crate::fleet::agent::moves::Moves::load(
+                &state_dir(&f.cfg()),
+                Arc::new(crate::fleet::agent::update::Shared::default()),
+            ));
+            let link = link_to(server.clone());
+            let (cfg, resend) = (f.cfg(), Arc::new(Notify::new()));
+            let mctx = move_ctx(&cfg, &set, &link, &moves, &resend, &state_dir(&cfg));
+            assert!(Arc::ptr_eq(&mctx.prompts, set.prompts()));
+            let run = async |mut v: serde_json::Value| {
+                set.prompts().let_go(SID, false);
+                for unseen in [true, false] {
+                    set.prompts().hold(SID, unseen);
+                }
+                v["session_id"] = SID.into();
+                let id = v.to_string();
+                let command = serde_json::from_value(v).unwrap();
+                run_one(&f, &set, &server, (&id, command)).await;
+                set.prompts().list(SID).len()
+            };
+            listed("blocked");
+            for v in [
+                serde_json::json!({"kind": "set_model", "model": "opus"}),
+                serde_json::json!({"kind": "respawn"}),
+                serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both"}),
+            ] {
+                assert_eq!(run(v.clone()).await, 2, "at its prompt: {v}");
+            }
+            listed("done");
+            let v = serde_json::json!({"kind": "set_model", "model": "sonnet"});
+            assert_eq!(run(v).await, 0, "restarted");
         }
 
         /// Handed out again, an answer is not given again: another prompt may be there by now.
