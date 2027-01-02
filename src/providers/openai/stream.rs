@@ -1,4 +1,4 @@
-//! The 2xx half of a Codex attempt: Codex SSE in, Anthropic SSE (or a folded message) out
+//! The 2xx half of a Codex attempt: Codex SSE in, Anthropic SSE (or a folded message) out.
 //! The translation itself is
 //! [`CodexToAnthropic`]; this module owns transport, buffering, keep-alive and recording.
 //!
