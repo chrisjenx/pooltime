@@ -329,8 +329,17 @@ impl Disk<'_> {
     }
 }
 
+/// The id of the conversation in `transcript`, which the session `session_id` runs: after a `/clear` or a
+/// resume that is another one than the session's own. Claude Code files the copies of its files by it, and
+/// finds its messages only in it.
+fn runs_now<'a>(transcript: &'a Path, session_id: &'a str) -> &'a str {
+    let its = transcript.file_stem().and_then(|s| s.to_str());
+    its.filter(|id| valid_job_id(id)).unwrap_or(session_id)
+}
+
 /// The live chain's prompts of `transcript`, oldest first, with what a rewind to each would do.
-/// `config_dir` holds Claude Code's file history; `cwd` is the session's folder.
+/// `config_dir` holds Claude Code's file history, `session_id` is the one that is filed by, and `cwd` is
+/// the session's folder.
 pub fn survey(
     config_dir: &Path,
     session_id: &str,
@@ -834,7 +843,7 @@ impl ClaudeCli {
     ) -> Result<Vec<Point>> {
         let (dir, sid, t, c) = (
             self.resolved_config_dir(),
-            session_id.to_owned(),
+            runs_now(transcript, session_id).to_owned(),
             transcript.to_path_buf(),
             cwd.to_path_buf(),
         );
@@ -907,7 +916,9 @@ impl ClaudeCli {
         } else {
             let canonical = self.canonical_id(session_id).await;
             super::lock::refuse_if_moving(&[session_id, &canonical])?;
-            Some(super::lock::take(&canonical)?)
+            let lock = super::lock::take(&canonical)?;
+            super::lost::newer(&canonical);
+            Some(lock)
         };
         let (_, _, cwd, transcript) = self.rewind_target(session_id).await?;
         let point = self
@@ -1066,7 +1077,7 @@ impl ClaudeCli {
                     &[
                         "-p",
                         "--resume",
-                        session_id,
+                        runs_now(transcript, session_id),
                         "--rewind-files",
                         &req.message_uuid,
                     ],
@@ -1095,7 +1106,7 @@ impl ClaudeCli {
                 &[
                     "-p",
                     "--resume",
-                    session_id,
+                    runs_now(transcript, session_id),
                     "--resume-session-at",
                     &parent,
                     CUT_COMMAND,

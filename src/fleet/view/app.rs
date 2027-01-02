@@ -210,6 +210,8 @@ pub enum Pointer {
     Ask(super::allow::Choice),
     /// A row of an assistant's list.
     Page(super::page::Spot),
+    /// A file's path on that page, with its link and what of the list its row is.
+    PageLink(Option<super::page::Spot>, String),
     /// A choice on the way to an assistant's start, from 0.
     Start(usize),
     Nothing,
@@ -557,7 +559,7 @@ pub struct App {
     /// The dismissals the server has not answered, or refused.
     pub(super) dismissing: Vec<super::flags::Dismissing>,
     /// This machine's name in the fleet, from its own agent config: never taken from a report.
-    agent_machine: Option<String>,
+    pub(super) agent_machine: Option<String>,
     armed: Option<(Vec<String>, Instant)>,
     esc_armed: Option<Instant>,
     /// When a ctrl+c on an empty prompt asked for a second one to quit.
@@ -2125,7 +2127,11 @@ impl App {
         }
         if self.on_page() {
             let at = match at {
+                Pointer::PageLink(_, url) if kind == MouseEventKind::Down(MouseButton::Left) => {
+                    return Action::OpenUrl(url);
+                }
                 Pointer::Page(spot) => Some(spot),
+                Pointer::PageLink(spot, _) => spot,
                 _ => None,
             };
             return self.page_mouse(kind, at, now);

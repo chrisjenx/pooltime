@@ -1178,3 +1178,48 @@ async fn a_transcript_stream_stays_when_no_machine_lists_the_session() {
     // Ended, the view would be told it isn't found, and stop trying for good.
     seen.stays_open().await;
 }
+
+#[tokio::test]
+async fn a_conversation_asked_for_between_two_machines_is_asked_for_again() {
+    let (f, laptop, _mini, view) = fleet(true).await;
+    let mut between = mover("laptop", true);
+    between.sessions.clear();
+    assert_eq!(f.report(&laptop, &between).await.status(), 200);
+    let path = format!("/fleet/v1/sessions/{SID}/transcript");
+    // 404, 405 and 409 tell the app that conversations can't be read here at all: it says to
+    // update pooltime and asks no more, for as long as the screen is open.
+    let (code, out) = get(&f, &view, &path).await;
+    assert_eq!(code, 503, "{out}");
+    // A machine that really is too old is still told apart.
+    let mut old = mover("laptop", true);
+    old.capabilities.retain(|c| c != "transcript");
+    assert_eq!(f.report(&laptop, &old).await.status(), 200);
+    assert_eq!(get(&f, &view, &path).await.0, 409);
+}
+
+#[tokio::test]
+async fn a_conversation_on_an_offline_machine_is_still_said_to_be_so() {
+    let f = crate::fleet_server::start(Settings {
+        stale_after: std::time::Duration::from_millis(200),
+        ..Settings::default()
+    })
+    .await;
+    let laptop = f.join(Role::Machine, "laptop").await;
+    let view = f.join(Role::View, "phone").await;
+    assert_eq!(
+        f.report(&laptop, &mover("laptop", true)).await.status(),
+        200
+    );
+    crate::support::eventually("the laptop to be offline", async || {
+        !snapshot(&f, &view).await.offline_sessions.is_empty()
+    })
+    .await;
+    // The app knows this by the 404 and these words, and waits for the machine.
+    let path = format!("/fleet/v1/sessions/{SID}/transcript");
+    let (code, out) = get(&f, &view, &path).await;
+    assert_eq!(code, 404, "{out}");
+    assert!(
+        out["error"].as_str().unwrap().contains(" is offline"),
+        "{out}"
+    );
+}

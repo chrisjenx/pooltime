@@ -89,6 +89,17 @@ fn pick(
     }
 }
 
+/// Why the stream can't start, when no machine has the session: 503 instead of 404, unless its
+/// machine is offline (which the app knows by its words). A session that is moving is listed by
+/// none for a moment, and the app takes a 404 to mean that conversations can't be read here at
+/// all: it says to update pooltime and asks no more.
+fn not_now(e: ApiError) -> ApiError {
+    match e.message().contains(" is offline") {
+        true => e,
+        false => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.message().to_owned()),
+    }
+}
+
 fn ok_result(result: CommandResult) -> Result<CommandResult, ApiError> {
     if result.ok {
         Ok(result)
@@ -114,7 +125,11 @@ pub async fn session_get(
     Query(q): Query<TranscriptQuery>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
-    let (machine, dir) = holder(&state, &session_id, q.machine.as_deref())?;
+    let found = holder(&state, &session_id, q.machine.as_deref());
+    let (machine, dir) = match action.as_str() {
+        "transcript" => found.map_err(not_now)?,
+        _ => found?,
+    };
     match action.as_str() {
         "transcript" => {
             let ending = super::super::Follows::ending(follows);

@@ -336,7 +336,9 @@ fn page_before_in(
         buf.truncate(first);
         head = buf;
         let first = start + first as u64;
-        let enough = all.len() >= limit || start == 0 || window >= max_scan;
+        // A row larger than the scan is read to its start: without any of it, the page would be where
+        // it was asked for, which reads as the start of the conversation.
+        let enough = all.len() >= limit || start == 0 || (window >= max_scan && first < end);
         if !enough {
             window *= 2;
             continue;
@@ -1571,7 +1573,8 @@ mod tests {
                 }
                 pos = nl + 1;
             }
-            if !(all.len() >= limit || start == 0 || window >= max_scan) {
+            let some = start + (first as u64) < end;
+            if !(all.len() >= limit || start == 0 || (window >= max_scan && some)) {
                 window *= 2;
                 continue;
             }
@@ -1659,6 +1662,26 @@ mod tests {
             want
         );
         assert_eq!(want.entries.len(), 2);
+    }
+
+    /// A row larger than what one page looks at (pictures, say) is not where the conversation begins.
+    #[test]
+    fn what_is_before_a_row_larger_than_a_scan_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let row = |t: &str| format!("{}\n", json!({"type": "user", "message": {"content": t}}));
+        let text = [row("first"), row(&"x".repeat(9_000)), row("last")].concat();
+        std::fs::write(&p, text).unwrap();
+        let (mut before, mut seen) = (None, 0);
+        loop {
+            let keep = Keep::of(&p, None);
+            let page = page_before_in(&keep, &p, before, Some(1), None, 64, 1_024).unwrap();
+            seen += page.entries.len();
+            let Some(b) = page.before else { break };
+            assert!(before.is_none_or(|last| b < last), "stuck at {b}");
+            before = Some(b);
+        }
+        assert_eq!(seen, 3);
     }
 
     #[test]

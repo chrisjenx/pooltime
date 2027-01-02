@@ -1133,7 +1133,13 @@ pub fn spawn(state: &Arc<FleetState>) {
                         held.news_behind_wait(&t.session_id, now);
                     }
                     if !transitions.is_empty() {
-                        let tally = deliver(
+                        // A newer question takes the place of one that still waits to go, and
+                        // waits for none of its tries.
+                        for t in transitions.iter().filter(|t| t.asks) {
+                            held.superseded(&t.session_id);
+                            limiter.retry_now(&t.session_id);
+                        }
+                        let (tally, later) = deliver(
                             &state.auth,
                             &cfg,
                             &transitions,
@@ -1142,6 +1148,9 @@ pub fn spawn(state: &Arc<FleetState>) {
                             dispatcher,
                         )
                         .await;
+                        for (t, reached) in later {
+                            held.held_back(t, &reached, now);
+                        }
                         tracing::info!(
                             transitions = transitions.len(),
                             sent = tally.sent,
@@ -2073,8 +2082,9 @@ struct CatchUp<'a> {
 /// per-session interval but within each device's cap. One the cap (or a backoff) holds back
 /// for a device stays held and is retried on the next tick; the rest is done with. A device's
 /// reminders of the wait count from when it was told, unless one of them has reached it. A flag
-/// alone also waits out `min_interval` since the device last heard of one of that session, and one
-/// that failed is tried again, less and less often, since a session that works on gets no reminder.
+/// alone also waits out `min_interval` since the device last heard of one of that session, and so
+/// does a question since the last question. A flag or question that failed is tried again, less
+/// and less often: a session that works on gets no reminder, and a device may have them off.
 /// Only the first push to a device in one batch sounds (`sounded`: the devices one did on).
 async fn catch_up(
     auth: &FleetAuth,
@@ -2115,8 +2125,9 @@ async fn catch_up(
                 tally.skipped += 1;
                 continue;
             }
-            let too_soon = (t.what.is_some()
-                && limiter.retry_waits(&device.token, &t.session_id, now))
+            let retried = t.asks || t.what.is_some();
+            let too_soon = (retried && limiter.retry_waits(&device.token, &t.session_id, now))
+                || (t.asks && limiter.question_waits(&device.token, &t.session_id, now))
                 || (t.flag_alone() && limiter.flag_waits(&device.token, &t.session_id, now));
             if too_soon {
                 short = true;
@@ -2137,6 +2148,9 @@ async fn catch_up(
             if o == Outcome::Sent {
                 limiter.reached(&device.token);
                 reminders.told(&device.token, &t.session_id, now);
+                if t.asks {
+                    limiter.question_sent(&device.token, &t.session_id, now);
+                }
                 if t.what.is_some() {
                     limiter.flag_sent(&device.token, &t.session_id, now);
                 }
@@ -2147,7 +2161,7 @@ async fn catch_up(
             match o {
                 Outcome::RetryLater(_) => short = true,
                 Outcome::Unregistered => limiter.forget(&device.token),
-                Outcome::Failed(_) if t.what.is_some() => {
+                Outcome::Failed(_) if retried => {
                     limiter.flag_failed(&device.token, &t.session_id, now);
                     short = true;
                 }
@@ -2251,6 +2265,12 @@ async fn remind(
     tally
 }
 
+/// A question still to be told, and the devices it did reach.
+type Later = (Transition, Vec<String>);
+
+/// Send `transitions` at once. Also what of it is a question that a limit or a failed send kept
+/// from some device, with the devices it did reach: it goes later, while the session still waits
+/// ([`Held::held_back`]).
 async fn deliver(
     auth: &FleetAuth,
     cfg: &PushCfg,
@@ -2258,18 +2278,20 @@ async fn deliver(
     profiles: usize,
     limiter: &mut Limiter,
     dispatcher: &mut Dispatcher,
-) -> Tally {
+) -> (Tally, Vec<Later>) {
     let mut tally = Tally::default();
+    let mut later = Vec::new();
     let mut devices = match auth.push_tokens(None) {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(error = %e, "cannot read push tokens");
-            return tally;
+            return (tally, later);
         }
     };
     for t in transitions {
         let notice = Notice::of(t, cfg.include_names, profiles);
         let mut gone = Vec::new();
+        let (mut reached, mut short) = (Vec::new(), false);
         for (i, device) in devices.iter().enumerate() {
             if !device.wants(notice.category) {
                 continue;
@@ -2282,14 +2304,25 @@ async fn deliver(
                 || !limiter.allow(&device.token, &t.session_id, t.event, Instant::now())
             {
                 tally.skipped += 1;
+                short = true;
                 continue;
             }
             let o = dispatcher.send(auth, &notice, device).await;
             dispatcher.note(t, &device.token, &o);
             match o {
-                Outcome::Sent => limiter.reached(&device.token),
-                Outcome::Failed(_) => limiter.give_back(&device.token),
-                _ => {}
+                Outcome::Sent => {
+                    limiter.reached(&device.token);
+                    reached.push(device.token.clone());
+                }
+                Outcome::Failed(_) => {
+                    limiter.give_back(&device.token);
+                    if t.asks {
+                        limiter.flag_failed(&device.token, &t.session_id, Instant::now());
+                    }
+                    short = true;
+                }
+                Outcome::RetryLater(_) => short = true,
+                Outcome::Unregistered => {}
             }
             if o == Outcome::Unregistered {
                 limiter.forget(&device.token);
@@ -2300,8 +2333,11 @@ async fn deliver(
         for i in gone.into_iter().rev() {
             devices.remove(i);
         }
+        if t.asks && short {
+            later.push((t.clone(), reached));
+        }
     }
-    tally
+    (tally, later)
 }
 
 #[cfg(test)]
@@ -5018,6 +5054,160 @@ mod tests {
         remind(&state.auth, &state.push.cfg, &[(wait, t)], c, 1).await
     }
 
+    /// A question a limit or a failure holds back goes later, while it still waits.
+    #[tokio::test]
+    async fn a_question_held_back_by_a_limit_goes_later() {
+        #[derive(Debug)]
+        enum By {
+            Pause,
+            Cap,
+            Backoff,
+            Failure,
+        }
+        for by in [By::Pause, By::Cap, By::Backoff, By::Failure] {
+            let fake = fake::fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let every = match by {
+                By::Pause => Duration::from_secs(8),
+                _ => Duration::ZERO,
+            };
+            let state = flag_fleet_every(d.path(), &fake, every).await;
+            let mut before = 0;
+            match by {
+                // The session asked, and was answered, a moment ago.
+                By::Pause => {
+                    s0(&state, SessionState::Blocked);
+                    fake.wait_for(1).await;
+                    s0(&state, SessionState::Working);
+                    a_tick().await;
+                    before = questions(&fake);
+                }
+                By::Cap => {
+                    let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+                    let now = Instant::now() - watch::GLOBAL_WINDOW + Duration::from_secs(8);
+                    for _ in 0..watch::GLOBAL_CAP {
+                        assert!(sender.limiter.allow_catch_up("live-token", now));
+                    }
+                }
+                By::Backoff => fake.busy(true),
+                By::Failure => fake.refuse(&["live-token"]),
+            }
+            s0(&state, SessionState::Blocked);
+            a_tick().await;
+            assert_eq!(questions(&fake), before, "{by:?}: held back");
+            fake.busy(false);
+            fake.refuse(&[]);
+            // A refused push is tried again no sooner than a minute later.
+            if matches!(by, By::Failure) {
+                let sender = state.push.sender.as_ref().unwrap().lock().await;
+                let later = Instant::now() + Duration::from_secs(61);
+                assert!(!sender.limiter.retry_waits("live-token", "s0", later));
+                assert!(sender.held.len() == 1, "still held");
+                drop(sender);
+                let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+                sender.limiter.retry_now("s0");
+            }
+            for _ in 0..2000 {
+                if questions(&fake) > before {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            a_tick().await;
+            assert_eq!(questions(&fake), before + 1, "{by:?}: {:?}", fake.events());
+        }
+    }
+
+    /// The questions told of so far.
+    fn questions(fake: &fake::FakeFcm) -> usize {
+        let all = fake.events();
+        all.iter().filter(|(e, _)| e == "needs_input").count()
+    }
+
+    /// A question that waits to go gives way to the session's next one, also when the session never
+    /// stopped waiting: here one on its board, once its own is answered.
+    #[tokio::test]
+    async fn a_newer_question_takes_the_place_of_one_held_back() {
+        use crate::fleet::proto::SessionBoard;
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake).await;
+        fake.refuse(&["live-token"]);
+        s0(&state, SessionState::Blocked);
+        a_tick().await;
+        fake.refuse(&[]);
+        let board = SessionBoard {
+            live: true,
+            waiting: 1,
+            version: "1".into(),
+            ..Default::default()
+        };
+        let on_board = SessionInfo {
+            board: Some(board),
+            ..info("s0", SessionState::Working, "claude-work", "Work")
+        };
+        report(&state, vec![on_board]);
+        fake.wait_for(1).await;
+        a_tick().await;
+        assert_eq!(questions(&fake), 1, "{:?}", fake.events());
+        let sender = state.push.sender.as_ref().unwrap().lock().await;
+        assert!(sender.held.is_empty());
+    }
+
+    /// A question that joins a flag still held for one phone does not reach the other one twice.
+    #[tokio::test]
+    async fn a_question_beside_a_held_flag_reaches_each_phone_once() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        let mut r = Reminders::default();
+        let now = Instant::now();
+        fake.refuse(&["other"]);
+        assert_eq!(look(&state, &mut r, now).await.sent, 1, "the flag");
+        {
+            let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+            let Sender {
+                limiter,
+                dispatcher,
+                held,
+                ..
+            } = &mut *sender;
+            let cfg = &state.push.cfg;
+            let asked = [needs("s0")];
+            let (_, later) = deliver(&state.auth, cfg, &asked, 1, limiter, dispatcher).await;
+            for (t, reached) in later {
+                held.held_back(t, &reached, now);
+            }
+        }
+        fake.refuse(&[]);
+        look(&state, &mut r, now + Duration::from_secs(3600)).await;
+        assert_eq!(to(&fake, "live-token").len(), 2, "the flag, the question");
+        assert_eq!(to(&fake, "other").len(), 1, "both in one");
+    }
+
+    /// A question a reminder reached first is not told of a second time.
+    #[tokio::test]
+    async fn a_question_a_reminder_told_of_is_not_tried_again() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        sender.held.sent("s0", PushEvent::NeedsInput);
+        assert!(sender.held.hold(needs("s0"), Instant::now()).is_none());
+        drop(sender);
+        let mut r = Reminders::default();
+        let now = Instant::now();
+        fake.refuse(&["live-token", "other"]);
+        assert_eq!(look(&state, &mut r, now).await.failed, 2);
+        fake.refuse(&["other"]);
+        let since = now - Duration::from_secs(20 * 60);
+        assert_eq!(remind_of(&state, &mut r, since, None).await.sent, 1);
+        fake.refuse(&[]);
+        look(&state, &mut r, now + Duration::from_secs(3600)).await;
+        assert_eq!(to(&fake, "live-token").len(), 1);
+        assert_eq!(to(&fake, "other").len(), 1);
+    }
+
     #[tokio::test]
     async fn a_flag_a_device_failed_to_get_is_tried_again() {
         // `min_interval`, and the seconds between tries that makes: a minute at least.
@@ -5189,7 +5379,10 @@ mod tests {
                 ..
             } = &mut *sender;
             let all: Vec<Transition> = ids.iter().map(|id| needs(id)).collect();
-            deliver(&state.auth, &state.push.cfg, &all, 1, limiter, dispatcher).await
+            let cfg = &state.push.cfg;
+            deliver(&state.auth, cfg, &all, 1, limiter, dispatcher)
+                .await
+                .0
         };
         fake.refuse(&["live-token", "other"]);
         let t = look(&state, &mut Reminders::default(), Instant::now()).await;
