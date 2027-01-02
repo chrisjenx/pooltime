@@ -1,0 +1,114 @@
+name: State sync
+
+# The phone app's own code against a real fleet server and made-up sessions, with random moves, restarts
+# and lost connections (StateSyncTest.kt in apps/mobile/core, tests/it/state_sync). Each night and by hand,
+# not for pull requests: they would take longer. Linux only. A failed run on main opens an issue, or adds
+# to the open one (scripts/state-sync-report.py). It uses no secret but the run's own token.
+on:
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# One at a time, so that two runs don't both open the issue.
+concurrency:
+  group: state-sync-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # With the report below, 20 minutes at most.
+  sequences:
+    name: sequences
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # What ci.yml saved on main for the Linux tests.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests-ubuntu-latest
+          save-if: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: zulu
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+      - name: SDK platform 37.1
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
+      - name: build the server
+        timeout-minutes: 10
+        run: |
+          rig=$(cargo test --test it --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "it").executable // empty')
+          test -x "$rig"
+          echo "POOLTIME_STATE_SYNC_RIG=$rig" >> "$GITHUB_ENV"
+      - name: sequences
+        timeout-minutes: 13
+        working-directory: apps/mobile
+        env:
+          POOLTIME_STATE_SYNC_MOVES: "1"
+          POOLTIME_STATE_SYNC_REPORT: ${{ runner.temp }}/left/report.txt
+        run: |
+          mkdir -p "$RUNNER_TEMP/left" "$RUNNER_TEMP/home"
+          export POOLTIME_HOME="$RUNNER_TEMP/home"
+          # The ones that have failed before and are mended, and 50 new ones each time.
+          POOLTIME_STATE_SYNC_SEEDS="1-14,16,28,42,46,49,56,$(shuf -i 1000-999999 -n 50 | paste -sd, -)"
+          export POOLTIME_STATE_SYNC_SEEDS
+          echo "seeds: $POOLTIME_STATE_SYNC_SEEDS"
+          # --rerun: a result kept from an earlier run would be green with nothing tried.
+          ./gradlew :core:testAndroidHostTest --rerun --tests '*StateSyncTest' --stacktrace
+          # Without the server's path each test passes at once.
+          grep -x 'RAN 70' "$POOLTIME_STATE_SYNC_REPORT"
+      - name: what it left
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/left"
+          cp apps/mobile/core/build/test-results/testAndroidHostTest/*StateSyncTest.xml "$RUNNER_TEMP/left/" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: state-sync
+          path: ${{ runner.temp }}/left
+          if-no-files-found: ignore
+          # A rerun of the job replaces what the first left.
+          overwrite: true
+
+  # The only job that may write issues, and it runs none of what was built.
+  report:
+    name: report
+    needs: sequences
+    # Also after the job's time limit, which GitHub counts as cancelled; not when a person cancels.
+    if: always() && !cancelled() && needs.sequences.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: state-sync
+          path: ${{ runner.temp }}/left
+      - name: open or add to the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          # Only main opens issues; elsewhere the run's log says what it would have written.
+          ISSUES: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/left"
+          python3 scripts/state-sync-report.py "$RUNNER_TEMP/left"

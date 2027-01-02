@@ -119,6 +119,16 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
   their addresses, as co-authors.
 - Take `main` in only for a conflict or a change yours depends on.
 
+### The app and a server together, each night
+
+`.github/workflows/state-sync.yml` runs `StateSyncTest.kt` (the phone app's own code) against a real
+fleet server with made-up sessions (`tests/it/state_sync/`), in random sequences, on Linux only and
+never for a pull request. A failed run on `main` opens an issue or adds to the open one, with the
+seeds and how to run them again. A sequence that fails by a known fault or by the test's own is
+mended, or left out by seed with its issue; the file's head says how to run it. After a change to the
+app's state, the server's lists or the made-up sessions, start it by hand on your branch
+(`gh workflow run state-sync.yml --ref <branch>`; it opens no issue there).
+
 ### Leak check (this repository is public)
 
 `.github/workflows/leak-check.yml` runs on every PR and push to main:

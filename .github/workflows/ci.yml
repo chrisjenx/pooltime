@@ -74,6 +74,8 @@ jobs:
         run: |
           sh scripts/tests/ci-needs-macos-test.sh
           python3 scripts/check-macos-skips.py
+      - name: the nightly state sync's report
+        run: python3 scripts/tests/state-sync-report-test.py
       - name: shellcheck
         run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh scripts/test-runner.sh scripts/cross-macos/ar packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
       - name: clippy

@@ -1,7 +1,7 @@
 # How pooltime keeps state the same between devices: an audit
 
-1 January 2027, at commit d0164695. Nothing in the product was changed for this. The tests are on
-the branch `worktree-state-sync-audit`.
+1 January 2027, at commit d0164695. Nothing in the product was changed for this. The tests are in
+`tests/it/state_sync/` and `StateSyncTest.kt`.
 
 ## The short answer
 
