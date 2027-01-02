@@ -123,12 +123,6 @@ fn short_key(key: &str) -> String {
     key.trim_start_matches("name:").chars().take(4).collect()
 }
 
-/// Whether a project line, by its `project` and `key`, is of a project named `name`, alone or
-/// one of several with that name.
-pub fn is_named(project: &str, key: &str, name: &str) -> bool {
-    project == name || (!key.is_empty() && project == format!("{name} ({})", short_key(key)))
-}
-
 fn weighted(r: &UsageRow) -> f64 {
     let f = |v: i64| v.max(0) as f64;
     f(r.input_tokens) * W_INPUT

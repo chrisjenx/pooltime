@@ -35,9 +35,11 @@
 //! sent is checked again after parsing: nothing but the pool's inference is ever reached with
 //! the machine's token.
 //!
+//! The same listener carries the sessions' tool connections ([`super::mcp_relay`]).
+//!
 //! Nothing here logs a body, a key or a token.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -51,6 +53,7 @@ use axum::Router;
 use futures_util::{StreamExt, TryStreamExt};
 use tokio::net::TcpListener;
 
+use super::same_user::{Caller, Door};
 use super::AgentConfig;
 use crate::fleet::proto::{CLIENT_AUTH_HEADER, INFERENCE_PATH, PROTOCOL_VERSION, VERSION_HEADER};
 use crate::fleet::route::{self, Http};
@@ -96,16 +99,26 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 /// The relay: where it forwards and with what.
 #[derive(Clone)]
 pub struct Relay {
-    http: Http,
+    pub(super) http: Http,
     /// `<server>/fleet/v1/inference`.
     base: String,
-    token: String,
+    /// The server, for the sessions' tool connections ([`super::mcp_relay`]).
+    pub(super) server: String,
+    pub(super) token: String,
     retry_for: Duration,
+    /// What sessions show for their tool connections.
+    pub(super) mcp_key: super::mcp_relay::Key,
+    /// Whether a connection (its two ends) is from this user's own processes (tests replace it).
+    pub(super) mcp_caller: fn(SocketAddrV4, SocketAddrV4) -> bool,
+    /// How long a tool request that can't get through is tried again (tests shorten it).
+    pub(super) mcp_hold: Duration,
+    /// Tool requests are being held: logged once per stretch.
+    pub(super) mcp_held: Arc<AtomicBool>,
     /// The server is failing now: logged once per failing stretch.
     failing: Arc<AtomicBool>,
     /// Requests being relayed, until their answer ends; closed while the agent is about to
     /// restart.
-    in_flight: InFlight,
+    pub(super) in_flight: InFlight,
 }
 
 /// How often a request held while the agent is about to restart looks whether it may go on.
@@ -128,7 +141,9 @@ impl Relay {
     /// carries.
     pub fn new(cfg: &AgentConfig, in_flight: InFlight) -> anyhow::Result<Relay> {
         let http = Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, tuned)?;
-        Ok(Relay::with_client(http, &cfg.server, &cfg.token).counted_in(in_flight))
+        let mut relay = Relay::with_client(http, &cfg.server, &cfg.token).counted_in(in_flight);
+        relay.mcp_key = super::mcp_relay::Key::new(cfg.cert.parent());
+        Ok(relay)
     }
 
     /// A relay with its own client (tests).
@@ -136,8 +151,13 @@ impl Relay {
         Relay {
             http: http.into(),
             base: format!("{}{INFERENCE_PATH}", server.trim_end_matches('/')),
+            server: server.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
             retry_for: RETRY_FOR,
+            mcp_key: super::mcp_relay::Key::new(None),
+            mcp_caller: super::same_user::ours,
+            mcp_hold: super::mcp_relay::HOLD,
+            mcp_held: Arc::default(),
             failing: Arc::default(),
             in_flight: InFlight::default(),
         }
@@ -175,7 +195,26 @@ impl Relay {
 
     /// Serve on `listener` until the task is dropped.
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
-        axum::serve(listener, self.router()).await
+        let key = self.mcp_key.clone();
+        let written = key.renew();
+        tokio::select! {
+            r = self.serve_as_is(listener) => r,
+            // Only ends with the serving.
+            () = async {
+                if !written {
+                    key.renew_every(super::mcp_relay::KEY_RETRY).await;
+                }
+                std::future::pending().await
+            } => unreachable!(),
+        }
+    }
+
+    /// Serve with the key there is.
+    pub(super) async fn serve_as_is(self, listener: TcpListener) -> std::io::Result<()> {
+        let app = self
+            .router()
+            .into_make_service_with_connect_info::<Caller>();
+        axum::serve(Door(listener), app).await
     }
 }
 
@@ -200,6 +239,9 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
             "permission_error",
             "only Claude Code on this machine may use the relay (a loopback Host and no Origin)",
         );
+    }
+    if super::mcp_relay::relayed(req.uri().path()) {
+        return super::mcp_relay::handle(&relay, req).await;
     }
     // The path as it arrived, which must hold no percent-encoding (so it is also the decoded
     // one) and no dot segment; and the URL it goes to, checked again as a URL parser made it:
@@ -311,7 +353,7 @@ impl Relay {
     }
 }
 
-fn hop_by_hop(name: &HeaderName) -> bool {
+pub(super) fn hop_by_hop(name: &HeaderName) -> bool {
     HOP_BY_HOP.contains(&name.as_str())
 }
 
@@ -344,7 +386,7 @@ fn outbound_headers(inbound: &HeaderMap, token: &str) -> HeaderMap {
 
 /// The request body, whole: 413 past `limit`, 400 when it breaks off (the caller went away).
 #[allow(clippy::result_large_err)]
-async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
+pub(super) async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
     let mut buf = Vec::new();
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {

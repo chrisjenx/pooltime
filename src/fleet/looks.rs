@@ -249,6 +249,13 @@ fn target(raw: &str, cwd: &str, named: bool) -> Option<String> {
     from_here.then(|| from_home(&format!("{}/{path}", cwd.trim_end_matches('/')), cwd))
 }
 
+/// Whether `path` is a picture, by how it ends.
+pub fn is_picture(path: &str) -> bool {
+    let end = path.rsplit('.').next().unwrap_or_default();
+    let end = end.to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "svg"].contains(&end.as_str())
+}
+
 /// Whether `path` is a file to look at, by its name.
 pub fn is_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();

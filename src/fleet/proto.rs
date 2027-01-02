@@ -2028,6 +2028,9 @@ pub const PASSED_ON_HEADER: &str = "x-pooltime-passed-on";
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
 pub mod server_capability {
+    /// Keeps copies of the pictures of a list's questions
+    /// (`GET /fleet/v1/lists/{id}/questions/{question}/pictures/{picture}`).
+    pub const QUESTION_PICTURES: &str = "question_pictures";
     /// Keeps the automated tag of sessions ([`SessionInfo::automated`],
     /// `POST /fleet/v1/sessions/{id}/automated`).
     pub const AUTOMATED: &str = "automated";
@@ -2433,6 +2436,9 @@ pub struct McpBrokerList {
 
 /// Where the fleet server proxies the pool's MCP for machines (machine tokens only).
 pub const POOL_MCP_PATH: &str = "/fleet/v1/pool-mcp";
+/// On an answer the broker passes on from the MCP server itself, whatever it says: not the fleet
+/// server's, nor a proxy's in front of it.
+pub const MCP_UPSTREAM_HEADER: &str = "x-pooltime-mcp-upstream";
 
 /// Where the fleet server's own MCP (`fleet_start`, `fleet_machines`) is, followed by the
 /// Claude Code profile id (machine tokens only).

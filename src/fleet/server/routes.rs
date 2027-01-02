@@ -37,6 +37,7 @@ mod lists;
 mod mcp;
 mod moves;
 mod peers;
+mod pictures;
 mod prompt;
 pub(super) mod setup;
 mod sync;
@@ -76,6 +77,10 @@ impl ApiError {
     /// The same with `code` for a view to go by, whatever the message says.
     pub(super) fn coded(self, code: &'static str) -> ApiError {
         ApiError(self.0, self.1, Some(code))
+    }
+
+    pub(crate) fn status(&self) -> StatusCode {
+        self.0
     }
 
     pub(crate) fn message(&self) -> &str {
@@ -246,6 +251,10 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/fleet/v1/lists/{id}/questions/{question}/answer",
             post(lists::answer),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/questions/{question}/pictures/{picture}",
+            get(pictures::show),
         )
         .route(
             "/fleet/v1/lists/{id}/requests/{request}/drop",
@@ -430,8 +439,8 @@ struct MachineCodeRequest {
     /// What the machine's setup script does ([`crate::fleet::setup`]).
     #[serde(default)]
     setup: crate::fleet::setup::SetupOptions,
-    /// Only check that a code could be made (the caller is an admin, the request is valid):
-    /// make none, and count none against the limit.
+    /// Only check that a code could be made (the caller is an admin, the request is valid): make
+    /// none.
     #[serde(default)]
     check: bool,
 }
@@ -507,8 +516,8 @@ async fn machine_rename(
 
 /// `POST /fleet/v1/machines/join-code` (admin): a single-use machine join code, as
 /// `pooltime server add-machine NAME` prints, valid for the usual 10 minutes, with the machine's
-/// setup options kept for its setup script, and the one-liner that runs that script. Rate
-/// limited per admin and logged (who asked, for which name; never the code).
+/// setup options kept for its setup script, and the one-liner that runs that script. Logged (who
+/// asked, for which name; never the code).
 async fn machine_join_code(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -535,22 +544,6 @@ async fn machine_join_code(
     let (url, trust) = code_target(&state, &req)?;
     if req.check {
         return Ok(Json(json!({ "name": req.name, "url": url })).into_response());
-    }
-    if let Err(wait) = state.take_join_code(&p.name, Instant::now()) {
-        tracing::warn!(admin = %p.name, machine = %req.name, "fleet audit: machine join code refused (rate limited)");
-        let mut resp = ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!(
-                "too many join codes: at most {} every {} minutes",
-                super::JOIN_CODE_LIMIT,
-                super::JOIN_CODE_WINDOW.as_secs() / 60
-            ),
-        )
-        .into_response();
-        if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
-            resp.headers_mut().insert("retry-after", v);
-        }
-        return Ok(resp);
     }
     let setup = serde_json::to_string(&req.setup)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -878,29 +871,27 @@ struct FileQuery {
     len: Option<u64>,
 }
 
-/// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
-/// part of it (see `Command::ReadFile`). When there is no such file there, it comes from the
-/// machine where a session's folder holds that path ([`elsewhere`]).
-async fn file(
-    State(state): State<Shared>,
-    headers: HeaderMap,
-    Path(machine): Path<String>,
-    Query(q): Query<FileQuery>,
-) -> Result<Response, ApiError> {
-    authorize(&state, &headers, Role::View)?;
-    let since = Instant::now();
-    let span = (q.offset, q.offset.and(q.len));
+/// `path` on `machine`, or its part `span` (offset, length), for a request that came at `since`; and the
+/// other machine and session it came from, if it is not there ([`elsewhere`]).
+async fn read_file(
+    state: &FleetState,
+    machine: &str,
+    path: &str,
+    session_id: Option<String>,
+    span: (Option<u64>, Option<u64>),
+    since: Instant,
+) -> Result<(CommandResult, Option<(String, String)>), ApiError> {
     let command = Command::ReadFile {
-        path: q.path.clone(),
-        session_id: q.session.filter(|s| !s.is_empty()),
+        path: path.to_owned(),
+        session_id,
         offset: span.0,
         len: span.1,
     };
-    let Json(out) = run_command(&state, machine.clone(), command).await?;
+    let Json(out) = run_command(state, machine.to_owned(), command).await?;
     let mut result = out.result;
     let mut from = None;
     if !result.ok && result.error.as_deref().is_some_and(elsewhere::is_missing) {
-        match elsewhere::read(&state, &machine, &q.path, span, since).await {
+        match elsewhere::read(state, machine, path, span, since).await {
             Ok(found) => {
                 result = found.result;
                 from = Some((found.machine, found.session));
@@ -914,6 +905,23 @@ async fn file(
             result.error.unwrap_or_else(|| "file unavailable".into()),
         ));
     }
+    Ok((result, from))
+}
+
+/// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
+/// part of it (see `Command::ReadFile`). When there is no such file there, it comes from the
+/// machine where a session's folder holds that path ([`elsewhere`]).
+async fn file(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(machine): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let since = Instant::now();
+    let span = (q.offset, q.offset.and(q.len));
+    let session = q.session.filter(|s| !s.is_empty());
+    let (result, from) = read_file(&state, &machine, &q.path, session, span, since).await?;
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(result.data.unwrap_or_default())

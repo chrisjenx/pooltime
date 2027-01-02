@@ -28,6 +28,8 @@ pub struct Picture {
     pub from: Option<(String, String)>,
     pub path: String,
     pub caption: String,
+    /// The server's copy of it: list, question and place (from 1). It outlives the session.
+    pub copy: Option<(String, u64, usize)>,
 }
 
 /// Fetch them and open the page; an error says why there is none.
@@ -35,19 +37,25 @@ pub async fn open(client: &Client, show: Show) -> Result<(), String> {
     let mut all = Vec::new();
     let mut size = 0;
     for p in &show.pictures {
-        let Some((machine, session)) = &p.from else {
-            all.push(Err("the session that has it is gone".into()));
-            continue;
+        let got = match (&p.copy, &p.from) {
+            (Some((list, n, at)), _) => client.question_picture(list, *n, *at).await,
+            (None, Some((machine, session))) => {
+                let got = client.file(machine, &p.path, Some(session)).await;
+                got.map(|(bytes, _)| bytes)
+            }
+            (None, None) => {
+                all.push(Err("the session that has it is gone".into()));
+                continue;
+            }
         };
-        let got = client.file(machine, &p.path, Some(session)).await;
         let got = got.map_err(|e| {
             crate::fleet::retry::refused(&e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
         });
-        size += got.as_ref().map_or(0, |(b, _)| b.len());
+        size += got.as_ref().map_or(0, |b| b.len());
         if size > MAX {
             return Err("The pictures are too large to show together.".into());
         }
-        all.push(got.map(|(bytes, _)| bytes));
+        all.push(got);
     }
     if show.files.is_empty() && all.iter().all(Result::is_err) {
         let why = all.into_iter().find_map(Result::err).unwrap_or_default();
@@ -156,6 +164,7 @@ mod tests {
             from: Some(("m".into(), "s".into())),
             path: path.into(),
             caption: caption.into(),
+            copy: None,
         };
         let show = Show {
             title: "Like <this>?".into(),

@@ -248,7 +248,7 @@ pub(super) fn tools() -> Vec<Value> {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "The file's full path" },
+                            "path": { "type": "string", "description": "The file's full path. The fleet server copies a picture (png, jpg, gif, webp, svg; 8 MB each, 40 MB a question) when you ask, and that file may go after that. Keep any other, and any that the answer names" },
                             "caption": { "type": "string" },
                             "session": { "type": "string", "description": "The id of the session whose machine has it; yours when left out" },
                         },
@@ -956,7 +956,7 @@ pub(super) async fn acted(state: &FleetState, list: &str) {
 
 /// Answer a call of the tool `name`, for `who` calls it: `None` is no assistant.
 pub(super) async fn call(
-    state: &FleetState,
+    state: &super::Shared,
     who: Option<Assistant>,
     caller: &str,
     profile: &str,
@@ -991,12 +991,14 @@ pub(super) async fn call(
         project,
         on,
     };
+    let asks = name == "list_ask";
     let (deed, work) = match work(state, profile, &session, name, args, look) {
         Ok(w) => w,
         Err(e) => return tool_error(e),
     };
     let lists = state.lists.clone().expect("it has an assistant");
     let machine = caller.to_owned();
+    let its = list.clone();
     let done = tokio::task::spawn_blocking(move || {
         let done = lists.change(&list, ("assistant", deed), now_ms(), |head, l| {
             let stopped = match l.about.running {
@@ -1011,20 +1013,28 @@ pub(super) async fn call(
             }
             head.machine = Some(machine);
             let rests = matches!(l.about.running, Running::Off | Running::Paused);
-            Ok((work(l).map_err(ListError::Bad)?, all && !rests))
+            let said = work(l).map_err(ListError::Bad)?;
+            // The one it just asked.
+            let asked = l.questions.last_key_value().filter(|_| asks);
+            let asked = asked.map(|(n, q)| (*n, q.pictures.clone()));
+            Ok((said, asked, all && !rests))
         })?;
-        let ((said, looked), rev) = done;
+        let ((said, asked, looked), _) = done;
         if looked {
             // What it was given counts as handed over by now, so it gets that all the same.
             if let Err(e) = lists.shown(&list, now) {
                 tracing::warn!(error = ?crate::fleet::server::lists::kind_of(&e), "a look at a list was not noted");
             }
         }
-        Ok::<_, ListError>((said, rev))
+        Ok::<_, ListError>((said, asked))
     })
     .await;
     match done {
-        Ok(Ok((said, _))) => text(said, false),
+        Ok(Ok((said, None))) => text(said, false),
+        Ok(Ok((said, Some((n, pictures))))) => text(
+            said + &super::pictures::copy(state, &its, n, pictures).await,
+            false,
+        ),
         Ok(Err(e)) => tool_error(super::ApiError::from(e).message()),
         Err(_) => tool_error("the list can't be read or written on the fleet server"),
     }
