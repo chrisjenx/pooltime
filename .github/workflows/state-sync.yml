@@ -58,8 +58,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/left" "$RUNNER_TEMP/home"
           export POOLTIME_HOME="$RUNNER_TEMP/home"
           # The ones that have failed before and are mended, and 50 new ones each time.
-          seeds="1-14,16,28,42,46,49,56,$(shuf -i 1000-999999 -n 50 | paste -sd, -)"
-          echo "seeds: $seeds"
+          POOLTIME_STATE_SYNC_SEEDS="1-14,16,28,42,46,49,56,$(shuf -i 1000-999999 -n 50 | paste -sd, -)"
+          export POOLTIME_STATE_SYNC_SEEDS
+          echo "seeds: $POOLTIME_STATE_SYNC_SEEDS"
           # --rerun: a result kept from an earlier run would be green with nothing tried.
           ./gradlew :core:testAndroidHostTest --rerun --tests '*StateSyncTest' --stacktrace
           # Without the server's path each test passes at once.
