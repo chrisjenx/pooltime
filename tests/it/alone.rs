@@ -23,7 +23,8 @@ use crate::support::scripts::script;
 /// Longer than all that one step waits for, on a busy machine.
 const WAIT: Duration = Duration::from_secs(240);
 
-/// Each label's process id is in a file of `$JOBS`; `$JOBS/refuse` names a label it can't start.
+/// Each label's process id is in a file of `$JOBS`; `$JOBS/refuse` names a label it
+/// loads and that never runs.
 const LAUNCHCTL: &str = r#"#!/bin/sh
 JOBS="@JOBS@"
 echo "$*" >> "$JOBS/calls"
@@ -35,7 +36,7 @@ case "$1" in
     printf '%s = {\n\tstate = running\n\tpid = %s\n}\n' "$2" "$(cat "$f")" ;;
   bootstrap)
     label=$(plutil -extract Label raw "$3")
-    if [ "$(cat "$JOBS/refuse" 2>/dev/null)" = "$label" ]; then echo "Bootstrap failed: 5" >&2; exit 5; fi
+    if [ "$(cat "$JOBS/refuse" 2>/dev/null)" = "$label" ]; then exit 0; fi
     n=$(plutil -extract ProgramArguments raw "$3"); i=0; set -- "$3"
     plist=$1; shift
     while [ $i -lt $n ]; do set -- "$@" "$(plutil -extract ProgramArguments.$i raw "$plist")"; i=$((i+1)); done
@@ -554,7 +555,6 @@ fn a_service_that_does_not_start_leaves_all_as_it_was() {
     fs::remove_file(m.profile().join(".claude.json")).unwrap();
     m.start_pool();
     let before = m.theirs();
-    // launchd takes no service of that name.
     script(
         &m.at("bin/claude"),
         "#!/bin/sh\necho '2.1.358 (Claude Code)'\n",
