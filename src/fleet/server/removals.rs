@@ -363,6 +363,9 @@ mod tests {
         reg.touch("mini-1", back);
         reg.report("laptop", report(&[], W), back);
         assert_eq!(look(&reg, "laptop", "s1", &r, back), Next::Wait);
+        // Its poll says nothing of what it has now.
+        assert_eq!(look(&reg, "mini-1", "s1", &r, back), Next::Wait);
+        reg.report("mini-1", report(&["s1"], W), back);
         assert_eq!(look(&reg, "mini-1", "s1", &r, back), Next::Send);
         reg.report("mini-1", report(&["s1"], SessionState::Blocked), back);
         assert_eq!(look(&reg, "mini-1", "s1", &r, back), Next::WentOn);
