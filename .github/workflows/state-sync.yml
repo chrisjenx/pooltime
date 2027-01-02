@@ -110,7 +110,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SHA: ${{ github.sha }}
           # Only main opens issues; elsewhere the run's log says what it would have written.
-          ISSUES: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
+          ISSUES: '1' # trial
         run: |
           mkdir -p "$RUNNER_TEMP/left"
           python3 scripts/state-sync-report.py "$RUNNER_TEMP/left"
