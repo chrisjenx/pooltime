@@ -20,6 +20,7 @@ pub mod launched;
 pub mod ledger;
 pub mod mcp;
 pub mod mcp_login;
+pub mod mcp_relay;
 pub mod mcp_status;
 pub mod model_run;
 pub mod moves;

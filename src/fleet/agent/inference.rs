@@ -35,6 +35,8 @@
 //! sent is checked again after parsing: nothing but the pool's inference is ever reached with
 //! the machine's token.
 //!
+//! The same listener carries the sessions' tool connections ([`super::mcp_relay`]).
+//!
 //! Nothing here logs a body, a key or a token.
 
 use std::net::Ipv4Addr;
@@ -96,11 +98,17 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 /// The relay: where it forwards and with what.
 #[derive(Clone)]
 pub struct Relay {
-    http: Http,
+    pub(super) http: Http,
     /// `<server>/fleet/v1/inference`.
     base: String,
-    token: String,
+    /// The server, for the sessions' tool connections ([`super::mcp_relay`]).
+    pub(super) server: String,
+    pub(super) token: String,
     retry_for: Duration,
+    /// How long a tool request that can't get through is tried again (tests shorten it).
+    pub(super) mcp_hold: Duration,
+    /// Tool requests are being held: logged once per stretch.
+    pub(super) mcp_held: Arc<AtomicBool>,
     /// The server is failing now: logged once per failing stretch.
     failing: Arc<AtomicBool>,
     /// Requests being relayed, until their answer ends; closed while the agent is about to
@@ -136,8 +144,11 @@ impl Relay {
         Relay {
             http: http.into(),
             base: format!("{}{INFERENCE_PATH}", server.trim_end_matches('/')),
+            server: server.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
             retry_for: RETRY_FOR,
+            mcp_hold: super::mcp_relay::HOLD,
+            mcp_held: Arc::default(),
             failing: Arc::default(),
             in_flight: InFlight::default(),
         }
@@ -152,7 +163,7 @@ impl Relay {
     /// Count one more request, once the relay takes new ones. Counted before the check (as the
     /// server's relay route does): a restart that closes and then reads the count sees this
     /// request, or this request sees it closed.
-    async fn enter(&self) -> InFlightGuard {
+    pub(super) async fn enter(&self) -> InFlightGuard {
         loop {
             let guard = self.in_flight.enter();
             if !self.in_flight.closed() {
@@ -200,6 +211,9 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
             "permission_error",
             "only Claude Code on this machine may use the relay (a loopback Host and no Origin)",
         );
+    }
+    if super::mcp_relay::relayed(req.uri().path()) {
+        return super::mcp_relay::handle(&relay, req).await;
     }
     // The path as it arrived, which must hold no percent-encoding (so it is also the decoded
     // one) and no dot segment; and the URL it goes to, checked again as a URL parser made it:
@@ -311,7 +325,7 @@ impl Relay {
     }
 }
 
-fn hop_by_hop(name: &HeaderName) -> bool {
+pub(super) fn hop_by_hop(name: &HeaderName) -> bool {
     HOP_BY_HOP.contains(&name.as_str())
 }
 
@@ -344,7 +358,7 @@ fn outbound_headers(inbound: &HeaderMap, token: &str) -> HeaderMap {
 
 /// The request body, whole: 413 past `limit`, 400 when it breaks off (the caller went away).
 #[allow(clippy::result_large_err)]
-async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
+pub(super) async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
     let mut buf = Vec::new();
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {

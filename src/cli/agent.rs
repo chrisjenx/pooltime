@@ -1565,7 +1565,13 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         // is logged for `pooltime agent mcp list`.
         let answer = AgentConfig::load(fdir).and_then(|cfg| {
             let session = agent::mcp::session_of_this(&config_dir);
-            agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref(), session.as_deref())
+            agent::mcp::header_json(
+                &cfg.server,
+                &cfg.inference.relay_url(),
+                &cfg.token,
+                url.as_deref(),
+                session.as_deref(),
+            )
         });
         return match answer {
             Ok(h) => {

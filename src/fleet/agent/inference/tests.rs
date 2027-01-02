@@ -1058,3 +1058,29 @@ fn outbound_headers_carry_the_fleet_token_and_set_the_callers_key_aside() {
         .get(CLIENT_AUTH_HEADER)
         .is_none());
 }
+
+/// Sessions' tool connections through the same listener, to the real server's own endpoints.
+#[tokio::test]
+async fn the_fleets_tools_answer_through_the_relay() {
+    let rig = Rig::start(Router::new()).await;
+    let token = rig.token(Role::Machine, "mini");
+    let (url, _relay) = rig.relay(&token).await;
+    let ask = |method: &str| {
+        reqwest::Client::new()
+            .post(format!("{url}/fleet/v1/fleet-mcp/claude"))
+            .bearer_auth(crate::fleet::agent::mcp_relay::local_key(&token))
+            .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}))
+            .send()
+    };
+    let hello: serde_json::Value = ask("initialize").await.unwrap().json().await.unwrap();
+    assert_eq!(
+        hello["result"]["serverInfo"]["name"], "pooltime-fleet",
+        "{hello}"
+    );
+    let tools: serde_json::Value = ask("tools/list").await.unwrap().json().await.unwrap();
+    let names = tools["result"]["tools"].as_array().unwrap();
+    assert!(
+        names.iter().any(|t| t["name"] == "fleet_needs_you"),
+        "{tools}"
+    );
+}

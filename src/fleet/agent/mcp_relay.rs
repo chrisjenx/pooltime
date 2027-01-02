@@ -1,0 +1,235 @@
+//! The sessions' tool connections (MCP) through the agent's loopback relay
+//! ([`super::inference`]): the fleet's own tools, the pool's, and the servers the fleet server is
+//! signed in to.
+//!
+//! Claude Code opens all of a session's tool connections in its first second and is easily put
+//! off: a 429 while connecting ends that server for the session's whole life, and a 5xx or a
+//! refused connection does after four tries in six seconds. Many sessions starting at once (a
+//! machine that restarted) are enough for a proxy in front of the fleet server to answer 429, and
+//! a server that restarts is away for longer than six seconds.
+//!
+//! So the sessions talk to this machine's agent, which takes the direct path where there is one
+//! and the server's name elsewhere ([`crate::fleet::route`]), and holds a request that was refused
+//! or didn't arrive, trying it again for up to [`HOLD`]. After that the answer is a 503, which
+//! Claude Code tries again, never a 429. A tool call is sent again only when it can't have run: no
+//! connection was made, or the answer was a 429.
+//!
+//! A caller shows [`local_key`], made from the machine's token, and the relay sends the token
+//! itself. Claude Code therefore never holds the token, and a program that took the relay's port
+//! while the agent was away is handed nothing the fleet server would take.
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use super::inference::{hop_by_hop, read_body, Relay};
+use crate::fleet::proto::{CLIENT_AUTH_HEADER, FLEET_MCP_PREFIX, POOL_MCP_PATH, VERSION_HEADER};
+use crate::fleet::retry;
+use crate::fleet::route;
+use crate::fleet::server::mcp::PROXY_PREFIX;
+
+/// How long a request that can't get through is tried again. Each of Claude Code's four tries to
+/// connect has 25 s for its two requests, and gives the first of them 5 (measured with 2.1.358).
+pub(super) const HOLD: Duration = Duration::from_secs(15);
+/// The first wait between two tries; it doubles up to [`WAIT_MAX`].
+const WAIT_FIRST: Duration = Duration::from_millis(200);
+const WAIT_MAX: Duration = Duration::from_secs(2);
+/// The largest request relayed (the server's own limit).
+const BODY_LIMIT: usize = 16 << 20;
+
+/// What a session shows the relay instead of the machine's token: of no use anywhere else.
+pub fn local_key(token: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"pooltime mcp relay\n");
+    h.update(token.as_bytes());
+    format!("ptl_{}", hex::encode(h.finalize()))
+}
+
+/// Whether `path` is one of the fleet server's MCP endpoints, with nothing in it that a URL
+/// parser could turn into another path: plain segments, and `%25` (the `%` of a repo's key).
+pub(super) fn relayed(path: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.replace("%25", "")
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    };
+    let segs = |rest: &str| rest.split('/').map(plain).collect::<Vec<_>>();
+    if path == POOL_MCP_PATH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(FLEET_MCP_PREFIX) {
+        return segs(rest) == [true];
+    }
+    path.strip_prefix(PROXY_PREFIX).is_some_and(|rest| {
+        segs(rest) == [true; 2]
+            || (segs(rest) == [true; 4] && rest.split('/').nth(2) == Some("repo"))
+    })
+}
+
+fn refuse(status: StatusCode, message: &str) -> Response {
+    let said = serde_json::json!({ "error": format!("pooltime relay: {message}") });
+    (status, axum::Json(said)).into_response()
+}
+
+/// Whether the request may be sent again after it may have arrived: anything but a tool call (or
+/// what can't be read as one message).
+fn repeatable(method: &Method, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Message {
+        method: Option<String>,
+    }
+    method != Method::POST
+        || serde_json::from_slice::<Message>(body)
+            .is_ok_and(|m| m.method.as_deref() != Some("tools/call"))
+}
+
+/// Whether `resp` is a proxy's own 502, 503 or 504: the fleet server, and the tool servers behind
+/// it, answer in JSON.
+fn proxy_error(resp: &reqwest::Response) -> bool {
+    let json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.contains("json"));
+    matches!(resp.status().as_u16(), 502..=504) && !json
+}
+
+/// The caller's headers without the one-hop ones and its key; the machine's token added.
+fn outbound_headers(inbound: &HeaderMap, token: &str) -> HeaderMap {
+    let mut out = HeaderMap::with_capacity(inbound.len());
+    for (k, v) in inbound {
+        let ours = k == header::HOST
+            || k == header::CONTENT_LENGTH
+            || k == header::AUTHORIZATION
+            || k.as_str() == CLIENT_AUTH_HEADER
+            || k.as_str() == VERSION_HEADER;
+        if !ours && !hop_by_hop(k) {
+            out.append(k.clone(), v.clone());
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {token}")) {
+        out.insert(header::AUTHORIZATION, v);
+    }
+    out
+}
+
+/// Relay `req` (its `Host` and `Origin` already checked), whose path is [`relayed`].
+pub(super) async fn handle(relay: &Relay, req: Request) -> Response {
+    let shown = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if !bool::from(shown.as_bytes().ct_eq(local_key(&relay.token).as_bytes())) {
+        return refuse(StatusCode::UNAUTHORIZED, "missing or invalid key");
+    }
+    let path = req.uri().path().to_owned();
+    let url = reqwest::Url::parse(&format!("{}{path}", relay.server))
+        .ok()
+        .filter(|u| u.path().ends_with(&path));
+    let Some(mut url) = url else {
+        return refuse(StatusCode::NOT_FOUND, "unknown endpoint");
+    };
+    url.set_query(req.uri().query());
+    let (parts, body) = req.into_parts();
+    let body = match read_body(body, BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let headers = outbound_headers(&parts.headers, &relay.token);
+    let repeatable = repeatable(&parts.method, &body);
+    // A call under way is let finish before the agent restarts. A GET is a stream that stays open
+    // as long as its session: never waited for.
+    let in_flight = match parts.method == Method::POST {
+        true => Some(relay.enter().await),
+        false => None,
+    };
+
+    let started = Instant::now();
+    let mut backoff = WAIT_FIRST;
+    let resp = loop {
+        let sent = relay
+            .http
+            .request(parts.method.clone(), url.clone())
+            .headers(headers.clone())
+            .body(body.clone())
+            .send()
+            .await;
+        let (why, asked, answer) = match sent {
+            Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => {
+                let asked = retry::retry_after(r.headers());
+                ("too many requests", asked, Some(r))
+            }
+            Ok(r) if repeatable && proxy_error(&r) => ("no answer behind the proxy", None, None),
+            Ok(r) => break r,
+            Err(e) if e.is_connect() => ("could not connect", None, None),
+            Err(_) if repeatable => ("the connection failed", None, None),
+            Err(_) => {
+                return refuse(
+                    StatusCode::BAD_GATEWAY,
+                    "the connection to the fleet server failed during the call; it may have run",
+                )
+            }
+        };
+        if !relay.mcp_held.swap(true, Ordering::Relaxed) {
+            tracing::warn!(reason = why, "mcp relay: holding tool requests");
+        }
+        // Sessions that were refused together don't come back together.
+        let wait = asked
+            .unwrap_or_default()
+            .max(backoff.mul_f64(rand::random_range(0.5..1.5)));
+        backoff = (backoff * 2).min(WAIT_MAX);
+        if started.elapsed() + wait < relay.mcp_hold {
+            drop(answer);
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        // A tool server's own limit, met by a call: what it says is for the session.
+        match answer {
+            Some(r) if !repeatable => break r,
+            _ => {
+                return refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("the fleet server can't be reached now ({why}); try again shortly"),
+                )
+            }
+        }
+    };
+    if resp.status() != StatusCode::TOO_MANY_REQUESTS
+        && relay.mcp_held.swap(false, Ordering::Relaxed)
+    {
+        tracing::info!("mcp relay: tool requests get through again");
+    }
+    let mut out = Response::builder().status(resp.status().as_u16());
+    for (k, v) in resp.headers() {
+        if !hop_by_hop(k) && k != header::CONTENT_LENGTH {
+            out = out.header(k, v);
+        }
+    }
+    let by = route::came_by(&resp);
+    let body = Body::from_stream(resp.bytes_stream().inspect_err(move |e| by.told(e)));
+    let body = match in_flight {
+        Some(g) => g.hold(body),
+        None => body,
+    };
+    out.body(body).unwrap_or_else(|_| {
+        refuse(
+            StatusCode::BAD_GATEWAY,
+            "the fleet server's answer was malformed",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests;
