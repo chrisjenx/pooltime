@@ -395,8 +395,9 @@ esac
     /// A keystroke's round trip through the server (view, server, agent, PTY and back) on
     /// loopback: tiny frames, one at a time, a few hundred microseconds each. A hop that held
     /// bytes back (a batching or flush delay) would slow every one of them; a busy machine slows
-    /// only some, so the fast ones are measured. Switching Nagle's algorithm on does not show
-    /// here: nothing is unacknowledged when the next keystroke is sent.
+    /// only some, so the fast ones are measured, and the median and the slow ones only against
+    /// stalls far beyond its noise. Switching Nagle's algorithm on does not show here: nothing
+    /// is unacknowledged when the next keystroke is sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn keystroke_echo_is_fast() {
         let r = rig_running(FAKE_ECHO, true).await;
@@ -435,12 +436,12 @@ esac
             took.push(t.elapsed());
         }
         took.sort();
-        let (tenth, median) = (took[took.len() / 10], took[took.len() / 2]);
-        eprintln!("keystroke echo over loopback: 10th percentile {tenth:?}, median {median:?}");
-        assert!(
-            tenth < Duration::from_millis(10),
-            "10th percentile {tenth:?}"
-        );
+        let [tenth, median, p95] = [10, 50, 95].map(|p| took[took.len() * p / 100]);
+        let all = format!("10th percentile {tenth:?}, median {median:?}, p95 {p95:?}");
+        eprintln!("keystroke echo over loopback: {all}");
+        assert!(tenth < Duration::from_millis(10), "{all}");
+        assert!(median < Duration::from_millis(100), "{all}");
+        assert!(p95 < Duration::from_millis(500), "{all}");
     }
 
     #[tokio::test]
