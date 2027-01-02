@@ -55,9 +55,11 @@ use crossterm::terminal::{
     LeaveAlternateScreen, SetTitle,
 };
 use crossterm::{cursor, execute};
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use serde::Deserialize;
+use unicode_width::UnicodeWidthStr;
 
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
@@ -674,6 +676,8 @@ fn ui_turns(
     // Until when the frame of the version before stays up for the list to come.
     let mut kept = restart.took_over.then(|| start + upgrade::FRAME_KEPT);
     let mut last_input = start;
+    // The links that the frame on the screen was given.
+    let mut linked: Vec<ui::Link> = Vec::new();
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
@@ -687,11 +691,18 @@ fn ui_turns(
                 io::stdout().write_all(relay::SYNC_BEGIN)?;
                 execute!(io::stdout(), Clear(ClearType::All))?;
             }
-            let mut size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            let mut drawn = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?;
             if app.land(now) {
-                size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+                drawn = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?;
             }
-            paint_links(&hit.links)?;
+            let size = drawn.area;
+            // Cells are taken from the frame only where there is something to write again.
+            let frame = (hit.links != linked || !linked.is_empty() || !hit.links.is_empty())
+                .then(|| drawn.buffer.clone());
+            if let Some(frame) = frame {
+                paint_links(term.backend_mut(), &frame, &hit, &linked)?;
+                linked.clone_from(&hit.links);
+            }
             app.reading.drawn(&hit.news, Instant::now());
             app.page_shown(Instant::now());
             if first {
@@ -1545,40 +1556,76 @@ fn spawn_change(
 
 /// Make each PR number and file reference on screen an OSC 8 hyperlink by writing it again over
 /// itself (ratatui has no hyperlinks of its own); the cursor is left where the frame put it.
-fn paint_links(links: &[ui::Link]) -> io::Result<()> {
+///
+/// `frame` is what was drawn, and `before` the links of the frame before: ratatui writes only the
+/// cells that look different, so one that had a link would keep it. On an assistant's page the
+/// cells are written as the frame has them, in every look that a row there has.
+fn paint_links<W: Write>(
+    backend: &mut CrosstermBackend<W>,
+    frame: &Buffer,
+    hit: &ui::Hit,
+    before: &[ui::Link],
+) -> io::Result<()> {
     use crossterm::style::{Attribute, Print, ResetColor, SetAttribute, SetForegroundColor};
-    if links.is_empty() {
+    let links = &hit.links;
+    if links.is_empty() && before.is_empty() {
         return Ok(());
     }
-    let mut out = io::stdout();
-    crossterm::queue!(out, cursor::SavePosition)?;
+    // The cells of a link, each with where it is, but for the second halves of wide ones.
+    let cells = |l: &ui::Link| {
+        let mut x = l.x;
+        // From the start of a wide character whose second half this is: writing that half's
+        // blank would wipe it off the screen.
+        let left = x.checked_sub(1).and_then(|left| frame.cell((left, l.y)));
+        if left.is_some_and(|c| c.symbol().width() > 1) {
+            x -= 1;
+        }
+        let end = l.x.saturating_add(ui::cols(&l.text) as u16);
+        let mut out = Vec::new();
+        while x < end {
+            let Some(cell) = frame.cell((x, l.y)) else {
+                break;
+            };
+            out.push((x, l.y, cell));
+            x = x.saturating_add((cell.symbol().width() as u16).max(1));
+        }
+        out
+    };
+    crossterm::queue!(backend, cursor::SavePosition)?;
+    for l in before.iter().filter(|l| !links.contains(l)) {
+        backend.draw(cells(l).into_iter())?;
+    }
     // Only links [`ui::safe_url`] passed and ones the view made ([`links::refs`]: percent-encoded,
     // text without controls) are listed: an agent's URL can't carry escapes here.
     for l in links {
-        crossterm::queue!(out, cursor::MoveTo(l.x, l.y))?;
+        // The same `id` on each row of one broken over rows: the terminal takes them for one.
+        let id = links.iter().position(|o| o.url == l.url).unwrap_or(0);
+        let open = format!("\x1b]8;id=pt{id};{}\x1b\\", l.url);
+        if hit.on_page() {
+            crossterm::queue!(backend, Print(open))?;
+            backend.draw(cells(l).into_iter())?;
+            crossterm::queue!(backend, Print("\x1b]8;;\x1b\\"))?;
+            continue;
+        }
+        crossterm::queue!(backend, cursor::MoveTo(l.x, l.y))?;
         if let Some(ratatui::style::Color::Rgb(r, g, b)) = l.fg {
             crossterm::queue!(
-                out,
+                backend,
                 SetForegroundColor(crossterm::style::Color::Rgb { r, g, b })
             )?;
         }
         if l.bold {
-            crossterm::queue!(out, SetAttribute(Attribute::Bold))?;
+            crossterm::queue!(backend, SetAttribute(Attribute::Bold))?;
         }
-        // The same `id` on each row of one broken over rows: the terminal takes them for one.
-        let id = links.iter().position(|o| o.url == l.url).unwrap_or(0);
         crossterm::queue!(
-            out,
-            Print(format!(
-                "\x1b]8;id=pt{id};{}\x1b\\{}\x1b]8;;\x1b\\",
-                l.url, l.text
-            )),
+            backend,
+            Print(format!("{open}{}\x1b]8;;\x1b\\", l.text)),
             SetAttribute(Attribute::Reset),
             ResetColor
         )?;
     }
-    crossterm::queue!(out, cursor::RestorePosition)?;
-    out.flush()
+    crossterm::queue!(backend, cursor::RestorePosition)?;
+    Write::flush(backend)
 }
 
 /// What waits for the view's loop, and the list that [`Msg::Listed`] announces.

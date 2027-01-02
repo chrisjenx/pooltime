@@ -16,8 +16,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Whether this change needs macOS at all (scripts/ci-needs-macos.sh says what doesn't, and where
-  # that is tested instead).
+  # Which of the macOS jobs this change needs (scripts/ci-needs-macos.sh says what doesn't, and where
+  # that is tested instead). `macos` is for the jobs on Macs: on a pull request only for a change to
+  # Mac code. `clippy-macos` runs on Linux and stays for any change that could matter there.
   plan:
     name: plan
     runs-on: ubuntu-latest
@@ -26,6 +27,7 @@ jobs:
       contents: read
     outputs:
       macos: ${{ steps.os.outputs.macos }}
+      clippy-macos: ${{ steps.os.outputs.clippy-macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,9 +39,15 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
-          macos=$(sh scripts/ci-needs-macos.sh "$BASE" HEAD)
-          echo "macOS needed: $macos"
+          clippy=$(sh scripts/ci-needs-macos.sh "$BASE" HEAD)
+          macos=$clippy
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            macos=$(sh scripts/ci-needs-macos.sh --pull-request "$BASE" HEAD)
+          fi
+          echo "Macs needed: $macos"
+          echo "clippy for macOS needed: $clippy"
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "clippy-macos=$clippy" >> "$GITHUB_OUTPUT"
 
   # What needs no compiled program. One Linux system is enough: the lints read the same code on both.
   lint:
@@ -110,7 +118,7 @@ jobs:
   clippy-macos:
     name: clippy (macos)
     needs: plan
-    if: needs.plan.outputs.macos == 'true'
+    if: needs.plan.outputs.clippy-macos == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -175,8 +183,9 @@ jobs:
           POOLTIME_BIN: target/debug/pooltime
 
   # Green only when every job above and below did what it should: one that failed, was cancelled or
-  # never started makes this red, and only `plan` may say that macOS isn't needed. Not on main, where
-  # a macOS job may give way to a newer one.
+  # never started makes this red, and only `plan` may say that a macOS job isn't needed. Not on main,
+  # where a macOS job may give way to a newer one. scripts/tests/ci-needs-macos-test.sh tries the
+  # filter below.
   all:
     name: all checks
     needs: [plan, lint, linux, macos, clippy-macos, audit, plugin-hooks, linux-systemd]
@@ -189,10 +198,10 @@ jobs:
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$RESULTS" | jq -e '
-            (.plan.outputs.macos == "false") as $linux_only
+            .plan.outputs as $needed
             | to_entries
             | all(.value.result == "success"
-                or ($linux_only and .value.result == "skipped" and (.key == "macos" or .key == "clippy-macos")))'
+                or (.value.result == "skipped" and (.key == "macos" or .key == "clippy-macos") and $needed[.key] == "false"))'
 
   # Known security advisories for the crates in Cargo.lock (RustSec). Linux only: the lock file is
   # the same on every platform.

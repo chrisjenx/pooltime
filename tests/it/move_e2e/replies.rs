@@ -470,6 +470,63 @@ async fn e2e_words_to_a_plan_whose_process_is_gone_wake_the_session() {
     assert!(!t.contains("User has approved your plan"), "{t}");
 }
 
+/// Claude Code starts a session whose process crashed anew, but without the message it was started with
+/// (#880): a reply that woke it is given to it again, and once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_reply_whose_process_crashes_as_it_wakes_still_arrives() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let s = rig.start_session(&worktree(&rig, "woken")).await;
+    let text = "WAKE-UP-AND-GO-ON";
+    let typed = |r: &Rig| {
+        let t = r.laptop.transcript(&s.sid);
+        t.map_or(0, |t| typed(&t, text))
+    };
+    rig.laptop.cli.stop_session(&s.sid).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (answer, ()) = tokio::join!(
+        reply(&rig, &s.sid, json!({"text": text, "send_id": "crash"})),
+        async { tokio::task::block_in_place(|| rig.laptop.crash_next(&s.sid)) },
+    );
+    assert_eq!(answer.1["result"]["ok"], json!(true), "{}", answer.1);
+    assert_eq!(typed(&rig), 0, "it was read before its process was killed");
+    rig.wait("the reply", rig::SESSION_WAIT, async |r| {
+        (typed(r) == 1).then_some(())
+    })
+    .await;
+    // Once, also a while later.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(typed(&rig), 1);
+}
+
+/// The same, and its user writes again before the session is back: what they said first never comes last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_lost_reply_never_comes_after_a_newer_one() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let s = rig.start_session(&worktree(&rig, "twice")).await;
+    let typed = |r: &Rig, text: &str| {
+        let t = r.laptop.transcript(&s.sid);
+        t.map_or(0, |t| typed(&t, text))
+    };
+    let (first, second) = ("FIRST-DELETE-IT", "SECOND-KEEP-IT");
+    rig.laptop.cli.stop_session(&s.sid).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::join!(
+        reply(&rig, &s.sid, json!({"text": first, "send_id": "first"})),
+        async { tokio::task::block_in_place(|| rig.laptop.crash_next(&s.sid)) },
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, out) = reply(&rig, &s.sid, json!({"text": second, "send_id": "second"})).await;
+    assert_eq!(out["result"]["ok"], json!(true), "{out}");
+    rig.wait("the second", rig::SESSION_WAIT, async |r| {
+        (typed(r, second) == 1).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!((typed(&rig, first), typed(&rig, second)), (0, 1));
+}
+
 /// The answer of `fleet_answer` from a session on the laptop: whether it failed, and its words.
 async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
@@ -479,6 +536,42 @@ async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
     let text = r["result"]["content"][0]["text"].as_str();
     let text = text.unwrap_or_else(|| panic!("{r}")).to_owned();
     (r["result"]["isError"] == true, text)
+}
+
+/// The answer passed on was taken. If not, whether it got lost or only its confirmation: what the agent
+/// did, how the question ended, and whether the model has the answer after all.
+async fn took(rig: &Rig, sid: &str, failed: bool, said: &str) {
+    if !failed && said.contains("took the answer") {
+        return;
+    }
+    let (since, mut model) = (Instant::now(), None);
+    while model.is_none() && since.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        model = answered(rig).map(|a| (since.elapsed(), a));
+    }
+    let log = rig::read(&rig.laptop.log);
+    let about = [
+        ": reply ",
+        "answer to a dialog",
+        "no text to the dialog",
+        "WARN",
+    ];
+    let log = log.lines().filter(|l| about.iter().any(|a| l.contains(a)));
+    let t = rig::read(&rig.laptop.transcript(sid).unwrap());
+    let rows = (t.lines()).filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let rows = rows.skip_while(|r| !r["message"]["content"].to_string().contains(DIALOG));
+    let rows = rows.map(|r| {
+        let (kind, at) = (&r["type"], &r["timestamp"]);
+        format!(
+            "{at} {kind} {} {}",
+            r["message"]["content"], r["toolUseResult"]
+        )
+    });
+    panic!(
+        "{said}\n--- the model got, after that: {model:?}\n--- the agent\n{}\n--- the session\n{}",
+        log.collect::<Vec<_>>().join("\n"),
+        rows.collect::<Vec<_>>().join("\n"),
+    );
 }
 
 /// A session at its open question, with nothing in front of it.
@@ -528,7 +621,7 @@ async fn e2e_a_question_is_answered_after_the_agent_restarted() {
     .await;
     let blue = json!([{"question": QUESTION, "picked": ["Blue"], "note": "a dark one"}]);
     let (failed, said) = pass_on(&rig, &s.sid, blue).await;
-    assert!(!failed && said.contains("took the answer"), "{said}");
+    took(&rig, &s.sid, failed, &said).await;
     let got = rig
         .wait("the answer", rig::SESSION_WAIT, async |r| answered(r))
         .await;
@@ -689,7 +782,7 @@ async fn e2e_an_answer_passed_on_needs_no_hook_for_one_question() {
     let s = at_a_question(&rig, false).await;
     let blue = json!([{"question": QUESTION, "picked": ["Blue"], "note": "a dark one"}]);
     let (failed, said) = pass_on(&rig, &s.sid, blue).await;
-    assert!(!failed && said.contains("took the answer"), "{said}");
+    took(&rig, &s.sid, failed, &said).await;
     let got = rig
         .wait("the answer", rig::SESSION_WAIT, async |r| answered(r))
         .await;

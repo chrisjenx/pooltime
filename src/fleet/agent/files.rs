@@ -1588,14 +1588,21 @@ fn git_files(dir: &Path) -> Option<Vec<String>> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)
-            .lines()
+            .split('\0')
+            .filter(|f| !f.is_empty())
             .take(MAX_SCANNED)
             .map(str::to_owned)
             .collect()
@@ -1701,6 +1708,26 @@ mod tests {
         assert_eq!(got, ["src/auth/redirect.rs"]);
         assert_eq!(list(&roots, repo.to_str().unwrap(), "").unwrap().len(), 2);
         assert!(list(&roots, d.path().to_str().unwrap(), "").is_err());
+    }
+
+    /// Also names that git quotes unless it is told not to.
+    #[test]
+    fn files_in_a_git_project_are_listed_by_their_real_names() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut git = std::process::Command::new("git");
+        let made = git.arg("-C").arg(&repo).args(["init", "-q"]).status();
+        assert!(made.unwrap().success());
+        for name in ["café.md", "say \"hi\".md", "clé.pem"] {
+            std::fs::write(repo.join(name), b"").unwrap();
+        }
+        let roots = vec![repo.clone()];
+        let find = |q: &str| list(&roots, repo.to_str().unwrap(), q).unwrap();
+        assert_eq!(find("café"), ["café.md"]);
+        assert_eq!(find(".md").len(), 2);
+        assert_eq!(find("hi"), ["say \"hi\".md"]);
+        assert!(find("pem").is_empty());
     }
 
     #[test]

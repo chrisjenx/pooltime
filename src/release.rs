@@ -31,7 +31,7 @@ pub const SUMS_MLDSA65_SIG: &str = "SHA256SUMS.mldsa65.sig";
 pub const FIRST_SIGNED_RELEASE: &str = "1.28.0";
 /// The kept binary an update replaced.
 pub const PREVIOUS: &str = "pooltime.previous";
-/// An asset is at most this big (a release tarball is about 15 MB).
+/// An asset is at most this big (a release tarball is about 30 MB).
 const MAX_ASSET: usize = 200 << 20;
 /// Held by whatever replaces the binary in a directory ([`try_lock`]).
 pub const LOCK_FILE: &str = ".pooltime.update.lock";
@@ -135,7 +135,7 @@ impl HttpFetch {
         Ok(HttpFetch {
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
-                // A slow link still gets a 15 MB tarball through.
+                // A slow link still gets a 30 MB tarball through.
                 .timeout(Duration::from_secs(10 * 60))
                 .build()?,
         })

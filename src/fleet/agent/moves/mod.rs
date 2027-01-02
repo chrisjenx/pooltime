@@ -420,6 +420,8 @@ pub struct MoveCtx {
     restores: Mutex<HashMap<String, Restoring>>,
     /// Where the keys of a moved checkout's env files come from here.
     pub deploy: DeployRead,
+    /// The hooks beside the sessions' permission prompts: let go when a move stops a session.
+    pub prompts: Arc<super::prompts::Prompts>,
     /// Deploy read by a source's check to compare the checkout's env keys with: never waits for
     /// another `bw` user.
     pub deploy_compare: DeployRead,
@@ -467,12 +469,19 @@ impl MoveCtx {
             installing: Arc::default(),
             restores: Mutex::default(),
             deploy,
+            prompts: Arc::default(),
             deploy_compare,
             ship: None,
             checks: check::Running::default(),
             memory_syncs: Arc::new(|| true),
             home,
         }
+    }
+
+    /// Let the hooks of `prompts` go for a session a move stops.
+    pub fn with_prompts(mut self, prompts: Arc<super::prompts::Prompts>) -> MoveCtx {
+        self.prompts = prompts;
+        self
     }
 
     /// Deploy keys through the login, for an agent whose agent.toml was read from

@@ -865,6 +865,7 @@ pub(super) fn layout(
     let mut spots: Vec<Option<Spot>> = all.iter().map(|r| r.spot.clone()).collect();
     spots.resize(height, None);
     Layout {
+        links: Vec::new(),
         lines: all.into_iter().map(|r| r.line).collect(),
         cursor,
         spots,

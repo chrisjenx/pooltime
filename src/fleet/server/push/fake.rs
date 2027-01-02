@@ -3,6 +3,7 @@
 //! committed.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ pub(crate) struct FakeFcm {
     base: String,
     sent: Arc<Mutex<Vec<Value>>>,
     refused: Refused,
+    busy: Arc<AtomicBool>,
 }
 
 /// The device tokens a push to is refused (403).
@@ -37,6 +39,11 @@ impl FakeFcm {
     /// Refuses pushes to `tokens` from now on, and to no others.
     pub(crate) fn refuse(&self, tokens: &[&str]) {
         *self.refused.lock().unwrap() = tokens.iter().map(|t| t.to_string()).collect();
+    }
+
+    /// Answers each push with 429 from now on (`true`), or takes them again.
+    pub(crate) fn busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::SeqCst);
     }
 
     /// The `(event, session)` of each push received.
@@ -103,8 +110,11 @@ pub(crate) fn register_phone_with(auth: &FleetAuth, prefs: Option<&super::PushPr
         .unwrap();
 }
 
+/// What the fake's handler shares with its [`FakeFcm`].
+type Shared = (Arc<Mutex<Vec<Value>>>, Refused, Arc<AtomicBool>);
+
 async fn handle(
-    State((sent, refused)): State<(Arc<Mutex<Vec<Value>>>, Refused)>,
+    State((sent, refused, busy)): State<Shared>,
     uri: Uri,
     body: String,
 ) -> axum::response::Response {
@@ -119,6 +129,10 @@ async fn handle(
     if refused.lock().unwrap().iter().any(|t| t == token) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
+    if busy.load(Ordering::SeqCst) {
+        let wait = [("retry-after", "1")];
+        return (axum::http::StatusCode::TOO_MANY_REQUESTS, wait).into_response();
+    }
     sent.lock().unwrap().push(v["message"].clone());
     axum::Json(json!({"name": "projects/demo-project/messages/1"})).into_response()
 }
@@ -126,9 +140,12 @@ async fn handle(
 pub(crate) async fn fake_fcm() -> FakeFcm {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let refused = Refused::default();
-    let app = axum::Router::new()
-        .fallback(handle)
-        .with_state((sent.clone(), refused.clone()));
+    let busy = Arc::new(AtomicBool::new(false));
+    let app = axum::Router::new().fallback(handle).with_state((
+        sent.clone(),
+        refused.clone(),
+        busy.clone(),
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -138,5 +155,6 @@ pub(crate) async fn fake_fcm() -> FakeFcm {
         base,
         sent,
         refused,
+        busy,
     }
 }

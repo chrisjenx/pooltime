@@ -1723,6 +1723,12 @@ terminal's own Cmd-click has it); a drag still selects, and every other click go
 Your browser opens the file:
 images, HTML mocks, PDFs and text show in place.
 
+An assistant's page links the paths it shows too: in a question and its choices, in what a session
+wrote, in a plan, in a command that asks for permission and in an opened request. A click opens the
+file and chooses nothing, and a path broken over lines is one link to the whole file. Relative names
+join the folder of the session whose words they are. Where the page is on this machine and a file
+it names isn't, the fleet server looks for it on the other machines.
+
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
 file on each of them, in answers, lists, quotes, tables, tool calls and their output, the prompt,
 and a question Claude asks you (its text and its options; a click there opens the file and chooses
@@ -2442,6 +2448,8 @@ last view closes, the lease runs out and the agent stops reading. Pass `?after=`
 the last page or batch) to resume after a reconnect without gaps.
 When the session moves, the server ends the stream once the new machine lists it; the view
 reconnects there with the same `after`, as the move carries the transcript byte for byte.
+While no machine lists the session, online or offline (a move can leave it so for a moment), the stream answers 503,
+so that views ask again.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
@@ -5381,7 +5389,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
     deletion: the other machines get it in its new place, then drop the old one, however many moved.
   - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
     a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
-    is confirmed.
+    is confirmed. A memory folder's `MEMORY.md` that was written anew meanwhile, or in the new place of
+    a clone that moved, doesn't replace the fleet's: its lines are added below the fleet's.
   - `settings.json`, a repo's settings or the MCP servers losing most of their keys (settings with
     4 or more, servers with 2 or more) is held back the same way.
   - A change that fails to apply 3 times is skipped until it changes again.

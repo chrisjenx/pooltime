@@ -203,6 +203,14 @@ impl Via {
         self.route.learn(None);
     }
 
+    /// A request on it ended with `e`. One that only ran out of its own time says nothing of the path, which
+    /// is pinged all the while: a slow answer comes no sooner by the name.
+    fn ended(&self, e: &reqwest::Error) {
+        if !(e.is_timeout() && of_its_own(e)) {
+            self.broke(e.is_timeout());
+        }
+    }
+
     /// It broke with a request on it. A path that breaks again and again (cut, or standing still
     /// under a large request) is left alone for longer although its check passes.
     pub fn broke(&self, silent: bool) {
@@ -867,6 +875,14 @@ impl Req {
     }
 }
 
+/// Whether the client ended the request `e` is of by itself: nothing of the connection is among the causes.
+fn of_its_own(e: &reqwest::Error) -> bool {
+    let causes = std::iter::successors(std::error::Error::source(e), |c| c.source());
+    !causes
+        .into_iter()
+        .any(|c| c.is::<hyper::Error>() || c.is::<h2::Error>() || c.is::<std::io::Error>())
+}
+
 /// Whether the fleet server itself refused the token. The pool behind it answers 401 too, to a key
 /// or for an account of its own: that request arrived.
 fn token_refused(r: &reqwest::Response) -> bool {
@@ -902,7 +918,7 @@ async fn directly(
             None
         }
         Err(e) => {
-            via.broke(e.is_timeout());
+            via.ended(&e);
             Some(Err(Error::new(e, Some(via.at.to_string()))))
         }
     }
@@ -919,7 +935,7 @@ pub struct Broke(Option<Via>);
 impl Broke {
     pub fn told(&self, e: &reqwest::Error) {
         if let Some(v) = &self.0 {
-            v.broke(e.is_timeout());
+            v.ended(e);
         }
     }
 }
