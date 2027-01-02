@@ -36,7 +36,7 @@ them. So finish that, and test the real app and a real server together.
 | Added by 4 | – | nothing, it runs at night |
 
 - **1 makes the program about a quarter bigger.** It was no slower in a test, and the build needs less memory than
-  today. Not yet tried on GitHub's Macs.
+  today. Tried on GitHub since then: the Mac build took 16 min instead of 48 (#957).
 - **2 moves some risk:** a fault that only a Mac shows can come up after the merge. Five checks failed only
   on a Mac in the 19 hours looked at; whether those were real faults is open.
 - Changes to the phone app still wait for the iPhone check (11 min, now and then 27).

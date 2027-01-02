@@ -96,8 +96,8 @@ alacritty_terminal = { version = "0.26", default-features = false }
 
 [profile.release]
 lto = "thin"
-# In one part, pooltime's own code is compiled by one core and takes more memory than GitHub's Macs have.
-# 16 parts take about a third of the time, for a program a quarter bigger.
+# With 1, one core compiles all of pooltime's own code, and the Mac build sets how long a release takes.
+# 16 is the compiler's default: a faster build that needs less memory, for a bigger program (#957).
 codegen-units = 16
 strip = true
 
