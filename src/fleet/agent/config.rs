@@ -19,6 +19,11 @@ pub struct AgentConfig {
     /// How the server is trusted: absent (pinned to `cert`) unless the join code said `system`.
     #[serde(default, skip_serializing_if = "crate::fleet::tls::Trust::is_pinned")]
     pub trust: crate::fleet::tls::Trust,
+    /// `pooltime assistant` turned fleet mode on here, for this one machine ([`crate::cli::alone`]):
+    /// Claude Code reaches the server's tools through the loopback relay, as the server's own
+    /// certificate is one it doesn't take.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
     #[serde(default = "default_claude")]
     pub claude: Vec<String>,
     /// Claude Code config dir when it isn't `~/.claude`; passed as `CLAUDE_CONFIG_DIR`.
@@ -840,6 +845,7 @@ impl AgentConfig {
             machine,
             cert,
             trust: Default::default(),
+            alone: false,
             claude: default_claude(),
             claude_config_dir: None,
             claude_profiles: Vec::new(),

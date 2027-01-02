@@ -917,8 +917,7 @@ those of the assistant's own page, and what was found says beside its title what
 
 - The machine is said to be "online", as pooltime doesn't know whether it is always on.
 - While it reads, three rows instead of four, each with what was really there when it looked. `ctrl+x` asks before it stops.
-- Turning the session list on from `pooltime assistant` isn't there: it says what is needed and where that is described. Nor can an assistant run on the
-  Mac you work at.
+- Turning the session list on from `pooltime assistant` came later: see "From the pool alone" below.
 - Where GitHub isn't signed in, that is said before the start, with a way to start all the same.
 - **Proposed:** the folder is trusted only by the yes to a screen that names it, only on that machine and in that profile, and not as the owner's own
   trust, which would go to all machines. The plugin is added in the background after the start.
@@ -990,6 +989,16 @@ Ids are for the server; the words are what people see. A level that isn't descri
 | GitHub not signed in | it goes on, and says what it then can't see. A remote elsewhere is the same case without the sign-in |
 | Profile that must not store text | no assistant there, and the screen says why |
 | Reading fails, or takes over 15 minutes | the row says why, `enter` tries again |
+
+**Built** (1 January, the first and last part of picture 8): *from the pool alone*. `pooltime assistant` asks with the picture's words and
+turns it on; how is in `docs/fleet.md`, "On one Mac, with only the pool". What the text above left open:
+
+- Claude Code doesn't take the certificate of a server that only this Mac reaches, so its tools go through the agent's loopback relay, with a
+  key that isn't the token. Without the relay nothing is turned on.
+- The agent's clean-up of old conversations, build output and caches is off there: it is made for machines that only work.
+- A start that stops halfway is taken back at once. `fleet off` keeps the assistants' lists, and turns the assistants off first.
+- The repository's folder is known to the agent from where the command was run, with its neighbours. Another one is cloned from GitHub.
+- macOS only, as messages between sessions are.
 
 ### Pause and turn off
 

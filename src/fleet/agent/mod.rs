@@ -182,6 +182,8 @@ fn joined_config(
     );
     let mut cfg = match old {
         Some(old) => AgentConfig {
+            // It says something of the server it was set for.
+            alone: old.alone && old.server == server,
             server,
             token,
             machine,

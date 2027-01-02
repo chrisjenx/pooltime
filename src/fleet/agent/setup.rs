@@ -22,6 +22,7 @@ pub(super) fn look(
     let signin = pr_status::profile_signin(profile);
     SetupFound {
         reaches: false,
+        alone: None,
         untrusted: dir.and_then(|d| untrusted(d, profile, home, state)),
         plugin: share::plugin_installed(profile, super::runner::OWN_PLUGIN),
         github: scan::sees(gh, project, signin.as_ref()),

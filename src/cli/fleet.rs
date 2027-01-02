@@ -49,6 +49,15 @@ pub enum FleetCmd {
     /// allowed or denied them from a view. Counted are the tool, bare words and option names,
     /// never a value. Any joined view may.
     Prompts(PromptsArgs),
+    /// Turn off the session list that `pooltime assistant` turned on for this one Mac, and its
+    /// assistants: the agent's service, the fleet server in the pool and what they put into Claude
+    /// Code go; the pool, your sessions and the assistants' lists stay. Does nothing to a fleet that
+    /// was set up otherwise.
+    Off {
+        /// Without asking.
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -287,6 +296,7 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
         FleetCmd::Respawn(args) => respawn(paths, args).await,
         FleetCmd::RenameMachine { machine, name } => rename_machine(paths, &machine, &name).await,
         FleetCmd::Prompts(args) => prompts(paths, args).await,
+        FleetCmd::Off { yes } => super::alone::off(paths, yes).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;

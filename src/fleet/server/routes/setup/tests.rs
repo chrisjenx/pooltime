@@ -1023,6 +1023,7 @@ async fn what_is_missing_is_said_before_the_start() {
     };
     let all_there = SetupFound {
         reaches: true,
+        alone: None,
         plugin: true,
         github: Github::Seen,
         untrusted: None,
@@ -1050,6 +1051,14 @@ async fn what_is_missing_is_said_before_the_start() {
                 ..all_there.clone()
             },
             ("address", true),
+        ),
+        (
+            SetupFound {
+                reaches: false,
+                alone: Some(3466),
+                ..all_there.clone()
+            },
+            ("relay", true),
         ),
         (
             SetupFound {
@@ -1088,6 +1097,18 @@ async fn what_is_missing_is_said_before_the_start() {
         .seen()
         .iter()
         .any(|c| !matches!(c, Command::SetupCheck { .. })));
+    // A machine that is its own fleet sleeps when its owner closes it.
+    rig.mini.lock().unwrap().found = SetupFound {
+        alone: Some(3466),
+        ..all_there.clone()
+    };
+    let (_, v) = check(json!({})).await;
+    assert_eq!(whats(&v), vec![]);
+    assert_eq!(v["says"], "works only while this Mac is awake");
+    assert_eq!(v["asleep"], "asleep, nothing is lost: it goes on after");
+    let (_, v) = check(json!({"project": "acme/blog"})).await;
+    let says = v["says"].as_str().unwrap();
+    assert!(says.contains("awake") && says.contains("gets the repository from GitHub first"));
     // Without a copy, the machine can't get one either.
     rig.mini.lock().unwrap().found = SetupFound {
         github: Github::SignedOut,

@@ -24,7 +24,7 @@ sign-in when no daemon runs).
 
 | Module | Responsibility |
 |---|---|
-| `main.rs`, `cli/` | clap entry point; one file per command (`setup`, `doctor`, `accounts`, ...); `cli/client.rs` finds the daemon (or the remote pool set up with `pool use-remote`) and talks to it; `cli/overview.rs` is bare `pooltime` |
+| `main.rs`, `cli/` | clap entry point; one file per command (`setup`, `doctor`, `accounts`, ...); `cli/client.rs` finds the daemon (or the remote pool set up with `pool use-remote`) and talks to it; `cli/overview.rs` is bare `pooltime`; `cli/alone.rs` turns the fleet on for one Mac alone (`pooltime assistant` with only the pool) and off again (`pooltime fleet off`) |
 | `config.rs` | `config.toml`, `POOLTIME_*` overlay, defaults, data-dir `Paths` |
 | `server/` | `daemon` (boot), `router` (routes + middleware), `auth`, `inference` (`/v1/messages` and the failover loop), `count_tokens`, `fallback` (cross-provider), `classifier`, `models_route`, `health`, `shutdown` (drain, handoff), `handoff` (a supervised worker's side), `mgmt` (management API), `journal_api`, `analytics_api`, `routing_preview`, `dashboard` |
 | `providers/` | the `Provider` trait; `anthropic/` (passthrough proxy, OAuth refresh, rate-limit headers, usage poll, catalog) and `openai/` (Codex: request/stream translation, OAuth, usage, catalog); `stream_guard` (shared stream pump) |

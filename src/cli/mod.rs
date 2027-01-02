@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod agent;
+pub mod alone;
 pub mod assistant;
 pub mod checks;
 pub mod client;
