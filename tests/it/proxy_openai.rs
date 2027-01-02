@@ -1,4 +1,4 @@
-//! Codex `/responses` attempt (Task 38): request shaping, `x-codex-*` windows, the INV §4
+//! Codex `/responses` attempt (Task 38): request shaping, `x-codex-*` windows, the
 //! response classification, pre-commit buffering, timer-driven keep-alives, teardown and
 //! client-disconnect rules, context carry, and the inference path (translation errors,
 //! mapping-row effort, access-denied eviction).

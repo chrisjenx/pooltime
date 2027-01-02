@@ -1,4 +1,4 @@
-//! Codex Responses SSE -> Anthropic Messages SSE (INV §4 "Stream translation"). Pure and
+//! Codex Responses SSE -> Anthropic Messages SSE. Pure and
 //! synchronous: no IO, no timers, no logging.
 //!
 //! The proxy side (Task 38) owns the transport, the 64 KiB pre-commit buffer, the timer-driven keep-alive and teardown.

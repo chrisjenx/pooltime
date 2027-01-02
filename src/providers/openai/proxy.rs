@@ -1,4 +1,4 @@
-//! `impl Provider for OpenAiProvider`: one Codex Responses attempt on one account and the INV §4
+//! `impl Provider for OpenAiProvider`: one Codex Responses attempt on one account and the
 //! response classification.
 //!
 //! The Anthropic body is translated first ([`to_codex_request`] with the route's resolved

@@ -1,4 +1,4 @@
-//! Provider choice and cross-provider fallback for mapped Claude families .
+//! Provider choice and cross-provider fallback for mapped Claude families.
 
 use std::future::Future;
 use std::sync::atomic::AtomicUsize;

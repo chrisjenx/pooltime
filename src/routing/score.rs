@@ -1,4 +1,4 @@
-//! Pure scoring pieces of the weighted strategy .
+//! Pure scoring pieces of the weighted strategy.
 //!
 //! Binding windows for a request are the account-wide ones (`model == None`) plus those
 //! scoped to the requested `family`; windows of other families never

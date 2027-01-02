@@ -1,5 +1,5 @@
 //! Codex ground-truth usage poll (`GET chatgpt.com/backend-api/wham/usage`, `openai.usage_url`)
-//! and its sweeper (INV §4 "Codex responses").
+//! and its sweeper.
 //!
 //! The endpoint is the ChatGPT-subscription analogue of Anthropic's `/api/oauth/usage`:
 //! `rate_limit.{primary,secondary}_window` with `used_percent` (0-100, stored as a 0-1 fraction),

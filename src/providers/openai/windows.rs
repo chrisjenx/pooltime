@@ -1,4 +1,4 @@
-//! Codex rate-limit windows from response headers .
+//! Codex rate-limit windows from response headers.
 //!
 //! Codex reports two rolling windows in `x-codex-{primary,secondary}-{used-percent,
 //! window-minutes,reset-at}`. A window's key comes from its **duration**, not its slot: under

@@ -1,4 +1,4 @@
-//! Anthropic Messages request -> Codex Responses request (INV §4 "Translation"). Pure: no IO.
+//! Anthropic Messages request -> Codex Responses request. Pure: no IO.
 //!
 //! # Output
 //! Top-level fields, in this order: `model` (= `route.upstream_model`), `instructions`

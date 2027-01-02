@@ -1,4 +1,4 @@
-//! Codex model catalog discovery (INV §4 "Catalog discovery").
+//! Codex model catalog discovery.
 //!
 //! `GET {openai.api_base}/models?client_version=<CODEX_CLIENT_VERSION>` per signed-in OpenAI
 //! account, bounded by [`CATALOG_TIMEOUT`], retried once with a refreshed token on 401/403.

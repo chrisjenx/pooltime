@@ -1,4 +1,4 @@
-//! Anthropic `/v1/messages` attempt: request shaping and the INV §1 response classification.
+//! Anthropic `/v1/messages` attempt: request shaping and the response classification.
 
 use crate::support;
 

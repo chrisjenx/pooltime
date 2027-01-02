@@ -1,4 +1,4 @@
-//! `impl Provider for AnthropicProvider`: one `/v1/messages` attempt on one account and the INV §1
+//! `impl Provider for AnthropicProvider`: one `/v1/messages` attempt on one account and the
 //! response classification.
 //!
 //! | Upstream | Outcome |

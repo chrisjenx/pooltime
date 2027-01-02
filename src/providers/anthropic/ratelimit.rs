@@ -1,5 +1,4 @@
-//! Parsing of Anthropic's unified rate-limit response headers and quota-signal detection
-//! (INV §1 429 handling, §3).
+//! Parsing of Anthropic's unified rate-limit response headers and quota-signal detection.
 //!
 //! Subscription (OAuth) responses carry `anthropic-ratelimit-unified-<key>-{status,utilization,
 //! reset}` triples, parsed generically so model-scoped windows (`7d-fable`) and future ones need no

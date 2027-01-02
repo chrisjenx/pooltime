@@ -1,7 +1,7 @@
 //! `pooltime serve`: assembles the modules into a running daemon.
 //!
 //! Boot order: data dir and config (flags win over file and env) -> logging -> single-instance
-//! and shadow-run guards -> store, registry, state, sessions, providers -> background tasks ->
+//! and old-pool guards -> store, registry, state, sessions, providers -> background tasks ->
 //! serve until SIGTERM/SIGINT. The background tasks stop with the server and never take the
 //! daemon down: they log failures (no tokens, no bodies) and carry on.
 //!

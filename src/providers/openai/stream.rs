@@ -1,5 +1,5 @@
 //! The 2xx half of a Codex attempt: Codex SSE in, Anthropic SSE (or a folded message) out
-//! (INV §4 "Stream translation"). The translation itself is
+//! The translation itself is
 //! [`CodexToAnthropic`]; this module owns transport, buffering, keep-alive and recording.
 //!
 //! **Pre-commit** ([`read_prefix`], streaming clients): upstream chunks are translated but the

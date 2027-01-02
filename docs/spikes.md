@@ -236,8 +236,8 @@ current, and configurable.
 ## S2 — Does Anthropic rotate the refresh token on refresh?
 
 **Question.** When a pool refreshes an account, does the stored refresh token change (rotation)? If yes, two processes that
-refresh the same account (two pools holding one account) would invalidate each other, so the shadow run must keep
-account sets disjoint (spec §16 already requires disjointness; this spike only confirms the reason).
+refresh the same account (two pools holding one account) would invalidate each other, so no two pools may hold
+the same account.
 
 ### Method
 

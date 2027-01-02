@@ -212,4 +212,3 @@ pooltime accounts --help
 - Deploy keys (`pooltime secrets`): https://github.com/chrisjenx/pooltime/blob/main/docs/secrets.md
 - Phone app: https://github.com/chrisjenx/pooltime/blob/main/docs/mobile.md
 - Remote access (Tailscale, reverse proxy): https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md
-

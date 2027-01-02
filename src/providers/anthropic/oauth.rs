@@ -356,8 +356,7 @@ mod tests {
         }
     }
 
-    /// Like [`fx`], but the account's stored state is unreadable, so it loads `unverified`
-    ///.
+    /// Like [`fx`], but the account's stored state is unreadable, so it loads `unverified`.
     async fn fx_unverified(c: Credentials) -> Fx {
         let mut f = fx(c);
         let store = Arc::new(Store::open(&f._dir.path().join("unverified.db")).unwrap());

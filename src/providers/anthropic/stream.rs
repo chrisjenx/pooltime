@@ -1,4 +1,4 @@
-//! Streaming (`"stream": true`) half of the Anthropic attempt (INV §1 "Streaming", spec §16).
+//! Streaming (`"stream": true`) half of the Anthropic attempt.
 //!
 //! **Pre-commit** ([`read_prefix`]): upstream bytes are buffered, not forwarded, until the
 //! stream commits: any SSE event other than `ping` (normally `message_start`), or 64 KiB of

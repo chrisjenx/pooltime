@@ -1,5 +1,5 @@
 //! `POST /v1/messages`: route resolution, the per-provider failover loop, the classifier plan
-//! and cross-provider fallback .
+//! and cross-provider fallback.
 //!
 //! Flow: request id (set by the router's middleware) -> parse -> resolve route ->
 //! * OpenAI route -> that provider only;
