@@ -10,6 +10,7 @@
 mod support;
 
 mod accounts_transfer;
+mod alone;
 mod analytics;
 mod ask_page;
 mod attach;

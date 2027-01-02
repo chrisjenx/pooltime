@@ -291,6 +291,9 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
     }
 
+    /// Right before the restart, on the agent's own task although it may wait some seconds for Claude
+    /// Code to finish a save: were anything else to run now, a session could start that the restart
+    /// cuts off, or a report could undo what this does.
     fn downgrading(&self) {
         if let Some(f) = self
             .before_downgrade

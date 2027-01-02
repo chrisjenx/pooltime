@@ -721,6 +721,22 @@ impl FleetAuth {
         Ok((roles, codes))
     }
 
+    /// Nothing that joined works any more: every token and pool key is revoked, and unused join codes and
+    /// push registrations go.
+    pub fn revoke_all(&self) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for table in ["tokens", "proxy_keys"] {
+            tx.execute(
+                &format!("UPDATE {table} SET revoked_at = ?1 WHERE revoked_at IS NULL"),
+                [now_secs()],
+            )?;
+        }
+        tx.execute("DELETE FROM join_codes WHERE used_at IS NULL", [])?;
+        tx.execute("DELETE FROM push_tokens", [])?;
+        Ok(tx.commit()?)
+    }
+
     /// Call machine `old` `new`: its token and pool key stay and mean the new name from now on,
     /// and so does all `fleet.db` holds of it.
     pub fn rename_machine(&self, old: &str, new: &str) -> Result<(), RenameError> {
@@ -1036,6 +1052,25 @@ impl FleetAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_that_joined_works_once_all_is_revoked() {
+        let d = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+        let code = |role, name: &str| {
+            let trust = CodeTrust::Pinned("ab");
+            let code = auth.create_join_code(role, name, JOIN_TTL, "https://127.0.0.1:1", trust);
+            JoinCode::decode(&code.unwrap()).unwrap().code
+        };
+        let tokens = [(Role::Machine, "mini-1"), (Role::View, "phone")]
+            .map(|(role, name)| auth.redeem(&code(role, name)).unwrap().0);
+        let key = auth.issue_proxy_key("mini-1").unwrap();
+        let unused = code(Role::Admin, "later");
+        auth.revoke_all().unwrap();
+        assert!(tokens.iter().all(|t| auth.verify(t).is_none()));
+        assert!(auth.proxy_key_owner(&key).is_none());
+        assert!(auth.redeem(&unused).is_err());
+    }
 
     #[test]
     fn internal_tokens_never_collide_and_leave_no_rows() {

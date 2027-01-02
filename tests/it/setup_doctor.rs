@@ -400,17 +400,14 @@ async fn setup_noninteractive_full_path() {
                     You say what you want, it runs the sessions.";
         assert!(again.trim_end().ends_with(next), "{again}");
 
-        // Which needs more than the pool, and says so.
+        // Which changes nothing by itself. The stand-in says that every service is loaded, a fleet's too, so on
+        // a Mac it is left alone; `alone.rs` has the way with only a pool.
         let (ok, out) = m.run(&["assistant"]);
-        assert!(!ok, "{out}");
-        assert!(
-            out.contains("pooltime's session list, and that is off"),
-            "{out}"
-        );
-        assert!(
-            out.contains("It also needs a second Mac that stays on"),
-            "{out}"
-        );
+        let says = match cfg!(target_os = "macos") {
+            true => "How to set both up",
+            false => "An assistant needs a Mac for now",
+        };
+        assert!(!ok && out.contains(says), "{out}");
         let view = m.paths().fleet_dir().join("view.toml");
         fs::create_dir_all(view.parent().unwrap()).unwrap();
         fs::write(&view, "").unwrap();

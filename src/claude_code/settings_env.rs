@@ -19,9 +19,9 @@ use super::scrub::{
     AUTO_COMPACT_KEY, CONTEXT_KEY, MARKER_KEY, OLD_MARKER_KEY, PIN_KEYS,
 };
 use super::snapshot::{self, Snapshot, SnapshotState};
-use super::{patch_json, Profile};
+use super::{patch_json, patch_json_mode, Profile};
 use crate::config::Paths;
-use crate::fsutil::WriteOutcome;
+use crate::fsutil::{Busy, WriteOutcome};
 
 const BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
 const AUTH_TOKEN_KEY: &str = "ANTHROPIC_AUTH_TOKEN";
@@ -229,12 +229,16 @@ pub fn drop_old_pins(p: &Profile, snaps: &Paths) -> anyhow::Result<WriteOutcome>
         // It may hold a pin of the user's to give back: leave everything until it is fixed.
         SnapshotState::Unreadable => return Ok(WriteOutcome::Unchanged),
     };
-    patch_json(&p.settings_json, |settings| match settings.get_mut("env") {
-        Some(Value::Object(env)) => {
-            let ours = derived_pin_keys(env);
-            release_pins(env, &ours, &prior)
+    // Looked at again every few minutes, on an async thread.
+    let (file, busy) = (&p.settings_json, Busy::NO_WAIT);
+    patch_json_mode(file, 0o644, busy, |settings| {
+        match settings.get_mut("env") {
+            Some(Value::Object(env)) => {
+                let ours = derived_pin_keys(env);
+                release_pins(env, &ours, &prior)
+            }
+            _ => false,
         }
-        _ => false,
     })
 }
 

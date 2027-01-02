@@ -2,6 +2,7 @@ package dev.pooltime.core.repo
 
 import dev.pooltime.core.board.Boards
 import dev.pooltime.core.lists.ListAnswers
+import dev.pooltime.core.needs.NeedAnswers
 import dev.pooltime.core.outbox.Outbox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -32,6 +33,7 @@ class Presence(
     private val scope: CoroutineScope,
     private val extra: ExtraTime? = null,
     private val lists: ListAnswers? = null,
+    private val needs: NeedAnswers? = null,
 ) {
     private var leaving: Job? = null
 
@@ -46,15 +48,16 @@ class Presence(
         if (!returning) {
             boards.answers.sendNow()
             lists?.sendNow()
+            needs?.sendNow()
         }
         leaving?.cancel()
         leaving = null
-        fun going() = outbox.going() || lists?.going() == true
+        fun going() = outbox.going() || lists?.going() == true || needs?.going() == true
         if (!going()) return sessions.stop()
         // Before anything else: the system may stop the app as soon as this returns.
         val done = extra?.ask() ?: {}
         leaving = scope.launch {
-            withTimeoutOrNull(LINGER_MS) { combine(outbox.messages, sessions.state, lists?.state ?: flowOf(null)) { _, _, _ -> going() }.first { !it } }
+            withTimeoutOrNull(LINGER_MS) { combine(outbox.messages, sessions.state, lists?.state ?: flowOf(null), needs?.state ?: flowOf(null)) { _, _, _, _ -> going() }.first { !it } }
             sessions.stop()
         }.also { it.invokeOnCompletion { done() } }
     }

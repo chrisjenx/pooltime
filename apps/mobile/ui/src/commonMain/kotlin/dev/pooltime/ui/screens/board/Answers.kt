@@ -470,7 +470,7 @@ internal fun OwnWords(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: A
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp, max = windowShare(0.35f, max = Dp.Infinity, min = 72.dp)).composerFocus(focus).testTag(OWN_WORDS),
                 decorationBox = { inner ->
                     Box(Modifier.padding(end = Spacing.m).padding(vertical = Spacing.m), contentAlignment = Alignment.CenterStart) {
-                        if (text.text.isEmpty()) Text("In my own words…", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (text.text.isEmpty()) Text(item.need?.let { if (it.need is dev.pooltime.core.needs.Need.Plan) "No, change this…" else "Reply to ${it.name}…" } ?: "In my own words…", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         inner()
                     }
                 },

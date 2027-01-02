@@ -4,6 +4,7 @@
 
 use std::sync::LazyLock;
 
+use pooltime_plugin::Peek;
 use regex::Regex;
 
 use super::after::{list_item as item, said_once, sayable};
@@ -101,6 +102,32 @@ pub struct Wrote {
 }
 
 impl Wrote {
+    /// What a session that waits with no dialog open asks, as its machine showed it: its last message, or the
+    /// earlier one that asked where it said more since (then no line of it can be quoted).
+    pub fn of_peek(peek: &Peek) -> Wrote {
+        let last = peek.last.as_ref();
+        let whole = last.map(|l| Wrote::of(&l.text)).unwrap_or_default();
+        // What it said after it asked is shown with that, and an answer isn't to the last message then.
+        let before = peek.asks.as_ref().map(|a| a.text.as_str());
+        let before = before.filter(|t| whole.asks.is_none() && last.is_none_or(|l| l.text != *t));
+        let mut wrote = match before {
+            Some(text) => {
+                let its = Wrote::of(text);
+                let after = last.map(|l| l.text.trim()).unwrap_or_default();
+                Wrote {
+                    rest: format!("{}\n\n{after}", its.rest).trim().to_owned(),
+                    line: None,
+                    ..its
+                }
+            }
+            None => whole,
+        };
+        if last.is_none() && wrote.rest.is_empty() {
+            wrote.rest = peek.last_text.clone().unwrap_or_default();
+        }
+        wrote
+    }
+
     pub fn of(text: &str) -> Wrote {
         let asks = question_of(text);
         let Some(asked) = asks.as_deref() else {
@@ -249,6 +276,55 @@ mod tests {
 
     fn of(text: &str) -> Wrote {
         Wrote::of(text)
+    }
+
+    fn peek(last: Option<&str>, asks: Option<&str>, last_text: Option<&str>) -> Peek {
+        Peek {
+            last: last.map(|t| pooltime_plugin::LastMessage {
+                id: "m1".into(),
+                text: t.into(),
+                ..Default::default()
+            }),
+            asks: asks.map(|t| pooltime_plugin::AskingMessage {
+                text: t.into(),
+                at: None,
+            }),
+            last_text: last_text.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_peek_is_read_by_its_last_message() {
+        let w = Wrote::of_peek(&peek(
+            Some("All drawn.\n\nWhich do you want?\n\n- red\n- blue"),
+            None,
+            None,
+        ));
+        assert_eq!(w.line.as_deref(), Some("Which do you want?"));
+        assert_eq!(w.choices, ["red", "blue"]);
+        assert_eq!(w.rest, "All drawn.");
+    }
+
+    #[test]
+    fn what_it_said_after_asking_goes_with_the_question_and_no_line_is_quoted() {
+        let asked = "Two are drawn.\n\nShall I build the first?";
+        let w = Wrote::of_peek(&peek(Some("Meanwhile the tests pass."), Some(asked), None));
+        assert_eq!(w.asks.as_deref(), Some("Shall I build the first?"));
+        assert_eq!(
+            w.line, None,
+            "an answer can't quote a message that isn't the last"
+        );
+        assert_eq!(w.rest, "Two are drawn.\n\nMeanwhile the tests pass.");
+    }
+
+    #[test]
+    fn without_a_last_message_its_latest_text_is_what_there_is() {
+        let w = Wrote::of_peek(&peek(None, None, Some("The start of a long one.")));
+        assert_eq!(
+            (w.asks, w.rest.as_str()),
+            (None, "The start of a long one.")
+        );
     }
 
     #[test]

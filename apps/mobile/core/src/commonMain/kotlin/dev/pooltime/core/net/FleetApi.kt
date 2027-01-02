@@ -18,6 +18,7 @@ import dev.pooltime.core.proto.MoveRequest
 import dev.pooltime.core.proto.MoveStarted
 import dev.pooltime.core.proto.PROTOCOL_VERSION
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.Peek
 import dev.pooltime.core.proto.PermissionPrompt
 import dev.pooltime.core.proto.PromptAnswer
 import dev.pooltime.core.proto.PromptList
@@ -348,6 +349,9 @@ class FleetApi(
 
     /** The session's last message, whole, as its machine has it now; null when that isn't known. */
     suspend fun lastMessage(sessionId: String): LastMessage? = command("/sessions/${seg(sessionId)}/peek", """{"tools":1}""", PEEK_TIMEOUT).result.peek?.last
+
+    /** What the session shows now, with what it showed and its plan; null when that isn't known. */
+    suspend fun peek(sessionId: String): Peek? = command("/sessions/${seg(sessionId)}/peek", """{"tools":1,"shown":true}""", PEEK_TIMEOUT).result.peek
 
     /**
      * The permission prompts of the session that can be answered from here, the oldest first. No error

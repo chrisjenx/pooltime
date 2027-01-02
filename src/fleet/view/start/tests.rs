@@ -422,6 +422,28 @@ fn what_is_missing_stands_there_before_the_start() {
     }
 }
 
+/// On the one Mac they have, that it sleeps is said in full in every window, and what that means where it fits.
+#[test]
+fn a_machine_that_sleeps_says_so() {
+    let mut v = checked();
+    (v["machine"], v["says"]) = ("laptop".into(), "works only while this Mac is awake".into());
+    v["asleep"] = "asleep, nothing is lost: it goes on after".into();
+    for size in [(120, 40), (80, 24), (60, 24), (44, 30)] {
+        let mut w = Way::about(v.clone(), size);
+        let text = w.screen().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("works only while this Mac is awake"),
+            "{size:?}: {text}"
+        );
+        assert!(text.contains("1. Start reading"), "{size:?}: {text}");
+        assert!(!text.contains("! Runs on"), "{size:?}: {text}");
+        let meant = text.contains("asleep, nothing is lost: it goes on after");
+        assert!(meant || size.1 <= 24, "{size:?}: {text}");
+        w.key(KeyCode::Enter);
+        w.begins();
+    }
+}
+
 #[test]
 fn a_folder_is_trusted_only_by_a_yes_to_what_was_read() {
     for size in BOTH {

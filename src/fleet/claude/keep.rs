@@ -125,7 +125,7 @@ impl Kept {
 /// Take the pin away if it is pooltime's, and the mark.
 fn unpin(config_dir: &Path, job: &str, mark: &Path) {
     let done = match is_ours(mark) {
-        true => pins::set(config_dir, job, false).map(drop),
+        true => pins::set_ours(config_dir, job, false).map(drop),
         false => Ok(()),
     };
     // The mark goes last: a pin without it would pass for the user's.
@@ -138,7 +138,7 @@ fn unpin(config_dir: &Path, job: &str, mark: &Path) {
 fn pin(config_dir: &Path, job: &str, mark: &Path) {
     let done = std::fs::write(mark, "")
         .map_err(anyhow::Error::from)
-        .and_then(|()| pins::set(config_dir, job, true));
+        .and_then(|()| pins::set_ours(config_dir, job, true));
     match done {
         Ok(true) => tracing::info!(job, "keeping a session that waits for an answer: pinned"),
         // Its user was faster.

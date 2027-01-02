@@ -138,8 +138,8 @@ internal fun AssistantPage(ui: AssistantUi, onSelect: (String) -> Unit, onAbout:
                 HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant)
             }
         }
-        // Each in its session: a dialog or an approval is answered where the rest of it can be read.
-        items(if (others) ui.others else ui.others.take(ASKS_SHOWN), key = { "other:${it.sessionId}" }) { OtherRow(it, now) { onOpenSession(it.sessionId) } }
+        // Each opens here where it can be answered here, else in its session.
+        items(if (others) ui.others else ui.others.take(ASKS_SHOWN), key = { "other:${it.sessionId}" }) { s -> OtherRow(s, now, opens = s.sessionId in ui.opens) { ui.opens[s.sessionId]?.let(onSelect) ?: onOpenSession(s.sessionId) } }
         (ui.others.size - ASKS_SHOWN).let { more ->
             if (more > 0 && !others) item(key = "more others") {
                 Link(if (more == 1) "1 more session waits" else "$more more sessions wait", LocalStatusColors.current.needsInput, Modifier.padding(start = 24.dp), Icons.Default.KeyboardArrowDown) { others = true }
@@ -199,9 +199,9 @@ private fun AskRow(item: BoardItem, now: Long, onClick: () -> Unit) {
     }
 }
 
-/** What a session the assistant looks after waits for, which only its owner can settle there. */
+/** What a session the assistant looks after waits for, which only its owner can settle. [opens]: on this screen. */
 @Composable
-private fun OtherRow(s: FleetSession, now: Long, onClick: () -> Unit) {
+private fun OtherRow(s: FleetSession, now: Long, opens: Boolean, onClick: () -> Unit) {
     val line = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
     val asks = remember(s) { withoutMarks(waitsFor(s)) }
     Column(Modifier.clickable(role = Role.Button, onClick = onClick)) {
@@ -210,7 +210,7 @@ private fun OtherRow(s: FleetSession, now: Long, onClick: () -> Unit) {
             Spacer(Modifier.width(Spacing.m))
             Column(Modifier.weight(1f)) {
                 Text(asks, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                Text("Opens the session ${nameOf(s)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(if (opens) "${nameOf(s)} asks" else "Opens the session ${nameOf(s)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Age(age(now, s.alertsWith?.since))
         }

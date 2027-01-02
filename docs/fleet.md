@@ -18,7 +18,7 @@ until you run one of them.
 | `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 | `pooltime ssh` | any fleet machine | a shell, a command, `scp` or `rsync` on another fleet machine, through the fleet server |
 | `pooltime checks` | any machine with `gh` signed in | waits for a pull request's checks, next to free for [GitHub's hourly limits](#githubs-hourly-limits) |
-| `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page |
+| `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page; with only a pool on one Mac it [turns the session list on](#on-one-mac-with-only-the-pool) first, after asking |
 
 One machine can be server, agent and view at once.
 
@@ -2108,6 +2108,10 @@ Where a session asked with no dialog, a view can send your answer as your own ne
 still the last thing the session said. `peek` tells that message: `last`, `{id, text}`. The view shows it to you whole, and the finished
 message under it, before it sends:
 
+A view with no reader of its own, such as the phone app, takes what that message asks from the peek's `wrote`: `asks` (what it
+asks, in its words), `line` (the line an answer can quote), `choices` and `rest`. It is there only where the peek was asked for with
+`shown` and no dialog is open, and only where the server and the machine both list `peek_wrote`.
+
 ```json
 {"text": "Yes", "send_id": "…", "after": {"id": "1f0c…", "line": "Shall I merge #12?"},
  "answers": [{"question": "Shall I merge #12?", "picked": ["Yes"]}]}
@@ -3576,8 +3580,9 @@ far it is, and `Enter` on that opens the page once it is ready. Nothing has to b
 
 | Missing | What the screen does |
 |---|---|
-| a second Mac that is on, isn't set as `local` and has a pooltime new enough | says which of these it is; it looks again every 5 seconds and goes on by itself |
-| a public https address of the fleet server ([how](remote-access.md)) | doesn't start |
+| a session list: there is only the pool on this Mac | `pooltime assistant` asks once, and [turns it on](#on-one-mac-with-only-the-pool) |
+| a Mac for it that is on, isn't set as `local` and has a pooltime new enough | says which of these it is; it looks again every 5 seconds and goes on by itself |
+| a public https address of the fleet server ([how](remote-access.md)); not needed [on one Mac](#on-one-mac-with-only-the-pool) | doesn't start |
 | `gh` isn't signed in on that Mac, or its account can't see the repository | offers to start without, if the Mac has a clone; the assistant then can't see issues, pull requests or merges |
 | Claude Code there doesn't trust the folder | names the folder. `1. Trust the folder and start reading` trusts just that one, in that profile on that Mac; it stays trusted also if the start fails, and isn't passed on to your other machines |
 | the pooltime plugin there | says so, and adds it in the background once the assistant has started; with [config sync](#through-the-fleet-server) it reaches your other machines as your other plugins do |
@@ -3593,7 +3598,7 @@ It changes nothing. Send `prepare` back, with that `machine`, with the start jus
 
 `POST /fleet/v1/assistants` starts a session for a project on GitHub (`owner/repo`, or a folder in it) on a remote Mac: an assistant is told
 its news as sessions are told each other's messages, which works [on macOS](#messages) only. It never starts on your own
-machine, and it needs a fleet server at a public https URL (Claude Code doesn't take a pinned certificate) and a folder that Claude Code trusts
+machine, unless [that is the only one](#on-one-mac-with-only-the-pool), and it needs a fleet server at a public https URL (Claude Code doesn't take a pinned certificate; on one Mac it isn't needed) and a folder that Claude Code trusts
 already, a fresh clone, or your yes to trust it (`prepare`). When something keeps it from starting, no list stays behind.
 
 **Until you say yes it only reads**, and two things hold it to that, each by itself:
@@ -3658,6 +3663,37 @@ own row under *Needs input*. With a flag of its own it says both: `2 questions �
 
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
 stopped or failed, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
+
+### On one Mac, with only the pool
+
+An assistant needs no second machine. Where there is only the pool, `pooltime assistant` says what turning the session list on does and
+asks once. Your yes turns on, for this Mac alone:
+
+- **the fleet server**, inside the pool's own process, on `127.0.0.1:3470` (`[fleet]` in `config.toml`). The pool takes it in without a pause;
+- **this Mac** as its one machine, and an admin view of it. Each has a token of its own, in `agent.toml` and `view.toml` in
+  `~/.pooltime/fleet/`, which only you can read;
+- **the agent**, as a second background service. Its clean-up is off (`[cleanup] mode = "off"`): nothing of yours is removed unasked.
+
+Nothing listens beyond this Mac. Claude Code doesn't take the server's own certificate, so sessions reach the fleet's tools through the
+agent's relay on `127.0.0.1:3466`, which passes them on encrypted. They show it a key that is of no use anywhere else, never a token.
+Your sessions go on reaching the pool directly.
+
+It works while this Mac is awake. Asleep, nothing is lost: it goes on after.
+
+It is turned on only where the pool runs as a background service (`pooltime service install`), both ports are free and Claude Code is new
+enough; else it says what is in the way, and changes nothing. If it stops halfway, or you stop it with `Ctrl+C`, all of it is taken back; after a crash, the next `pooltime assistant` or `pooltime fleet off` does that. It needs a Mac, as
+[messages between sessions](#messages) do. A machine that is in a fleet already is left as it is.
+
+`pooltime fleet off` takes it back: it says what goes and asks (`--yes` doesn't).
+
+| Goes | Stays |
+|---|---|
+| the agent's service, the fleet server and its `[fleet]` settings (but what you set there from a view, which does nothing while it is off) | the pool, its accounts and its other settings |
+| every token, also on the server: what else joined can't reach this Mac any more | your sessions |
+| what the agent put into your Claude Code profile: the `pooltime-fleet` tools and `crossSessionInbound`. A file that nobody changed meanwhile is again as it was, to the byte | what you said yes to for an assistant: that Claude Code trusts the folder, and the pooltime plugin |
+| the assistants: each is turned off first, as from [its box](#setting-up-an-assistant) | their lists with what you wrote to them, in `~/.pooltime/fleet/fleet.db`. Turned on again, they are there |
+
+It does nothing to a fleet that was set up in another way, or that this Mac joined since: what belongs to that stays.
 
 ### The state of a request
 

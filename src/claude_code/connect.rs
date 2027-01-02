@@ -32,7 +32,7 @@ use super::scrub::{context_is_managed, CONTEXT_KEY};
 use super::statusline::{install as install_statusline, restore as restore_statusline};
 use super::{apply, clear, is_connected, patch_json_keys, EnvBlock, Profile};
 use crate::config::{Config, Paths, ProfileRef};
-use crate::fsutil::WriteOutcome;
+use crate::fsutil::{Busy, WriteOutcome};
 use crate::providers::ProviderId;
 use crate::server::health::{probe, probe_addr, Probe};
 use crate::server::models_route::build_listing;
@@ -232,7 +232,7 @@ fn sync_profile(
         return Ok(env);
     }
     let keys = [CACHE_KEY, SERVERS_KEY];
-    let cached = patch_json_keys(&p.claude_json, NEW_FILE_MODE, &keys, |obj| {
+    let cached = patch_json_keys(&p.claude_json, NEW_FILE_MODE, &keys, Busy::WRITE, |obj| {
         let rows = fable.as_ref().is_some_and(|f| refresh_rows(obj, f));
         let entry = mcp.is_some_and(|(url, token)| super::mcp::refresh_entry(obj, url, token));
         rows || entry

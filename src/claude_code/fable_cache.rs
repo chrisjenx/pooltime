@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use super::pins::{newest_fable, Newest};
 use super::{patch_json_keys, Profile};
-use crate::fsutil::WriteOutcome;
+use crate::fsutil::{Busy, WriteOutcome};
 
 /// The `.claude.json` key holding the cached picker rows; the only one this module parses.
 pub(super) const CACHE_KEY: &str = "additionalModelOptionsCache";
@@ -26,7 +26,7 @@ pub fn rewrite_fable_rows(p: &Profile, catalog: &[Value]) -> anyhow::Result<Writ
     let Some(fable) = newest_fable(catalog) else {
         return Ok(WriteOutcome::Unchanged);
     };
-    patch_json_keys(&p.claude_json, 0o600, &[CACHE_KEY], |obj| {
+    patch_json_keys(&p.claude_json, 0o600, &[CACHE_KEY], Busy::WRITE, |obj| {
         refresh_rows(obj, &fable)
     })
 }

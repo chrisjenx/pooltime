@@ -626,6 +626,18 @@ pub fn uninstall(
     Ok((had, pending))
 }
 
+/// Whether the service of `job` is this pooltime home's: its definition says so, or, when that is gone,
+/// its launcher still runs here.
+pub(crate) fn runs_from(job: &Job, env: &Env) -> bool {
+    match std::fs::read_to_string(definition_path(job, env)) {
+        Ok(d) => program(&d).as_deref() == Some(&*slots::launcher_bin(&env.paths.fleet_dir())),
+        Err(_) => {
+            let lock = env.paths.fleet_dir().join("launcher.lock");
+            lock.exists() && matches!(crate::fsutil::FileLock::try_acquire(&lock), Ok(None))
+        }
+    }
+}
+
 /// Wait until no launcher runs in `fleet`; whether none does.
 fn launcher_gone(fleet: &Path) -> bool {
     let lock = fleet.join("launcher.lock");
