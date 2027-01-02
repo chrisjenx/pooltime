@@ -132,6 +132,16 @@ class NeedsTest {
         assertTrue(readNeed(s.copy(dialog = "d2"), Need.Dialog("d2"), peek).shut != null)
     }
 
+    /** Choices that come with a picture of what they would look like are picked where that shows. */
+    @Test
+    fun aDialogWithPreviewsIsAnsweredOnlyInTheSession() {
+        val questions = listOf(AskedQuestion("Which layout?", options = listOf(AskedOption("One page", preview = "[====]"), AskedOption("Two steps"))))
+        val r = readNeed(s.copy(dialog = "d1"), Need.Dialog("d1"), Peek(question = OpenQuestion("d1", questions)))
+        assertEquals("Which layout?", r.title)
+        assertTrue(r.shut!!.contains("previews"), r.shut)
+        assertNull(r.call)
+    }
+
     @Test
     fun anOfflineOrMovingMachineSaysSo() {
         assertTrue(readNeed(s.copy(offlineSince = 5), needOf(s)!!, asking("…")).shut!!.contains("mini is offline"))

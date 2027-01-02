@@ -332,7 +332,12 @@ data class AskedQuestion(
 )
 
 @Serializable
-data class AskedOption(val label: String = "", val description: String? = null)
+data class AskedOption(
+    val label: String = "",
+    val description: String? = null,
+    /** What it would look like, where Claude Code shows that beside it. This app doesn't. */
+    val preview: String? = null,
+)
 
 /** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
 @Serializable

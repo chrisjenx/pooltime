@@ -164,7 +164,9 @@ fun readNeed(s: FleetSession, need: Need, peek: Peek): NeedRead {
             val q = peek.question?.takeIf { it.toolUseId == need.id && it.questions.isNotEmpty() }
             val belongs = peek.belongs.firstOrNull()
             if (q == null) NeedRead(need, "A question", shut = "$ONLY_THERE its question can't be read here.")
-            else NeedRead(
+            else if (q.questions.any { one -> one.options.any { !it.preview.isNullOrEmpty() } }) {
+                NeedRead(need, withoutMarks(q.questions.first().question), shut = "$ONLY_THERE its choices come with previews that only the session can show.")
+            } else NeedRead(
                 need, withoutMarks(q.questions.first().question), belongs?.said.orEmpty(), pictures = pictures(belongs?.shown.orEmpty()), call = callOf(q),
                 shown = q.questions.map { one -> ShownQuestion(one.question, one.options.map { ShownOption(it.label, it.description) }) },
             )

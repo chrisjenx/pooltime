@@ -2736,6 +2736,7 @@ mod tests {
                 "reply_once",
                 "reply_as_shown",
                 "reply_after",
+                "peek_wrote",
                 "remove_away",
             ]
         );
@@ -2757,6 +2758,7 @@ mod tests {
                 "reply_once",
                 "reply_as_shown",
                 "reply_after",
+                "peek_wrote",
                 "remove_away"
             ])
         );
