@@ -4015,10 +4015,10 @@ mod tests {
         let state = flag_fleet(d.path(), &fake).await;
         asks_on(&state, "mini-2", "s2");
         a_tick().await;
-        assert_eq!(questions(&fake), 0, "it may be old");
+        assert_eq!(asked(&fake), 0, "it may be old");
         lead_has(&state, "s2", true);
         a_tick().await;
-        assert_eq!(questions(&fake), 0);
+        assert_eq!(asked(&fake), 0);
         lead_has(&state, "s2", false);
         told(&fake, 1).await;
         // They know now.
@@ -4026,7 +4026,7 @@ mod tests {
         a_tick().await;
         lead_has(&state, "s2", false);
         a_tick().await;
-        assert_eq!(questions(&fake), 1);
+        assert_eq!(asked(&fake), 1);
     }
 
     #[tokio::test]
@@ -4040,13 +4040,13 @@ mod tests {
         lead_has(&state, "s0", true);
         // They leave.
         tokio::time::sleep(Duration::from_millis(4000)).await;
-        assert_eq!(questions(&fake), 0);
+        assert_eq!(asked(&fake), 0);
         let sender = state.push.sender.as_ref().unwrap();
         assert!(sender.lock().await.held.is_empty());
         lead_has(&state, "s0", false);
         told(&fake, 1).await;
         a_tick().await;
-        assert_eq!(questions(&fake), 1);
+        assert_eq!(asked(&fake), 1);
     }
 
     #[tokio::test]

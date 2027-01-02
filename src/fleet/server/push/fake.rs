@@ -110,8 +110,11 @@ pub(crate) fn register_phone_with(auth: &FleetAuth, prefs: Option<&super::PushPr
         .unwrap();
 }
 
+/// What the fake's handler shares with its [`FakeFcm`].
+type Shared = (Arc<Mutex<Vec<Value>>>, Refused, Arc<AtomicBool>);
+
 async fn handle(
-    State((sent, refused, busy)): State<(Arc<Mutex<Vec<Value>>>, Refused, Arc<AtomicBool>)>,
+    State((sent, refused, busy)): State<Shared>,
     uri: Uri,
     body: String,
 ) -> axum::response::Response {
