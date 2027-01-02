@@ -113,7 +113,8 @@ class StateSyncTest {
                         val second = if (again.incrementAndGet() <= AGAIN) runCatching { once(port, seed) } else null
                         val verdict = when {
                             second == null -> "was not run again"
-                            second.getOrElse { it.toString() } == null -> "did not fail again"
+                            second.isFailure -> "could not be run again"
+                            second.getOrNull() == null -> "did not fail again"
                             else -> "failed again"
                         }
                         tell("AGAIN $seed $verdict\n${second?.getOrNull().orEmpty()}")
@@ -287,8 +288,9 @@ class StateSyncTest {
     }
 
     /**
-     * What was sent here: words of the owner's ([card] null), or the answer to a card. [shown]: the dialog the open
-     * conversation had for its session then. [unaware]: the phone could not know what the session was at when the words got there.
+     * What was sent here: words of the owner's ([card] null), or the answer to a card. [shown]: the dialog that the app
+     * sends such words into on purpose, if the open conversation had one then. [unaware]: the phone may not have known what
+     * the session was at when the words got there.
      */
     private class Sent(val id: String, val text: String, val session: String, val card: String?, val at: Long, val shown: String?, var unaware: Boolean)
 
@@ -309,9 +311,10 @@ class StateSyncTest {
         private val foreground = MutableStateFlow(true)
         private val sent = mutableListOf<Sent>()
 
-        /** The phone's connection hangs, and the machines that say nothing. */
+        /** The phone's connection hangs, the machines that say nothing, and when the last of that ended. */
         private var hangs = false
         private val silent = mutableSetOf<String>()
+        private var heardAgain = -CROSSES
 
         /** When each session began to ask, by its name: what is written in that very moment can't know of it. */
         private val asked = mutableListOf<Pair<String, Long>>()
@@ -357,16 +360,7 @@ class StateSyncTest {
 
         suspend fun rig(what: String, vararg with: Pair<String, Any>): JsonObject = withContext(Dispatchers.IO) {
             if (what == "ask" || what == "plan") asked += with.first().second.toString() to began.elapsedNow().inWholeMilliseconds
-            if (what == "net") when (with.first().second) {
-                "up", "down" -> hangs = false
-                "stall" -> {
-                    hangs = true
-                    // What is on its way now gets there when the connection goes on.
-                    val onTheirWay = outbox.messages.value.filter { it.state != OutState.Taken }.mapTo(HashSet()) { it.id }
-                    for (s in sent) if (s.id in onTheirWay) s.unaware = true
-                }
-            }
-            if (what == "silent") with.first().second.toString().let { if (with.last().second == true) silent += it else silent -= it }
+            hears(what, with.toMap())
             if (what != "truth") note("$what ${with.joinToString(" ") { "${it.first}=${it.second}" }}")
             tell(buildJsonObject {
                 put("do", what)
@@ -375,6 +369,21 @@ class StateSyncTest {
         }
 
         suspend fun truth() = rig("truth")
+
+        /** What the step [what] does to what the phone knows. */
+        private fun hears(what: String, with: Map<String, Any>) {
+            val behind = hangs || silent.isNotEmpty()
+            when (what) {
+                "net" -> if (with["mode"] != "cut") hangs = with["mode"] == "stall"
+                "silent" -> with["m"].toString().let { if (with["on"] == true) silent += it else silent -= it }
+            }
+            if (behind && !hangs && silent.isEmpty()) heardAgain = began.elapsedNow().inWholeMilliseconds
+            val lost = what == "server_restarts" || (what == "net" && with["mode"] in listOf("stall", "cut")) || (what == "silent" && with["on"] == true)
+            if (!lost) return
+            // What is on its way gets there later, or again. What is held back for a question is not on its way.
+            val onTheirWay = outbox.messages.value.filter { it.state != OutState.Taken && !it.waited && !it.refused }.mapTo(HashSet()) { it.id }
+            for (s in sent) if (s.id in onTheirWay) s.unaware = true
+        }
 
         private suspend fun <T> main(block: suspend () -> T): T = withContext(Dispatchers.Main) { block() }
 
@@ -414,9 +423,12 @@ class StateSyncTest {
             val before = outbox.messages.value.mapTo(HashSet()) { it.id }
             // What the screen has of its session, which is what the app goes by; it stays while the list has none.
             val seen = vm?.ui?.value?.session
+            // Words go into a question on purpose only without a hook and where it takes words at all (`heldByQuestion`).
+            val into = seen?.dialog?.takeIf { seen.dialogHook == null && vm?.transcript?.value?.takesNoText != true }
             block()
             for (m in outbox.messages.value.filter { it.id !in before }) {
-                sent += Sent(m.id, m.text, m.session, m.card, began.elapsedNow().inWholeMilliseconds, seen?.dialog, hangs || seen?.machine in silent)
+                val now = began.elapsedNow().inWholeMilliseconds
+                sent += Sent(m.id, m.text, m.session, m.card, now, into, hangs || seen?.machine in silent || now - heardAgain < CROSSES)
                 note("PHONE sends '${m.text}' to ${m.session}${m.card?.let { " for $it" }.orEmpty()}")
             }
         }
@@ -648,7 +660,7 @@ class StateSyncTest {
     }
 
     private companion object {
-        /** So many failed seeds run once more: a run in which all fail still ends in time. */
+        /** So many failed seeds run once more, not every one when all is broken. */
         const val AGAIN = 10
 
         const val ROUNDS = 2

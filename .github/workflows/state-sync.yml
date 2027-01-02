@@ -13,6 +13,10 @@ on:
 
 permissions: {}
 
+# One at a time, so that two runs don't both open the issue.
+concurrency:
+  group: state-sync-${{ github.ref }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -76,6 +80,8 @@ jobs:
           name: state-sync
           path: ${{ runner.temp }}/left
           if-no-files-found: ignore
+          # A rerun of the job replaces what the first left.
+          overwrite: true
 
   # The only job that may write issues, and it runs none of what was built.
   report:
