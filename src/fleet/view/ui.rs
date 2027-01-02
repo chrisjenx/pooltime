@@ -717,6 +717,15 @@ pub struct Link {
     pub bold: bool,
 }
 
+/// So many columns `text` has on the screen: letter by letter, as it is drawn, and what can't be
+/// drawn left out.
+pub(super) fn cols(text: &str) -> usize {
+    (Span::raw(text).styled_graphemes(Style::new()))
+        .filter(|g| !g.symbol.contains(char::is_control))
+        .map(|g| g.symbol.width())
+        .sum()
+}
+
 /// Whether a PR link from an agent may be shown and opened: a plain web link only. Anything else
 /// could carry terminal escapes into the OSC 8 sequence, or hand the browser opener a `file://`
 /// URL or an option (`-…`).
@@ -1833,7 +1842,7 @@ impl Hit {
             let spot = rows.get(usize::from(y)).copied().flatten();
             return spot.map_or(Pointer::Nothing, Pointer::Start);
         }
-        let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.width() as u16;
+        let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + cols(&l.text) as u16;
         if let Some(rows) = &self.page {
             let spot = rows.get(usize::from(y)).cloned().flatten();
             if let Some(l) = self.links.iter().find(on) {

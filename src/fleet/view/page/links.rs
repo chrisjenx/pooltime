@@ -11,13 +11,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use ratatui::style::{Color, Style};
+use ratatui::style::Color;
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
 
 use super::super::app::App;
 use super::super::links::{self, Target};
-use super::super::ui::Link;
+use super::super::ui::{cols, Link};
 use super::super::wrapped;
 use super::message::NONE;
 use crate::fleet::proto::FleetSession;
@@ -37,8 +36,8 @@ type Paths = Arc<Vec<(Range<usize>, String)>>;
 pub struct Cache {
     /// By the session's folder and the text.
     found: HashMap<(String, String), Paths>,
-    /// A `file://` address, and what opens that file.
-    opens: HashMap<String, String>,
+    /// Whether the file of a `file://` address is on this machine.
+    here: HashMap<String, bool>,
 }
 
 /// An address with the session whose words name it.
@@ -63,12 +62,13 @@ fn nowhere(cwd: &str) -> Target {
 
 /// The paths in `text`, for a session in `cwd`.
 fn search(text: &str, cwd: &str) -> Vec<(Range<usize>, String)> {
-    // A quote ends no path, and the page puts its own around what was said.
-    let text = text.replace(['“', '”', '‘', '’'], " ");
+    // A quote ends no path, and the page puts these around what was said. Not `’`: a name has it.
+    let text = text.replace(['“', '”'], " ");
     let b = text.as_bytes();
     // What stands in a web address is none: `http://localhost:8080/a.html`.
     let in_address = |at: usize| {
-        let word = text[..at].rsplit(char::is_whitespace).next();
+        let ends = |c: char| c.is_whitespace() || "\"'()[]{}<>,".contains(c);
+        let word = text[..at].rsplit(ends).next();
         word.is_some_and(|w| w.contains("://"))
     };
     // `[name](address)` as it was written: a name that stands for something else is none of it.
@@ -158,31 +158,39 @@ impl<'a> Files<'a> {
     }
 }
 
+/// Whether the file of a `file://` address is on this machine.
+fn is_here(path: &str) -> bool {
+    let Some(path) = links::decode(path.as_bytes()).and_then(|p| String::from_utf8(p).ok()) else {
+        return true;
+    };
+    // A Mac has no files under `/home`, and takes long to say so.
+    let away = cfg!(target_os = "macos") && path.starts_with("/home/");
+    !away && std::path::Path::new(&path).exists()
+}
+
 /// What opens the file of `url`. A session on this machine may name a file that is on another: that
 /// one is asked for through the fleet server, which looks for it there. Only the links in sight are
-/// looked up, each once: some folders take long to say that a file is not in them.
+/// looked up, each file once.
 pub fn opens(app: &App, (url, session): &Url) -> String {
     let (Some(path), Some(page)) = (url.strip_prefix("file://"), &app.lists.page) else {
         return url.clone();
     };
-    if let Some(known) = page.paths.borrow().opens.get(url) {
-        return known.clone();
+    let known = page.paths.borrow().here.get(url).copied();
+    let here = known.unwrap_or_else(|| {
+        let here = is_here(path);
+        page.paths.borrow_mut().here.insert(url.clone(), here);
+        here
+    });
+    if here {
+        return url.clone();
     }
-    let away = || {
-        let path = links::decode(path.split(['?', '#']).next()?.as_bytes())?;
-        let path = String::from_utf8(path).ok()?;
-        if std::path::Path::new(&path).exists() {
-            return None;
-        }
+    // Asked for each time: a link server comes and goes with its session.
+    let served = || {
         let s = super::data::session(app, session)?;
-        let links = app.links.as_ref()?;
-        let target = links.target(&s.machine, &s.info.session_id, &s.info.cwd)?;
-        links::address(&path, &target).map(|(url, _)| url)
+        let base = app.links.as_ref()?.base(&s.machine, &s.info.session_id)?;
+        Some(format!("{base}{path}"))
     };
-    let opens = away().unwrap_or_else(|| url.clone());
-    let mut cache = page.paths.borrow_mut();
-    cache.opens.insert(url.clone(), opens.clone());
-    opens
+    served().unwrap_or_else(|| url.clone())
 }
 
 /// A mark is a span's underline colour, which the page has no other use for.
@@ -259,14 +267,6 @@ pub fn carry(rows: &mut [Vec<Span<'static>>], source: &str, found: &[(Range<usiz
     }
 }
 
-/// So many columns `span` has on the screen: letter by letter, and what can't be drawn left out.
-fn drawn(span: &Span) -> usize {
-    (span.styled_graphemes(Style::new()))
-        .filter(|g| !g.symbol.contains(char::is_control))
-        .map(|g| g.symbol.width())
-        .sum()
-}
-
 /// The links of the marked characters in `lines`, which are drawn from the screen's top left, and
 /// the lines without their marks.
 pub fn take(app: &App, lines: &mut [Line<'static>], urls: &[Url], width: usize) -> Vec<Link> {
@@ -274,7 +274,7 @@ pub fn take(app: &App, lines: &mut [Line<'static>], urls: &[Url], width: usize) 
     for (y, line) in lines.iter_mut().enumerate() {
         let mut x = 0;
         for s in &mut line.spans {
-            let wide = drawn(s);
+            let wide = cols(&s.content);
             let url = number(s.style.underline_color).and_then(|n| urls.get(n));
             if let Some(url) = url.filter(|_| x + wide <= width && wide > 0) {
                 out.push(Link {

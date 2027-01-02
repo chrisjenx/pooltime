@@ -223,7 +223,7 @@ fn a_file_of_another_machine_is_asked_for_there() {
         return;
     }
     let mut p = asking(
-        &format!("{here} and /Users/me/away.md"),
+        &format!("{here} and /Users/me/a#b.md"),
         "Yes",
         "",
         (200, 40),
@@ -235,9 +235,13 @@ fn a_file_of_another_machine_is_asked_for_there() {
         urls,
         [
             format!("file://{here}"),
-            "http://l/mini-1/s-assistant/Users/me/away.md".to_owned(),
+            "http://l/mini-1/s-assistant/Users/me/a%23b.md".to_owned(),
         ]
     );
+    // Its link server may be another one later.
+    p.app.links = Some(Links::fixed("http://m"));
+    let urls: Vec<String> = links_of(&mut p).into_keys().collect();
+    assert_eq!(urls[1], "http://m/mini-1/s-assistant/Users/me/a%23b.md");
 }
 
 /// What goes to the terminal: the frame as it is, the links on it, and none where one was.
@@ -298,6 +302,9 @@ fn a_named_link_opens_its_address_and_nothing_else() {
         - [app.rs](src/my%20dir/app.rs)\n\
         - [notes.md](/etc/x/notes.md)\n\
         - [Makefile](Makefile)\n\
+        - [page.tsx](src/app/(auth)/page.tsx)\n\
+        - [notes](docs/t.md \"The title\")\n\
+        - /tmp/Bob’s.md and {\"url\":\"https://x.com\",\"file\":\"/tmp/j.md\"}\n\
         - http://localhost:8080/docs/index.html and https://x.com/?file=docs/q.md\n\n\
         | docs/h.md | x |\n|---|---|\n| y | z |";
     let belongs = Belongs {
@@ -320,6 +327,9 @@ fn a_named_link_opens_its_address_and_nothing_else() {
         (at("/etc/x/notes.md"), "notes.md".to_owned()),
         (at("/Users/me/shop/Makefile"), "Makefile".to_owned()),
         (at("/Users/me/shop/docs/h.md"), "docs/h.md".to_owned()),
+        (at("/Users/me/shop/docs/t.md"), "notes".to_owned()),
+        (at("/tmp/Bob%E2%80%99s.md"), "/tmp/Bob’s.md".to_owned()),
+        (at("/tmp/j.md"), "/tmp/j.md".to_owned()),
     ]);
     assert_eq!(links_of(&mut p), want, "{}", p.screen());
 }

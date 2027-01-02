@@ -174,7 +174,10 @@ fn marked(line: &str, strong: bool, files: &mut Files, out: &mut Text) {
             let web = to.starts_with("http");
             // The name stands for the address, and is no path of its own: it opens the file
             // there, if that is one.
-            let link = files.address(to).filter(|_| !web).unwrap_or(NONE);
+            // Not where the address was cut at a bracket of its own, or goes on to a title.
+            let file = to.split(" \"").next().unwrap_or_default();
+            let cut = file.matches('(').count() != file.matches(')').count();
+            let link = files.address(file).filter(|_| !web && !cut).unwrap_or(NONE);
             out[from..].iter_mut().for_each(|c| c.2 = Some(link));
             if web && label.trim_matches('`') != to {
                 let to = format!(" ({to})");

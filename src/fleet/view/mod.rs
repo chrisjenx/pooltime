@@ -1580,7 +1580,7 @@ fn paint_links<W: Write>(
         if left.is_some_and(|c| c.symbol().width() > 1) {
             x -= 1;
         }
-        let end = l.x.saturating_add(l.text.width() as u16);
+        let end = l.x.saturating_add(ui::cols(&l.text) as u16);
         let mut out = Vec::new();
         while x < end {
             let Some(cell) = frame.cell((x, l.y)) else {
