@@ -1,0 +1,596 @@
+[
+  {
+    "method": "GET",
+    "path": "/app"
+  },
+  {
+    "method": "GET",
+    "path": "/app/1.71.0?offset=0&len=10"
+  },
+  {
+    "method": "POST",
+    "path": "/assistants",
+    "body": {
+      "profile": "claude",
+      "project": "example/app",
+      "machine": "mini-1",
+      "prepare": {
+        "trust": "/w/shop",
+        "plugin": true
+      },
+      "keep": true
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/assistants/check",
+    "body": {
+      "project": "example/app",
+      "profile": "claude",
+      "machine": "mini-1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/dialogs/begun",
+    "body": {
+      "session": "s1",
+      "dialog": "t1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/dispatch",
+    "body": {
+      "repo": "",
+      "name": "try it",
+      "prompt": "Try it",
+      "attach": false,
+      "images": [],
+      "folder": true
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/dispatch",
+    "body": {
+      "repo": "app",
+      "subdir": "web",
+      "name": "fix login",
+      "prompt": "Fix it",
+      "machine": "mini-1",
+      "attach": false,
+      "images": [
+        {
+          "id": 1,
+          "ext": "png",
+          "data": "aGk="
+        }
+      ],
+      "profile": "claude",
+      "model": "sonnet",
+      "effort": "low"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/events"
+  },
+  {
+    "method": "GET",
+    "path": "/files/mini-1?path=%2FUsers%2Fme%2Fsrc%2Fapp%2FREADME.md&session=s1&offset=0&len=10"
+  },
+  {
+    "method": "POST",
+    "path": "/join",
+    "body": {
+      "code": "0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/lists"
+  },
+  {
+    "method": "GET",
+    "path": "/lists/l1"
+  },
+  {
+    "method": "POST",
+    "path": "/lists/l1",
+    "body": {
+      "running": "off",
+      "unapproved": true
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/lists/l1",
+    "body": {
+      "running": "paused"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/lists/l1/messages",
+    "body": {
+      "text": "And the footer",
+      "send_id": "send-3",
+      "about": "R1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/lists/l1/questions/Q2/answer",
+    "body": {
+      "shown": {
+        "text": "Delete the 340 test orders?",
+        "options": [
+          {
+            "label": "Delete them for good"
+          },
+          {
+            "label": "No"
+          }
+        ],
+        "run": {
+          "text": "shop orders",
+          "on": "mini-1"
+        },
+        "for_good": true
+      },
+      "picked": 1
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/lists/l1/questions/Q2/answer",
+    "body": {
+      "shown": {
+        "text": "Delete the 340 test orders?",
+        "options": [
+          {
+            "label": "Delete them for good"
+          },
+          {
+            "label": "No"
+          }
+        ],
+        "run": {
+          "text": "shop orders",
+          "on": "mini-1"
+        },
+        "for_good": true
+      },
+      "words": "neither"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/lists/l1/setup/approve",
+    "body": {
+      "shown": {
+        "how": "your last merge went this way",
+        "stages": [
+          {
+            "name": "building",
+            "group": "moving",
+            "kinds": [
+              "bug"
+            ]
+          },
+          {
+            "name": "merge it",
+            "group": "yours",
+            "area": "merge"
+          },
+          {
+            "name": "merged",
+            "group": "done",
+            "check": "pr-merged"
+          }
+        ],
+        "levels": [
+          {
+            "area": "merge",
+            "name": "Merging",
+            "level": "some",
+            "does": "It merges fixes once all checks are green, and tells you. Anything else it still asks you about.",
+            "why": "you merged #7 as it was",
+            "kept": false,
+            "suggests": {
+              "level": "all",
+              "does": "It merges everything once all checks are green and another session has reviewed it, and tells you."
+            }
+          },
+          {
+            "area": "release",
+            "name": "Releases",
+            "level": "ask",
+            "does": "It asks you before every release.",
+            "why": "",
+            "kept": false
+          },
+          {
+            "area": "look",
+            "name": "Visible changes",
+            "level": "ask",
+            "does": "It shows you pictures first, also for a fix.",
+            "why": "",
+            "kept": false
+          },
+          {
+            "area": "start",
+            "name": "Starting work",
+            "level": "ask",
+            "does": "What it finds waits for you. What you ask for starts at once.",
+            "why": "",
+            "kept": false
+          },
+          {
+            "area": "cleanup",
+            "name": "Cleaning up",
+            "level": "some",
+            "does": "It removes its own finished sessions, never yours.",
+            "why": "",
+            "kept": false
+          },
+          {
+            "area": "money",
+            "name": "Spending money",
+            "level": "ask",
+            "does": "It asks you before it spends anything beyond your Claude plan.",
+            "why": "",
+            "kept": false
+          },
+          {
+            "area": "irreversible",
+            "name": "Can't be undone",
+            "level": "ask",
+            "does": "It asks you before each thing that can't be undone, such as deleting data.",
+            "why": "",
+            "kept": false
+          }
+        ],
+        "from": "3 open issues",
+        "found": [
+          {
+            "title": "Coupon",
+            "words": "A coupon counts once",
+            "link": "https://github.com/acme/shop/issues/7"
+          }
+        ],
+        "sessions": [
+          {
+            "id": "own1",
+            "name": "Shop: own1",
+            "watch": false,
+            "why": "you write in it"
+          }
+        ]
+      },
+      "levels": [
+        {
+          "area": "merge",
+          "level": "all",
+          "does": "It merges everything once all checks are green and another session has reviewed it, and tells you."
+        }
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/lists/l1/setup/wrong",
+    "body": {
+      "text": "We release on Fridays",
+      "send_id": "send-4"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/moves/m1/abort"
+  },
+  {
+    "method": "POST",
+    "path": "/presence",
+    "body": {
+      "focused": true,
+      "idle_ms": 0,
+      "view": "view-1",
+      "app": true
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/push"
+  },
+  {
+    "method": "POST",
+    "path": "/push/prefs",
+    "body": {
+      "token": "token-1",
+      "prefs": {
+        "needs_input": true,
+        "finished": true,
+        "reminders": true,
+        "reminder_minutes": 15,
+        "draws": true,
+        "clears": true
+      }
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/push/register",
+    "body": {
+      "token": "token-1",
+      "platform": "android",
+      "prefs": {
+        "needs_input": true,
+        "finished": true,
+        "reminders": true,
+        "reminder_minutes": 15,
+        "draws": true,
+        "clears": true
+      }
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/push/unregister",
+    "body": {
+      "token": "token-1"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sessions"
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/automated",
+    "body": {
+      "automated": true
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sessions/s1/files?q=main"
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/model",
+    "body": {
+      "model": "sonnet",
+      "effort": "low"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/move",
+    "body": {
+      "to": "mini-2",
+      "force": true
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/needs-you",
+    "body": {
+      "dismiss": true,
+      "since": 1796073776760
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/news",
+    "body": {
+      "seen": 1796073776760000
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/peek",
+    "body": {
+      "tools": 1
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/pin",
+    "body": {
+      "pinned": true
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sessions/s1/prompt"
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/prompt",
+    "body": {
+      "id": "p1",
+      "digest": "d1",
+      "decision": "allow"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/prompt",
+    "body": {
+      "id": "p1",
+      "digest": "d1",
+      "decision": "deny",
+      "words": "not that folder"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/remove"
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/rename",
+    "body": {
+      "name": "new name"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/reply",
+    "body": {
+      "text": "SQLite",
+      "images": [],
+      "send_id": "send-1",
+      "dialog": "t1",
+      "answers": [
+        {
+          "question": "Which store?",
+          "picked": [
+            "SQLite"
+          ],
+          "words": "the file"
+        }
+      ],
+      "shown": [
+        {
+          "question": "Which store?",
+          "options": [
+            {
+              "label": "SQLite",
+              "description": "One file"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/reply",
+    "body": {
+      "text": "look",
+      "images": [
+        {
+          "id": 1,
+          "ext": "png",
+          "data": "aGk="
+        }
+      ],
+      "send_id": "send-0",
+      "tried_ms_ago": 5
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/reply",
+    "body": {
+      "text": "yes",
+      "images": [],
+      "send_id": "send-2",
+      "answers": [
+        {
+          "question": "Shall I merge it?",
+          "picked": [
+            "yes"
+          ]
+        }
+      ],
+      "after": {
+        "id": "u1",
+        "line": "Shall I merge it?"
+      }
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/rewind",
+    "body": {
+      "message_uuid": "0b1c0000-0000-4000-8000-000000000003",
+      "mode": "both",
+      "force": true,
+      "dry_run": true
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/sessions/s1/rewind-points"
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/stop"
+  },
+  {
+    "method": "GET",
+    "path": "/sessions/s1/transcript?after=10"
+  },
+  {
+    "method": "GET",
+    "path": "/sessions/s1/transcript_page?before=10&agent=a1&limit=50"
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/uploads",
+    "body": {
+      "name": "clip.mp4",
+      "size": 5,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mime": "video/mp4"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/tunnels",
+    "body": {
+      "machine": "mini-1",
+      "port": 3000,
+      "session_id": "s1",
+      "any_port": true
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/uploads/u1"
+  },
+  {
+    "method": "GET",
+    "path": "/uploads/u1"
+  },
+  {
+    "method": "PUT",
+    "path": "/uploads/u1/chunks/0"
+  },
+  {
+    "method": "POST",
+    "path": "/uploads/u1/finish"
+  },
+  {
+    "method": "GET",
+    "path": "/weights"
+  },
+  {
+    "method": "POST",
+    "path": "/weights",
+    "body": {
+      "project": "app",
+      "weight": "heavy"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/weights",
+    "body": {
+      "project": "app",
+      "weight": 2.5
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/weights",
+    "body": {
+      "project": "app",
+      "weight": null
+    }
+  }
+]

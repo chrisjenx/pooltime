@@ -53,6 +53,7 @@ mod journal;
 mod mcp;
 mod mgmt_api;
 mod mobile_fixtures;
+mod mobile_requests;
 mod models_route;
 mod move_e2e;
 mod plugin_cli;
