@@ -144,7 +144,7 @@ Troubleshooting:
 | Revoked a phone | `pooltime server revoke phone` also drops its push tokens |
 | Settings says the server is "too old for remote push" | upgrade pooltime on the fleet server |
 | The server log says FCM answered 404 | `project_id` in the service account does not match the Firebase project; no tokens are dropped |
-| A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) pushes are dropped, not queued (flags and news wait) |
+| A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) finishes are dropped, not queued (questions, flags and news wait) |
 | `PushNotification` says "Mobile push not sent", and nothing comes | the session needs an up-to-date pooltime plugin, with an up-to-date pooltime on its machine and the server, and the fleet must list it: `claude` in a terminal and `claude -p` runs are not listed |
 
 ## Flags and news
@@ -202,8 +202,11 @@ send it.
 - A reminder waits until it has been there for 10 minutes, counted from the first of several news. A finish within 10 minutes after it is left out on a phone that still shows the news: it would replace what you
   should read. A phone where the news was replaced or removed, or never came, gets the finish.
 
-`min_interval` counts per phone and session. A flag or news within it waits. A question or finish
-that repeats within it is dropped.
+`min_interval` counts per phone and session. A question, flag or news within it waits. A finish that repeats within
+it is dropped.
+
+A question that the interval, a device's limit, an FCM backoff or a failed send holds back goes later, while the
+session still waits (after a failed send: a minute later, then at longer and longer intervals).
 
 ## While you are at a view: quiet
 
