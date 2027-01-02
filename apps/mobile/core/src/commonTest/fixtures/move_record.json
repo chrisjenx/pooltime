@@ -1,0 +1,20 @@
+{
+  "id": "m1",
+  "session_id": "s1",
+  "from": "mini-1",
+  "to": "mini-2",
+  "state": "aborted",
+  "detail": "given up",
+  "error": "the target is offline",
+  "created_at": "2026-12-01T10:00:00Z",
+  "updated_at": "2026-12-01T10:01:00Z",
+  "committed_at": null,
+  "target_started": false,
+  "source_done": false,
+  "target_done": false,
+  "force": false,
+  "name": "",
+  "uploaded_at": null,
+  "source_sent_at": null,
+  "target_sent_at": null
+}

@@ -118,7 +118,7 @@ class ProtocolFixturesTest {
         val flagged = snap.sessions.filter { it.needsYou != null }
         assertEquals(listOf("device tests", "mock review"), flagged.map { it.name })
         assertEquals(NeedsYou("Plug in your iPhone", blocked = false, FlagSource.Agent, since = 1796048576760), flagged[0].needsYou)
-        assertEquals(NeedsYou("Send feedback on the cart mock", blocked = true, FlagSource.Shell, "b1", since = 1796071376760), flagged[1].needsYou)
+        assertEquals(NeedsYou("Send feedback on the cart mock", blocked = true, FlagSource.Shell, "b1", since = 1796071376760, ended = true), flagged[1].needsYou)
         assertEquals("Plug in your iPhone · still working", flagLine(flagged[0], true)?.let { it.text + it.tail })
         assertTrue(flagged.all { groupOf(it) == Group.NeedsInput })
     }

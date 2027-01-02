@@ -1,0 +1,23 @@
+{
+  "lists": [
+    {
+      "id": "l1",
+      "profile": "claude",
+      "project": "acme/shop",
+      "machine": "mini",
+      "rev": 8,
+      "made_at": 1796073776760,
+      "about": {
+        "title": "shop",
+        "assistant": "a2",
+        "running": "setting_up",
+        "stages": []
+      },
+      "setup": {
+        "state": "ready",
+        "started_at": 1796073776760,
+        "why": null
+      }
+    }
+  ]
+}

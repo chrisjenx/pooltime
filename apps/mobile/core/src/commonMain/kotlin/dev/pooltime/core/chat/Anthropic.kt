@@ -123,7 +123,7 @@ class StreamAssembly {
 data class ModelInfo(val id: String, @kotlinx.serialization.SerialName("display_name") val displayName: String = "")
 
 @Serializable
-private data class ModelList(val data: List<ModelInfo> = emptyList())
+internal data class ModelList(val data: List<ModelInfo> = emptyList())
 
 fun parseModels(json: String): List<ModelInfo> =
     runCatching { FleetJson.decodeFromString(ModelList.serializer(), json).data }.getOrDefault(emptyList())

@@ -197,11 +197,11 @@ class DismissalsTest {
             advanceTimeBy(60_000)
         }
         assertEquals(emptyList(), f.sent)
-        // Blocking its session meanwhile, it is the same flag.
+        // Blocking its session meanwhile, or its script ended, it is the same flag.
         f.report(row)
         f.repo.dismissals.dismiss(row, this@runTest)
         runCurrent()
-        f.report(row.copy(needsYou = flag.copy(blocked = true)))
+        f.report(row.copy(needsYou = flag.copy(blocked = true, ended = true)))
         assertNull(f.shown)
         advanceTimeBy(5_100)
         runCurrent()

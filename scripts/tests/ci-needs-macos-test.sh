@@ -126,6 +126,7 @@ try true "the build of the Android app" write apps/mobile/androidApp/build.gradl
 try true "versions" write apps/mobile/gradle/libs.versions.toml 'more'
 try true "what the build takes from the server" write src/fleet/view/cc_commands.json '[]'
 try true "its workflow" write .github/workflows/mobile.yml 'more'
+try false "what the app sends" write $app/commonTest/fixtures/sent/requests.json '[]'
 try true "something new in the app" write apps/mobile/new/x 'more'
 try true "shared Kotlin with an iPhone half" write $app/commonMain/kotlin/G.kt 'internal expect fun g()'
 same "$mode: an unknown base" "$(sh "$script" $mode 0000000000000000000000000000000000000000 HEAD)" true

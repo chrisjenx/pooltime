@@ -554,7 +554,7 @@ impl Lists {
         self.given.insert(key, until);
     }
 
-    fn is_given(&self, key: &Key) -> bool {
+    pub(super) fn is_given(&self, key: &Key) -> bool {
         let until = self.given.get(key);
         until.is_some_and(|until| until.is_none_or(|t| Instant::now() < t))
     }

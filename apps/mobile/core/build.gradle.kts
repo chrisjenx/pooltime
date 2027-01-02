@@ -99,6 +99,12 @@ tasks.matching { it.name.startsWith("compile") && it.name.contains("Test") }.con
     dependsOn(embedFixtures)
 }
 
+// ContractTest and RequestsTest read them from the disk, the ones the app sends too: a change to any
+// runs the tests again.
+tasks.withType<Test>().configureEach {
+    inputs.dir(layout.projectDirectory.dir("src/commonTest/fixtures"))
+}
+
 // Claude Code's built-in slash commands, as the terminal view knows them
 // (`src/fleet/view/cc_commands.json`), for the composer's `/` completion.
 val embedBuiltinCommands by tasks.registering {

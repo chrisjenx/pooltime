@@ -14,7 +14,7 @@ use super::asked::Asks;
 use crate::fleet::after::{message, said_once, sayable, After};
 use crate::fleet::dialog::DialogAnswer;
 use crate::fleet::proto::{
-    capability, server_capability, FleetSession, SessionInfo, SessionStatus, Snapshot,
+    capability, server_capability, FleetSession, NeedsYou, SessionInfo, SessionStatus, Snapshot,
 };
 use crate::fleet::wrote::{reads, Wrote};
 
@@ -39,13 +39,18 @@ pub enum Need {
 impl Need {
     /// What `i` waits for. `None`: nothing of the sort, or something that only the session itself shows.
     pub fn of(i: &SessionInfo) -> Option<Need> {
+        Need::with_flag(i, i.needs_you.as_ref().filter(|f| !f.ended))
+    }
+
+    /// [`Need::of`], with `flag` as its flag.
+    fn with_flag(i: &SessionInfo, flag: Option<&NeedsYou>) -> Option<Need> {
         if let Some(plan) = i.plan.as_ref().filter(|_| allow::at_a_plan(i)) {
             return Some(Need::Plan(plan.id.clone()));
         }
         if allow::at_a_prompt(i) {
             return None;
         }
-        if let Some(f) = i.needs_you.as_ref().filter(|f| !f.ended) {
+        if let Some(f) = flag {
             return Some(Need::Flag(f.since));
         }
         Need::in_text(i)
@@ -67,10 +72,12 @@ impl Need {
         Some(Need::Text(hex::encode(&hash[..16])))
     }
 
-    /// Whether `i` still waits for it.
+    /// Whether `i` still waits for it. A flag also while its script has ended: that may be started
+    /// again in a moment.
     pub fn stands(&self, i: &SessionInfo) -> bool {
         match self {
             Need::Text(_) => Need::in_text(i).as_ref() == Some(self),
+            Need::Flag(_) => Need::with_flag(i, i.needs_you.as_ref()).as_ref() == Some(self),
             _ => Need::of(i).as_ref() == Some(self),
         }
     }

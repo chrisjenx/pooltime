@@ -1,0 +1,36 @@
+{
+  "project": "acme/shop",
+  "profile": "claude",
+  "machine": "mini",
+  "says": "online, has the repository",
+  "has": true,
+  "missing": [
+    {
+      "what": "github",
+      "stops": false,
+      "says": "GitHub isn't signed in on mini. Without it the assistant can't see your issues and pull requests, or whether something is merged.",
+      "todo": "In a terminal: pooltime ssh mini, then gh auth login --insecure-storage"
+    },
+    {
+      "what": "trust",
+      "stops": false,
+      "says": "Claude Code on mini doesn't trust the folder /w/shop yet, and starts sessions only in folders it trusts. Starting trusts it: sessions there may then run what is in the repository."
+    },
+    {
+      "what": "plugin",
+      "stops": false,
+      "says": "Starting also adds the pooltime plugin to Claude Code on mini."
+    }
+  ],
+  "prepare": {
+    "trust": "/w/shop",
+    "plugin": true
+  },
+  "machines": [
+    {
+      "name": "mini",
+      "says": "online, has the repository"
+    }
+  ],
+  "before": null
+}

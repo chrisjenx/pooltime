@@ -802,6 +802,23 @@ cookies, storage and cache first, so one machine's cookies never reach another's
 allows plain `http://` only to `127.0.0.1` and `localhost`. Android only for now; the ports need the
 server and the agent on a release with tunnels, and show nowhere otherwise.
 
+## The messages
+
+The app and the fleet server hold together by example messages in
+`apps/mobile/core/src/commonTest/fixtures/`. The server's tests write what the server says
+(`UPDATE_MOBILE_FIXTURES=1 cargo test mobile_fixtures`, and `… cargo test --lib the_phone_app_reads`
+for the assistants' lists); the app's tests write what the app sends, in `sent/requests.json`
+(`UPDATE_MOBILE_FIXTURES=1 ./gradlew :core:testAndroidHostTest --rerun` in `apps/mobile`).
+
+- **A field added to what the server says:** add it to the Rust type, set it in one example, and read
+  it in the app. A field that the app leaves out goes on the list in `ContractTest.kt`.
+- **A field added to what the app sends:** set it in a call in `RequestsTest.kt`. The routes of the
+  lists, assistants, prompts and closing a question refuse a field they don't know, so an older
+  server refuses a newer app that sends it there.
+- **A field removed, or its type changed:** older apps and servers stay in use. `scripts/check-examples.py`
+  compares the examples with those of the newest release and fails; if it is meant, add the line
+  that it prints to `docs/removed-fields.txt`. Lines of past releases can go.
+
 ## Known gaps
 
 - **Remote push needs your own Firebase project** ([push.md](push.md)); without it the app notices
