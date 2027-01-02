@@ -297,9 +297,15 @@ const RECENT_WRITE_MS: u64 = 10_000;
 /// When a reply last went to each session (by its lock key), for [`busy`].
 static REPLIED: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
 
-/// Note that a reply was just delivered to session `key` (or queued for its restart).
+/// Note that a reply was just delivered to session `key` (or queued for its restart). One before it that
+/// got lost is not sent again.
 pub fn note_reply(key: &str) {
     super::lost::newer(key);
+    note_message(key);
+}
+
+/// [`note_reply`], for a message that is not its user's.
+pub(super) fn note_message(key: &str) {
     let now = crate::util::now_ms();
     let mut m = REPLIED.lock().unwrap_or_else(|p| p.into_inner());
     m.retain(|_, at| now.saturating_sub(*at) < REPLY_SETTLE_MS);

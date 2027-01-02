@@ -12,16 +12,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::arrived::{self, Since};
-use super::at_prompt::Guard;
+use super::at_prompt::{Guard, Rests};
 use super::reply::{ForDialog, Once};
 use super::{jobfiles, lock, peek, ClaudeCli};
-use crate::fleet::proto::SessionStatus;
 
 /// How long a session may take to read it, and after its process crashed to have another one.
 const WITHIN: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
-/// Each look at a lost one lists the sessions.
-const LOOK_LOST: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 
 /// What a session was started for.
 #[derive(Clone, Debug)]
@@ -40,7 +37,7 @@ pub(super) struct Woke {
 static LOOKED_AFTER: Mutex<Vec<(u64, [String; 2])>> = Mutex::new(Vec::new());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-/// Something newer goes to the session with this id: no earlier reply is sent to it again.
+/// A person's newer words go to the session with this id, or may have: no earlier reply is sent to it again.
 pub(super) fn newer(id: &str) {
     let mut all = LOOKED_AFTER.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|(_, ids)| !ids.iter().any(|i| i == id));
@@ -123,7 +120,10 @@ impl ClaudeCli {
             }
             match self.fate(woke, lost).await {
                 Fate::Over => return false,
-                Fate::Stopped if lost => return false,
+                Fate::Stopped if lost => {
+                    why = "the session was stopped";
+                    break;
+                }
                 Fate::Newer => {
                     why = NEWER;
                     lost = true;
@@ -137,7 +137,7 @@ impl ClaudeCli {
                 Fate::Unread => {}
                 Fate::Stopped | Fate::Unknown => crashed = false,
             }
-            if lost && self.sits_idle(woke).await {
+            if lost && self.rests(woke).await {
                 match self.again(woke, turn).await {
                     Again::Sent => {
                         tracing::warn!(session = %woke.session_id, "a session's process ended before it had read the reply that woke it: sent it again");
@@ -150,7 +150,7 @@ impl ClaudeCli {
                     }
                 }
             }
-            tokio::time::sleep(if lost { LOOK_LOST } else { LOOK }).await;
+            tokio::time::sleep(LOOK).await;
         }
         if lost {
             tracing::warn!(session = %woke.session_id, "a reply was lost with the process it was given to, and is not sent again: {why}");
@@ -168,11 +168,7 @@ impl ClaudeCli {
             return Again::Never("the session moves to another machine");
         }
         let dir = self.resolved_config_dir();
-        let guard = Guard {
-            config_dir: dir.clone(),
-            session_id: woke.session_id.clone(),
-            job_id: woke.job_id.clone(),
-        };
+        let guard = self.guard_of(woke);
         let none = ForDialog {
             config_dir: dir.clone(),
             session_id: woke.session_id.clone(),
@@ -180,7 +176,7 @@ impl ClaudeCli {
             id: String::new(),
             or_nowhere: true,
         };
-        if !none.open().await || !self.guard_clear(&guard).await {
+        if !none.open().await || !self.guard_clear(&guard).await || !self.rests(woke).await {
             return Again::NotYet;
         }
         // Last, right before it goes.
@@ -204,9 +200,24 @@ impl ClaudeCli {
         }
     }
 
-    async fn sits_idle(&self, woke: &Woke) -> bool {
-        let row = self.session_row(&woke.session_id).await;
-        row.is_ok_and(|(r, runs)| runs && r.status == Some(SessionStatus::Idle))
+    /// Whether the session has a process that runs its conversation and does nothing but what it left in
+    /// the background.
+    async fn rests(&self, woke: &Woke) -> bool {
+        let guard = self.guard_of(woke);
+        let look = move || {
+            let state = peek::read_state(&guard.config_dir, &guard.job_id);
+            let path = peek::transcript_path(&guard.config_dir, &guard.session_id, state.as_ref());
+            guard.rests(path.as_deref()) == Rests::Yes
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or(false)
+    }
+
+    fn guard_of(&self, woke: &Woke) -> Guard {
+        Guard {
+            config_dir: self.resolved_config_dir(),
+            session_id: woke.session_id.clone(),
+            job_id: woke.job_id.clone(),
+        }
     }
 
     /// `closely`: the conversation is read whatever the session's file says, not only after a crash.

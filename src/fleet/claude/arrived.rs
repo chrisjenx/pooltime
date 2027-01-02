@@ -160,15 +160,29 @@ pub(super) fn said_since(path: &Path, text: &str, since: u64) -> Result<Since> {
         };
         let at = row["timestamp"].as_str().and_then(parse_iso_ms);
         let own = row["isMeta"] == true || row["isSidechain"] == true;
+        if own || at.is_none_or(|at| at < since) {
+            return false;
+        }
+        // Typed while a turn ran, which took it along.
+        let att = &row["attachment"];
+        if att["type"] == "queued_command" {
+            return theirs(&att["origin"]) && !said(&att["prompt"]).contains("<task-notification>");
+        }
+        if row["type"] != "user" {
+            return false;
+        }
         let content = &row["message"]["content"];
-        let result = content.as_array().into_iter().flatten();
-        let result = result.into_iter().any(|c| c["type"] == "tool_result");
-        row["type"] == "user"
-            && at.is_some_and(|at| at >= since)
-            && !own
-            && !result
-            && theirs(&row["origin"])
-            && !said(content).contains(RESTARTED)
+        let mut parts = content.as_array().into_iter().flatten();
+        match parts.find(|c| c["type"] == "tool_result") {
+            // Their answer to a question or a plan.
+            Some(result) => {
+                let text = said(&result["content"]);
+                row["toolUseResult"]["answers"].is_object()
+                    || text.trim_start().starts_with(APPROVED)
+                    || text.contains(REFUSED)
+            }
+            None => theirs(&row["origin"]) && !said(content).contains(RESTARTED),
+        }
     };
     Ok(match rows.lines().any(other) {
         true => Since::Other,

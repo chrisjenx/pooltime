@@ -164,6 +164,20 @@ async fn words_of_a_person_since_are_newer_and_others_are_not() {
     assert_eq!(f.fate().await, Fate::Unknown);
     f.talk(&[from("human")]);
     assert_eq!(f.fate().await, Fate::Newer);
+    let during = json!({"type": "attachment", "timestamp": at(now), "attachment":
+        {"type": "queued_command", "prompt": "don't", "origin": {"kind": "human"}}});
+    let result = |text: &str| {
+        json!({"type": "user", "timestamp": at(now), "message": {"content":
+            [{"type": "tool_result", "tool_use_id": "t1", "content": text}]}})
+    };
+    let mut answer = result("Your questions have been answered");
+    answer["toolUseResult"] = json!({"answers": {"Go on?": "No"}});
+    for row in [during, answer, result("User has approved your plan.")] {
+        f.talk(&[row]);
+        assert_eq!(f.fate().await, Fate::Newer);
+    }
+    f.talk(&[result("a file's text")]);
+    assert_eq!(f.fate().await, Fate::Unknown);
     f.talk(&[from("human"), user(now, "from before\ngo on")]);
     assert_eq!(f.fate().await, Fate::Over);
 }

@@ -69,7 +69,7 @@ impl Woken {
 
 impl Woken {
     pub(crate) fn new(job_id: &str, key: &str) -> Woken {
-        super::model::note_reply(key);
+        super::model::note_message(key);
         Woken {
             job_id: job_id.to_owned(),
             restart: None,
@@ -81,7 +81,7 @@ impl Woken {
 
 impl Drop for Woken {
     fn drop(&mut self) {
-        super::model::note_reply(&self.key);
+        super::model::note_message(&self.key);
     }
 }
 
@@ -751,7 +751,12 @@ impl ClaudeCli {
                 super::model::note_reply(&key);
                 Ok(())
             }
-            Delivery::Failed(e) => bail!("could not send the reply: {e}"),
+            Delivery::Failed(e) => {
+                if e.contains(super::reply::REPLY_UNSURE) {
+                    super::lost::newer(&key);
+                }
+                bail!("could not send the reply: {e}")
+            }
             Delivery::MovedOn => bail!(crate::fleet::proto::MOVED_ON),
             Delivery::AtPrompt => bail!(crate::fleet::proto::AT_PROMPT),
             Delivery::NotRunning | Delivery::Unreachable(_)
@@ -2010,6 +2015,15 @@ esac
         all
     }
 
+    /// The session has a process, with that `status`: with `shell` a command it left runs on.
+    fn rests_as(root: &Path, status: &str) {
+        let at = root.join("cfg/sessions");
+        std::fs::create_dir_all(&at).unwrap();
+        let says = serde_json::json!({"jobId": "e32fa35d", "sessionId": "t", "status": status});
+        let file = at.join(format!("{}.json", std::process::id()));
+        std::fs::write(file, says.to_string()).unwrap();
+    }
+
     /// The process that a reply started ends before it has read it, and Claude Code starts another
     /// without it (docs/spikes.md, 23 of the fleet's): that one gets the reply, once (#880).
     #[tokio::test]
@@ -2034,11 +2048,15 @@ esac
         says("crashed");
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert!(given.try_recv().is_err(), "there is no process to take it");
-        let row = serde_json::json!([{"pid": std::process::id(), "id": "e32fa35d", "sessionId": sid,
-            "name": "n", "cwd": root, "kind": "background", "state": "working", "status": "idle"}]);
-        std::fs::write(root.join("agents.json"), row.to_string()).unwrap();
+        rests_as(&root, "shell");
+        rests_as(&root, "busy");
         says("running");
         std::fs::write(root.join("up"), "").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(given.try_recv().is_err(), "not into a turn");
+        // Another session's message is nothing newer.
+        drop(cli.wake_session(&sid).await.unwrap());
+        rests_as(&root, "shell");
         let wait = std::time::Duration::from_secs(20);
         let got = tokio::time::timeout(wait, given.recv()).await;
         assert_eq!(got.expect("the reply was lost").unwrap(), "go on");
@@ -2074,9 +2092,7 @@ esac
         cli.reply_session(&sid, "no, keep it").await.unwrap();
         v["state"] = "running".into();
         crate::fsutil::atomic_write(&file, v.to_string().as_bytes(), 0o600).unwrap();
-        let row = serde_json::json!([{"pid": std::process::id(), "id": "e32fa35d", "sessionId": sid,
-            "name": "n", "cwd": root, "kind": "background", "state": "working", "status": "idle"}]);
-        std::fs::write(root.join("agents.json"), row.to_string()).unwrap();
+        rests_as(&root, "shell");
         assert_eq!(given.recv().await.unwrap(), "no, keep it");
         tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
         assert!(given.try_recv().is_err(), "the older one came after it");
