@@ -153,11 +153,11 @@ struct State {
     /// join the fleet's instead of replacing them.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     permissions_joined: BTreeSet<String>,
-    /// Repos whose memory folder was gone here, or is another one since the clone moved, until its
-    /// index met the fleet's again ([`Engine::meet_index`]). Kept on disk: the folder can come back
-    /// while the server or the agent is away.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    memory_gone: BTreeSet<String>,
+    /// Each repo key's memory folder here whose index goes with the fleet's, `""` once it was seen gone.
+    /// Any other one is a folder that came back, or that of a clone that moved: its index first meets the
+    /// fleet's ([`Engine::meet_index`]).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    memory_at: BTreeMap<String, String>,
 }
 
 /// How a folder whose files sync read in the last collect. Files under one that isn't `Ok`
@@ -168,6 +168,23 @@ enum Root {
     Empty,
     Missing,
     Unreadable,
+}
+
+/// A memory folder that is here again, or another one than before ([`State::memory_at`]).
+struct Back {
+    dir: String,
+    root: Root,
+    /// Its index as it is now.
+    sha256: Option<String>,
+    /// Passes in which that could not meet the fleet's, as the folder is now: at most
+    /// [`MAX_APPLY_TRIES`], until something in it changes.
+    tries: u32,
+}
+
+impl Back {
+    fn due(&self) -> bool {
+        self.tries < MAX_APPLY_TRIES
+    }
 }
 
 /// Where a bundle file lives here.
@@ -238,6 +255,8 @@ pub struct Engine {
     /// How each folder read in the last collect ([`root_of`] names them), and the one before.
     roots: HashMap<String, Root>,
     prev_roots: HashMap<String, Root>,
+    /// By repo key, as of the last collect.
+    back: BTreeMap<String, Back>,
     /// Bundle paths whose file couldn't be read in the last collect: never taken for deleted.
     unread: HashSet<String>,
     /// What each place read as, by its (mtime, size): unchanged files aren't read again.
@@ -290,6 +309,7 @@ impl Engine {
             rescan: true,
             roots: HashMap::new(),
             prev_roots: HashMap::new(),
+            back: BTreeMap::new(),
             unread: HashSet::new(),
             read_cache: RefCell::new(HashMap::new()),
             keys_gen: 0,
@@ -522,6 +542,7 @@ impl Engine {
         let mut problems = Vec::new();
         let mut unread = HashSet::new();
         let mut roots = HashMap::new();
+        let mut back = BTreeMap::new();
         let cfg = self.ctx.cfg.clone();
         let within = std::fs::canonicalize(&self.ctx.config_dir)
             .unwrap_or_else(|_| self.ctx.config_dir.clone());
@@ -616,10 +637,21 @@ impl Engine {
         for repo in self.repos.clone() {
             let mem = memory_dir(&self.ctx.config_dir, &repo.path);
             let (files, root) = walk_files(&mem, &within, &mut problems);
+            let dir = mem.to_string_lossy().into_owned();
             let in_memory = format!("memory/{}/", repo.key);
             let agreed = |(p, a): (&String, &Agreed)| p.starts_with(&in_memory) && !a.deleted;
-            if root == Root::Missing && self.state.files.iter().any(agreed) {
-                self.state.memory_gone.insert(repo.key.clone());
+            match (root, self.state.memory_at.get(&repo.key)) {
+                (Root::Missing, _) if self.state.files.iter().any(agreed) => {
+                    let gone = String::new();
+                    self.state.memory_at.insert(repo.key.clone(), gone);
+                }
+                (Root::Ok | Root::Empty, None) => {
+                    self.state.memory_at.insert(repo.key.clone(), dir);
+                }
+                (Root::Ok | Root::Empty | Root::Unreadable, Some(at)) if *at != dir => {
+                    back.insert(repo.key.clone(), (dir, root));
+                }
+                _ => {}
             }
             roots.insert(format!("memory/{}", repo.key), root);
             for (rel, file) in files {
@@ -646,7 +678,6 @@ impl Engine {
             {
                 self.state.files.remove(&path);
                 self.rescan = true;
-                self.state.memory_gone.insert(repo.key.clone());
             }
             self.state.project_roots.insert(repo.key.clone(), main);
             let r = self.read_place(&Place::ProjectMcp {
@@ -687,8 +718,22 @@ impl Engine {
         }
         out.retain(|p, _| rules::valid_path(p));
         // A memory folder that is back meets everything the fleet has.
-        if self.state.memory_gone.iter().any(|k| there(&roots, k)) {
-            self.rescan = true;
+        let mut before = std::mem::take(&mut self.back);
+        for (key, (dir, root)) in back {
+            let sha256 = out.get(&index_path(&key)).map(|l| l.sha256.clone());
+            let same = |b: &Back| b.dir == dir && b.root == root && b.sha256 == sha256;
+            let tries = before
+                .remove(&key)
+                .filter(same)
+                .map_or(0, |b: Back| b.tries);
+            let b = Back {
+                dir,
+                root,
+                sha256,
+                tries,
+            };
+            self.rescan |= b.due();
+            self.back.insert(key, b);
         }
         self.status.problems = problems;
         self.prev_roots = std::mem::replace(&mut self.roots, roots);
@@ -1473,8 +1518,10 @@ impl Engine {
         self.rescan = false;
         self.status.conflicts.clear();
         self.status.synced = 0;
-        // Memory folders whose index hasn't met the fleet's yet: looked at again next pass.
-        let mut unmet = BTreeSet::new();
+        // Memory folders whose index met the fleet's in this pass, and those where it couldn't.
+        let (mut met, mut unmet) = (BTreeSet::new(), BTreeSet::new());
+        // Where there was none: a session that saw none may still write its own before the next pass.
+        let mut put = BTreeSet::new();
         for rf in idx.files {
             let Some(place) = self.place(&rf.path) else {
                 handled.insert(rf.path.clone());
@@ -1491,32 +1538,32 @@ impl Engine {
             // Unless it came back as it was: then the fleet's newer copy replaces it as ever.
             let as_it_was =
                 loc.is_some() && !self.changed_here(loc, self.state.files.get(&rf.path));
-            let gone = index_of(&rf.path)
-                .filter(|k| self.state.memory_gone.contains(*k))
-                .filter(|_| !rf.deleted && !as_it_was && !same(loc, &rf));
-            if let Some(key) = gone {
-                match loc.map(|l| self.meet_index(&place, &rf, l)) {
-                    Some(Ok(Some(c))) => {
-                        handled.insert(rf.path.clone());
+            let back = index_of(&rf.path)
+                .filter(|k| self.back.contains_key(*k))
+                .filter(|_| !rf.deleted && !as_it_was && !same(loc, &rf))
+                .filter(|_| loc.is_some() || !self.confirmed);
+            if let Some(key) = back {
+                handled.insert(rf.path.clone());
+                match self.meet_index(&place, &rf, loc) {
+                    Ok(Some(c)) => {
+                        match loc {
+                            Some(_) => met.insert(key.to_owned()),
+                            None => put.insert(key.to_owned()),
+                        };
                         self.record_remote(&rf);
                         push.extend(c);
                         self.status.synced += 1;
-                        continue;
                     }
-                    Some(r) => {
-                        handled.insert(rf.path.clone());
+                    r => {
                         unmet.insert(key.to_owned());
                         if let Err(e) = r {
                             self.status
                                 .problems
                                 .push(format!("{}: {e:#}", shown_path(&rf.path)));
                         }
-                        continue;
-                    }
-                    None => {
-                        unmet.insert(key.to_owned());
                     }
                 }
+                continue;
             }
             if same(loc, &rf) {
                 handled.insert(rf.path.clone());
@@ -1678,6 +1725,9 @@ impl Engine {
             if handled.contains(path) || matches!(self.place(path), None | Some(Place::Cache(_))) {
                 continue;
             }
+            if self.held_index(path) {
+                continue;
+            }
             let agreed = self.state.files.get(path);
             if self.changed_here(Some(loc), agreed) {
                 let base = agreed.map_or(0, |a| a.seq);
@@ -1685,10 +1735,24 @@ impl Engine {
             }
         }
         push.extend(self.deletions(local, &handled));
-        let roots = &self.roots;
-        self.state
-            .memory_gone
-            .retain(|k| unmet.contains(k) || !there(roots, k));
+        for (key, b) in &mut self.back {
+            if put.contains(key) {
+                continue;
+            }
+            let whole = matches!(b.root, Root::Ok | Root::Empty);
+            if whole && !unmet.contains(key) && (b.due() || met.contains(key)) {
+                self.state.memory_at.insert(key.clone(), b.dir.clone());
+            } else if b.due() {
+                b.tries += 1;
+                if !b.due() && unmet.contains(key) {
+                    self.status.problems.push(format!(
+                        "{} couldn't be brought up to date on {} in {MAX_APPLY_TRIES} tries; skipped until it changes again",
+                        shown_path(&index_path(key)),
+                        self.ctx.machine
+                    ));
+                }
+            }
+        }
         // Last look at every outgoing copy: one that holds a credential, or settings or MCP
         // servers that lost most of their keys, stays here.
         let mut problems = Vec::new();
@@ -1732,6 +1796,13 @@ impl Engine {
         push
     }
 
+    /// Whether `path` is the index of a memory folder that is back, and the fleet has one that it hasn't
+    /// met: it never goes out as an edit of that.
+    fn held_index(&self, path: &str) -> bool {
+        index_of(path).is_some_and(|k| self.back.contains_key(k))
+            && self.state.files.get(path).is_some_and(|a| !a.deleted)
+    }
+
     /// The index of a memory folder that was gone is a new session's own short one: it gets the
     /// fleet's lines back, its own below them, and never replaces them. `Some`: written here, with
     /// what to push (nothing when the fleet has every line); `None`: the file changed meanwhile.
@@ -1739,8 +1810,11 @@ impl Engine {
         &self,
         place: &Place,
         rf: &SyncFile,
-        loc: &Local,
+        loc: Option<&Local>,
     ) -> Result<Option<Option<SyncChange>>> {
+        let Some(loc) = loc else {
+            return Ok(self.apply(place, rf, None)?.then_some(None));
+        };
         let theirs = rules::decode(&rf.body).context("body is not base64")?;
         let (all, added) = project::add_lines(
             &String::from_utf8_lossy(&theirs),
@@ -1783,6 +1857,9 @@ impl Engine {
             if !self.place(p).is_some_and(|pl| pl.deletable()) {
                 continue;
             }
+            if self.held_index(p) && !self.confirmed {
+                continue;
+            }
             gone.entry(root_of(p)).or_default().push((p.clone(), a.seq));
         }
         // A folder of the config dir that is gone while the config dir is there reads as
@@ -1799,7 +1876,8 @@ impl Engine {
             let was_missing = self.prev_roots.get(&root) == Some(&Root::Missing)
                 || root
                     .strip_prefix("memory/")
-                    .is_some_and(|k| self.state.memory_gone.contains(k));
+                    .and_then(|k| self.back.get(k))
+                    .is_some_and(Back::due);
             match now {
                 // A folder that was missing in the last collect (a wiped and recreated config
                 // dir): its files are new here again, and the server's copies come back. Never
@@ -2803,12 +2881,8 @@ fn index_of(path: &str) -> Option<&str> {
     path.strip_prefix("memory/")?.strip_suffix("/MEMORY.md")
 }
 
-/// Whether the memory folder of the repo `key` is here and could be read.
-fn there(roots: &HashMap<String, Root>, key: &str) -> bool {
-    matches!(
-        roots.get(&format!("memory/{key}")),
-        Some(Root::Ok | Root::Empty)
-    )
+fn index_path(key: &str) -> String {
+    format!("memory/{key}/MEMORY.md")
 }
 
 /// The folders whose deletions wait together, by one's [`root_of`]: the profile's own ones, since

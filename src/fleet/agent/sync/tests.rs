@@ -3312,7 +3312,6 @@ fn nothing_lost(f: &Fx, a: &mut Engine, b: &mut Engine, mems: &[PathBuf; 2]) {
     pass(f, a);
     pass(f, b);
     assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
-    assert!(a.state.memory_gone.is_empty());
     assert_eq!(a.since(), seq, "no longer asks for everything");
     // From here on a line taken out of the index stays out.
     write(&mems[0].join("MEMORY.md"), "- [new](new.md)\n");
@@ -3418,4 +3417,102 @@ fn a_memory_folder_that_comes_back_as_it_was_takes_the_fleets_newer_index() {
     for mem in &mems {
         assert_eq!(read(&mem.join("MEMORY.md")), "- [n1](n1.md)\n");
     }
+}
+
+/// One whose index can't be written, or isn't a plain file, is tried a few times. Then it is quiet again,
+/// the fleet keeps its index, and a deletion spreads as ever.
+#[test]
+fn an_index_that_cannot_meet_the_fleets_is_given_up_and_replaces_nothing() {
+    for linked in [true, false] {
+        let f = fx();
+        let (mut a, mut b, mems) = index_on_both(&f);
+        std::fs::remove_dir_all(&mems[0]).unwrap();
+        pass(&f, &mut a);
+        for n in ["n0", "n1"] {
+            write(
+                &mems[0].join(format!("{n}.md")),
+                &read(&mems[1].join(format!("{n}.md"))),
+            );
+        }
+        let index = mems[0].join("MEMORY.md");
+        let mode = |m: u32| {
+            let mode = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(&mems[0], mode).unwrap();
+        };
+        if linked {
+            let aside = f.homes[0].join("aside.md");
+            write(&aside, "- [new](new.md)\n");
+            std::os::unix::fs::symlink(&aside, &index).unwrap();
+        } else {
+            write(&index, "- [new](new.md)\n");
+            mode(0o555);
+        }
+        let mut said = 0;
+        for _ in 0..6 {
+            let problems = pass_loose(&f, &mut a);
+            said += (problems.iter().filter(|p| p.contains("in 3 tries"))).count();
+        }
+        assert_eq!(said, 1, "linked: {linked}");
+        a.collect();
+        assert_ne!(
+            a.since(),
+            0,
+            "linked: {linked}: it asks for everything for good"
+        );
+        pass_loose(&f, &mut b);
+        assert_eq!(read(&mems[1].join("MEMORY.md")), INDEX);
+        mode(0o755);
+        std::fs::remove_file(mems[0].join("n1.md")).unwrap();
+        pass_loose(&f, &mut a);
+        pass_loose(&f, &mut b);
+        assert!(!mems[1].join("n1.md").exists(), "linked: {linked}");
+        // Once it can be written, and changes, it meets the fleet's after all.
+        std::fs::remove_file(&index).unwrap();
+        write(&index, "- [new](new.md)\n- [more](more.md)\n");
+        pass_loose(&f, &mut a);
+        pass_loose(&f, &mut b);
+        let all = format!("{INDEX}- [new](new.md)\n- [more](more.md)\n");
+        assert_eq!(read(&mems[1].join("MEMORY.md")), all);
+    }
+}
+
+#[test]
+fn the_index_survives_when_a_part_of_the_folder_cannot_be_read() {
+    // Whether the index is read before the folder that can't be goes by the directory's order.
+    for sub in ["a", "b", "c", "d", "e", "f"] {
+        let f = fx();
+        let (mut a, mut b, mems) = index_on_both(&f);
+        std::fs::remove_dir_all(&mems[0]).unwrap();
+        pass(&f, &mut a);
+        starts_anew(&mems[0]);
+        let sub = mems[0].join(sub);
+        std::fs::create_dir(&sub).unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        for _ in 0..5 {
+            pass_loose(&f, &mut a);
+            pass_loose(&f, &mut b);
+            assert!(read(&mems[1].join("MEMORY.md")).starts_with(INDEX));
+        }
+        mode(0o755).unwrap();
+        nothing_lost(&f, &mut a, &mut b, &mems);
+    }
+}
+
+/// The repo is found at a worktree of the same clone now, which has a memory folder of its own.
+#[test]
+fn the_index_survives_when_only_the_memory_folder_is_another() {
+    let f = fx();
+    let (mut a, mut b, mut mems) = index_on_both(&f);
+    let h = &f.homes[0];
+    let (key, main) = ("git__github.com__acme__app", a.main_of(&a.repos[0]));
+    let path = h.join("work/app");
+    mems[0] = memory_dir(&h.join(".claude-personal"), &path);
+    a.set_repo_places(vec![RepoPlace {
+        path: path.clone(),
+        key: key.into(),
+    }]);
+    a.mains.insert(path, (main, Instant::now()));
+    starts_anew(&mems[0]);
+    nothing_lost(&f, &mut a, &mut b, &mems);
 }
