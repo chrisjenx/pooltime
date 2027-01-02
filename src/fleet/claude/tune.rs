@@ -172,6 +172,17 @@ impl Files {
         }
     }
 
+    /// When the owner last picked one that nothing was set over since.
+    fn pick_stands(&self) -> Option<u64> {
+        let over = self
+            .standing()
+            .map(|s| s.is_some_and(|s| s.at > self.failed_at()));
+        let picked = self.picked();
+        let model = (!over[0]).then_some(picked.model);
+        let effort = (!over[1]).then_some(picked.effort);
+        model.max(effort).filter(|at| *at > 0)
+    }
+
     /// Why nothing can be set at `now`: the owner picked a model or an effort less than
     /// [`HOLD_MS`] ago.
     fn held(&self, now: u64) -> Option<String> {
@@ -272,6 +283,11 @@ pub fn current(config_dir: &Path, job: &str, flags: &[String], pid: Option<u32>)
         return None;
     }
     Files::read(config_dir, job, flags).tuned()
+}
+
+/// When the owner last picked a model or an effort for job `job`, which has `flags`, while that stands.
+pub fn pick(config_dir: &Path, job: &str, flags: &[String]) -> Option<u64> {
+    Files::read(config_dir, job, flags).pick_stands()
 }
 
 /// Whether process `pid` of job `job` loaded the hook: not one started before the plugin had it,

@@ -9,6 +9,7 @@ use super::super::super::model::{age, plain, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, AMBER, RED};
 use super::super::levels::{self, Went};
+use super::super::said::shown;
 use super::super::{data, script, Held, HeldState, Key, Open, Spot};
 use super::{bold, ends, fit, green, scripts, width, Builder, LOW, NARROW};
 use crate::fleet::list::levels::{Area, Change, Decision, Level, Said, What};
@@ -466,7 +467,7 @@ impl Builder<'_> {
         let Key::Change(n) = key else { return };
         let title = title(c);
         let choices = self.offers(c);
-        let own = |m: u64| Some(plain(&self.read.whole.messages.get(&m)?.text));
+        let own = |m: u64| Some(plain(&shown(&self.read.whole.messages.get(&m)?.text)));
         let answer = match (held, &c.verdict) {
             (Some(h), _) => h.words.as_deref().map(plain).or_else(|| {
                 let says = choices.get(h.picked?.checked_sub(1)?)?;

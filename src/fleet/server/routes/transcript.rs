@@ -4,7 +4,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -24,6 +24,8 @@ use crate::fleet::transcript::{TranscriptPage, TranscriptPush};
 const LEASE_SECS: u32 = 60;
 const RENEW_EVERY: Duration = Duration::from_secs(20);
 const KEEPALIVE: Duration = Duration::from_secs(15);
+/// How often a stream looks whether its session moved to another machine.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// Forward pages fetched to catch a reconnecting view up before it streams.
 const MAX_CATCH_UP_PAGES: usize = 20;
 /// Largest batch an agent may post.
@@ -66,7 +68,7 @@ fn holder(
             (s.machine, dir)
         })
         .ok_or_else(|| {
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             super::no_holder(&state.registry(), session_id, now)
         })
 }
@@ -177,6 +179,9 @@ fn watch(state: &Shared, machine: &str, session_id: &str, after: u64) {
 
 /// History first (the newest page, or from `after` for a reconnecting view), then each batch
 /// the agent posts, as SSE `history` / `entries` events with keepalive comments.
+///
+/// It asks and watches `machine` only, so it ends once the session is on another one: the view
+/// connects again, there, from its last `after` (a move carries the transcript byte for byte).
 async fn stream(
     state: Shared,
     session_id: String,
@@ -254,10 +259,16 @@ async fn stream(
         renew.tick().await;
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         keepalive.tick().await;
+        let mut look = tokio::time::interval(LOOK_EVERY);
         loop {
             tokio::select! {
                 msg = live.recv() => match msg {
                     Ok(text) => {
+                        // Only the machine holding the session may post: another one's batch
+                        // starts past what this view has, which it would then never ask for.
+                        if state.registry().held_away_from(&session_id, &machine, Instant::now()).is_some() {
+                            return;
+                        }
                         let mut event = "entries";
                         if let Ok(a) = serde_json::from_str::<After>(&text) {
                             after = a.after;
@@ -278,6 +289,13 @@ async fn stream(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
+                // Not before the new machine lists it: a view that comes earlier finds nothing
+                // there, and one that finds the session nowhere gives up.
+                _ = look.tick() => {
+                    if state.registry().held_away_from(&session_id, &machine, Instant::now()) == Some(true) {
+                        return;
+                    }
+                }
                 _ = renew.tick() => watch(&state, &machine, &session_id, after),
                 _ = keepalive.tick() => {
                     if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {

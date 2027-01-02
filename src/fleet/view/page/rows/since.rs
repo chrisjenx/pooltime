@@ -1,6 +1,8 @@
 //! What happened without the owner since they were last here: what the assistant decided, what it says
 //! to what they asked, and what is finished.
 
+use std::borrow::Cow;
+
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -9,6 +11,7 @@ use super::super::super::app::App;
 use super::super::super::model::{plain, work_group, Group as Work};
 use super::super::super::news::cut;
 use super::super::super::ui::grey;
+use super::super::said::shown;
 use super::super::{data, Fold, Key, Page, Spot};
 use super::{bold, closed_by, ends, fit, width, Builder, Part, NARROW, WIDE};
 use crate::fleet::list::closing::Closing;
@@ -166,7 +169,7 @@ impl Builder<'_> {
             said_to(m).map(|(q, a)| (q, Some(a))).collect();
         if all.is_empty() {
             // Found by its words: it is work, or not sorted yet.
-            all.push((plain(&m.text), None));
+            all.push((plain(&shown(&m.text)), None));
         }
         for (i, (quote, answer)) in all.into_iter().enumerate() {
             let verb = match quote.contains('?') {
@@ -267,8 +270,8 @@ pub fn tray(app: &App, page: &Page, columns: usize, at: u64) -> Option<Line<'sta
         own && m.sorted_at.is_none() && here
     });
     let said = page.words.said.iter().filter(|s| s.about.is_none());
-    let mut all: Vec<(&str, Option<u64>)> = its.map(|m| (m.text.as_str(), Some(m.at))).collect();
-    all.extend(said.map(|s| (s.text.as_str(), None)));
+    let mut all: Vec<(Cow<str>, Option<u64>)> = its.map(|m| (shown(&m.text), Some(m.at))).collect();
+    all.extend(said.map(|s| (s.text.as_str().into(), None)));
     let (text, sent) = all.last()?;
     let (ago, then) = match sent {
         None => (String::new(), "on its way".into()),
