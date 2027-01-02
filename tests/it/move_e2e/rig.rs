@@ -538,12 +538,26 @@ impl Machine {
     }
 
     /// Trust `dir` in this profile, as accepting Claude Code's trust prompt there does (it
-    /// looks at the exact folder, not its parents).
+    /// looks at the exact folder, not its parents). A Claude Code of this profile may be saving
+    /// the same file (a session that is ending does): it holds this lock from its read to its
+    /// write, and a write of ours in between would be lost.
     pub fn trust(&self, dir: &Path) {
         let file = self.config.join(".claude.json");
-        let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
-        v["projects"][dir.to_string_lossy().as_ref()] = json!({"hasTrustDialogAccepted": true});
-        std::fs::write(&file, v.to_string()).unwrap();
+        let lock = self.config.join(".claude.json.lock");
+        let until = Instant::now() + CLAUDE_TIMEOUT;
+        while let Err(e) = std::fs::create_dir(&lock) {
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+            assert!(Instant::now() < until, "{}: still locked", file.display());
+            // One of a process that was killed: Claude Code takes it over after 10 s too.
+            let age = std::fs::metadata(&lock).and_then(|m| m.modified());
+            if age.is_ok_and(|t| t.elapsed().is_ok_and(|d| d > Duration::from_secs(10))) {
+                let _ = std::fs::remove_dir(&lock);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let trusted = pooltime::fleet::agent::trust::trust(&file, dir);
+        std::fs::remove_dir(&lock).unwrap();
+        trusted.unwrap();
     }
 
     /// The agent's record of move `id`.

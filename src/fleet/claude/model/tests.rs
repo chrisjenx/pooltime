@@ -352,6 +352,11 @@ async fn an_idle_running_session_is_stopped_patched_and_restarted() {
         .set_model(&f.sid, Some("default"), Some("max"))
         .await;
     assert_eq!(got.unwrap(), model_change::APPLIED);
+    // First: the restart may carry on after the answer, and adds its flag before it respawns.
+    assert_eq!(
+        f.calls_after(2).await,
+        ["stop b1b2c3d4", "respawn b1b2c3d4"]
+    );
     // Named: without a `--model` it would start on the model of its last answer.
     assert_eq!(
         f.flags(),
@@ -363,10 +368,6 @@ async fn an_idle_running_session_is_stopped_patched_and_restarted() {
             "max",
             APPROVE_PROJECT_MCP
         ]
-    );
-    assert_eq!(
-        f.calls_after(2).await,
-        ["stop b1b2c3d4", "respawn b1b2c3d4"]
     );
 }
 
@@ -404,13 +405,14 @@ async fn a_change_mid_turn_waits_for_the_turn_to_end() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(pending_of(&f.sid), None);
-    assert_eq!(
-        f.flags(),
-        ["--name=n", "--model", "opus", APPROVE_PROJECT_MCP]
-    );
+    // First, as above: the restart adds its flag before it respawns.
     assert_eq!(
         f.calls_after(2).await,
         ["stop c1b2c3d4", "respawn c1b2c3d4"]
+    );
+    assert_eq!(
+        f.flags(),
+        ["--name=n", "--model", "opus", APPROVE_PROJECT_MCP]
     );
 }
 
