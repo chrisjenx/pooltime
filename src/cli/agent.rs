@@ -1573,6 +1573,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             agent::mcp::header_json(
                 &cfg.server,
                 &cfg.inference.relay_url(),
+                || agent::mcp_relay::local_key(fdir),
                 &cfg.token,
                 url.as_deref(),
                 session.as_deref(),

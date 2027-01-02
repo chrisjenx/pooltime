@@ -105,6 +105,8 @@ pub struct Relay {
     pub(super) server: String,
     pub(super) token: String,
     retry_for: Duration,
+    /// What sessions show for their tool connections.
+    pub(super) mcp_key: super::mcp_relay::Key,
     /// How long a tool request that can't get through is tried again (tests shorten it).
     pub(super) mcp_hold: Duration,
     /// Tool requests are being held: logged once per stretch.
@@ -136,7 +138,9 @@ impl Relay {
     /// carries.
     pub fn new(cfg: &AgentConfig, in_flight: InFlight) -> anyhow::Result<Relay> {
         let http = Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, tuned)?;
-        Ok(Relay::with_client(http, &cfg.server, &cfg.token).counted_in(in_flight))
+        let mut relay = Relay::with_client(http, &cfg.server, &cfg.token).counted_in(in_flight);
+        relay.mcp_key = super::mcp_relay::Key::new(cfg.cert.parent());
+        Ok(relay)
     }
 
     /// A relay with its own client (tests).
@@ -147,6 +151,7 @@ impl Relay {
             server: server.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
             retry_for: RETRY_FOR,
+            mcp_key: super::mcp_relay::Key::new(None),
             mcp_hold: super::mcp_relay::HOLD,
             mcp_held: Arc::default(),
             failing: Arc::default(),
@@ -186,6 +191,7 @@ impl Relay {
 
     /// Serve on `listener` until the task is dropped.
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
+        self.mcp_key.renew();
         axum::serve(listener, self.router()).await
     }
 }
