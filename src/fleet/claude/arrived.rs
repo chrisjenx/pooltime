@@ -124,9 +124,22 @@ impl ClaudeCli {
     }
 }
 
-/// Whether a turn has read `text` since then (Unix ms), by the transcript at `path`. One that only waited
-/// for a turn in a process that is gone went with that.
-pub(super) fn read_since(path: &Path, text: &str, since: u64) -> Result<bool> {
+/// What Claude Code tells a session that it started again after a crash.
+pub(crate) const RESTARTED: &str =
+    "this session was automatically restarted after its process exited";
+
+/// What a person has said in a conversation since some time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Since {
+    /// The words sought, whatever else.
+    Its,
+    Other,
+    Nothing,
+}
+
+/// Whether a turn has read `text` since then (Unix ms), or else something else of a person's, by the
+/// transcript at `path`. What only waited for a turn in a process that is gone went with that.
+pub(super) fn said_since(path: &Path, text: &str, since: u64) -> Result<Since> {
     let sought = Sought {
         text,
         dialog: None,
@@ -136,8 +149,31 @@ pub(super) fn read_since(path: &Path, text: &str, since: u64) -> Result<bool> {
         since,
         others: Vec::new(),
     };
-    let found = sought.rows(&end_from(path, since)?)?;
-    Ok(!found.taken.is_empty() || !found.dialogs.is_empty())
+    let rows = end_from(path, since)?;
+    let found = sought.rows(&rows)?;
+    if !found.taken.is_empty() || !found.dialogs.is_empty() {
+        return Ok(Since::Its);
+    }
+    let other = |line: &str| {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let at = row["timestamp"].as_str().and_then(parse_iso_ms);
+        let own = row["isMeta"] == true || row["isSidechain"] == true;
+        let content = &row["message"]["content"];
+        let result = content.as_array().into_iter().flatten();
+        let result = result.into_iter().any(|c| c["type"] == "tool_result");
+        row["type"] == "user"
+            && at.is_some_and(|at| at >= since)
+            && !own
+            && !result
+            && theirs(&row["origin"])
+            && !said(content).contains(RESTARTED)
+    };
+    Ok(match rows.lines().any(other) {
+        true => Since::Other,
+        false => Since::Nothing,
+    })
 }
 
 /// The end of the transcript at `path`, from before `since` on (or all of it).

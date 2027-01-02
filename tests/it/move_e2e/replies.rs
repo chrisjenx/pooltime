@@ -499,6 +499,34 @@ async fn e2e_a_reply_whose_process_crashes_as_it_wakes_still_arrives() {
     assert_eq!(typed(&rig), 1);
 }
 
+/// The same, and its user writes again before the session is back: what they said first never comes last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_lost_reply_never_comes_after_a_newer_one() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let s = rig.start_session(&worktree(&rig, "twice")).await;
+    let typed = |r: &Rig, text: &str| {
+        let t = r.laptop.transcript(&s.sid);
+        t.map_or(0, |t| typed(&t, text))
+    };
+    let (first, second) = ("FIRST-DELETE-IT", "SECOND-KEEP-IT");
+    rig.laptop.cli.stop_session(&s.sid).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::join!(
+        reply(&rig, &s.sid, json!({"text": first, "send_id": "first"})),
+        async { tokio::task::block_in_place(|| rig.laptop.crash_next(&s.sid)) },
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, out) = reply(&rig, &s.sid, json!({"text": second, "send_id": "second"})).await;
+    assert_eq!(out["result"]["ok"], json!(true), "{out}");
+    rig.wait("the second", rig::SESSION_WAIT, async |r| {
+        (typed(r, second) == 1).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!((typed(&rig, first), typed(&rig, second)), (0, 1));
+}
+
 /// The answer of `fleet_answer` from a session on the laptop: whether it failed, and its words.
 async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {

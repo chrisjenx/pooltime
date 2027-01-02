@@ -55,7 +55,7 @@ impl Fx {
     }
 
     async fn fate(&self) -> Fate {
-        self.cli().fate(&self.woke).await
+        self.cli().fate(&self.woke, true).await
     }
 }
 
@@ -82,7 +82,7 @@ async fn only_a_crash_without_the_message_in_the_conversation_is_a_loss() {
     }
     // It waits for the next start, which gets it.
     f.state("crashed", Some("from before\ngo on"));
-    assert_eq!(f.fate().await, Fate::Unknown);
+    assert_eq!(f.fate().await, Fate::Unread);
     f.state("stopped", None);
     assert_eq!(f.fate().await, Fate::Stopped);
 
@@ -97,7 +97,7 @@ async fn only_a_crash_without_the_message_in_the_conversation_is_a_loss() {
     assert_eq!(f.fate().await, Fate::Over);
     // A conversation that can't be read says nothing.
     std::fs::remove_file(f.file()).unwrap();
-    assert_eq!(f.fate().await, Fate::Unknown);
+    assert!(matches!(f.fate().await, Fate::Unread | Fate::Lost));
     // Its user stopped it since.
     f.talk(&[]);
     jobfiles::set_stopped(f.dir.path(), "e32fa35d");
@@ -124,22 +124,46 @@ async fn one_that_was_read_or_stopped_is_not_sent_again() {
     );
 }
 
-/// A start failed, and another reply was queued behind the first one: that looks after both.
 #[test]
-fn a_reply_queued_behind_another_takes_it_over() {
-    let woke = |key: &str, text: &str| Woke {
+fn whatever_goes_to_the_session_next_ends_it() {
+    let woke = |key: &str| Woke {
         key: key.into(),
-        text: text.into(),
+        session_id: format!("{key}-other-id"),
         ..Fx::new().woke
     };
-    let first = Turn::new(&woke("one", "go on"));
-    // Another session's, and one that came once the first was given to a process.
-    let others = [woke("two", "go on\nand more"), woke("one", "go on with it")];
-    let others = others.map(|w| Turn::new(&w));
-    assert!(!first.over());
-    let both = Turn::new(&woke("one", "go on\nand more"));
-    assert!(first.over() && !both.over());
-    assert!(others.iter().all(|t| !t.over()));
-    drop(first);
-    assert!(!both.over());
+    let (one, two) = (Turn::new(&woke("lost-1")), Turn::new(&woke("lost-2")));
+    assert!(!one.over() && !two.over());
+    super::super::model::note_reply("lost-1-other-id");
+    assert!(one.over() && !two.over());
+    let again = Turn::new(&woke("lost-2"));
+    assert!(two.over() && !again.over());
+    drop(two);
+    assert!(!again.over());
+}
+
+#[tokio::test]
+async fn words_of_a_person_since_are_newer_and_others_are_not() {
+    let f = Fx::new();
+    f.state("running", None);
+    let now = f.woke.since + 10;
+    let from = |kind: &str| {
+        let mut row = user(now, "a word");
+        row["origin"] = json!({"kind": kind});
+        row
+    };
+    let restarted = format!(
+        "Continue from where you left off. Note: {}",
+        arrived::RESTARTED
+    );
+    f.talk(&[
+        from("peer"),
+        from("task-notification"),
+        user(now, &restarted),
+        user(f.woke.since - 5_000, "an older word"),
+    ]);
+    assert_eq!(f.fate().await, Fate::Unknown);
+    f.talk(&[from("human")]);
+    assert_eq!(f.fate().await, Fate::Newer);
+    f.talk(&[from("human"), user(now, "from before\ngo on")]);
+    assert_eq!(f.fate().await, Fate::Over);
 }

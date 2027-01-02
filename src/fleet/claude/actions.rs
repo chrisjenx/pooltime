@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 
 use super::at_prompt::Guard;
 use super::jobfiles::valid_job_id;
-use super::lost::Woke;
+use super::lost::{Turn, Woke};
 use super::reply::{Delivery, ForDialog, Target, Words};
 use super::ClaudeCli;
 
@@ -94,7 +94,7 @@ struct ReplyTiming {
     service: Option<std::time::Duration>,
     trace: super::reply::Trace,
     path: &'static str,
-    woke: Option<Woke>,
+    woke: Option<(Woke, Turn)>,
 }
 
 /// How long a restart may take before it is given up (the reply stays queued).
@@ -578,8 +578,8 @@ impl ClaudeCli {
     ) -> Result<()> {
         let said = (text, dialog, guarded);
         let (res, woke) = self.reply_logged(session_id, said, budget).await;
-        if let Some(woke) = woke {
-            self.see_it_read(woke);
+        if let Some((woke, turn)) = woke {
+            self.see_it_read(woke, turn);
         }
         res
     }
@@ -591,7 +591,7 @@ impl ClaudeCli {
         session_id: &str,
         said: (&str, Option<Target<'_>>, bool),
         budget: std::time::Duration,
-    ) -> (Result<()>, Option<Woke>) {
+    ) -> (Result<()>, Option<(Woke, Turn)>) {
         if said.0.trim().is_empty() {
             return (Err(anyhow::anyhow!("a reply cannot be empty")), None);
         }
@@ -785,13 +785,15 @@ impl ClaudeCli {
                     anyhow::Ok(queued.unwrap_or(&t).to_owned())
                 })
                 .await??;
-                timing.woke = Some(Woke {
+                let woke = Woke {
                     session_id: session_id.to_owned(),
                     key: key.clone(),
                     job_id: job_id.clone(),
                     text: queued,
                     since,
-                });
+                };
+                let turn = Turn::new(&woke);
+                timing.woke = Some((woke, turn));
                 self.restart_to_deliver(
                     &key,
                     &job_id,
@@ -2048,6 +2050,36 @@ esac
             .filter(|c| c.contains("|respawn "))
             .count();
         assert_eq!(starts, 1, "it starts nothing itself");
+    }
+
+    /// What its user said after it may take it back: the lost one never comes after that.
+    #[tokio::test]
+    async fn a_lost_reply_is_not_sent_after_a_newer_one() {
+        let fake = Fake::new();
+        let root = fake.dir.path().to_owned();
+        let (sid, file) = asleep_in(&fake, 7833, &root);
+        std::fs::write(root.join("t.jsonl"), "").unwrap();
+        let mut cli = fake.cli();
+        cli.control_socket = Some(root.join("s"));
+        let mut given = service(&root.join("s"), root.join("up"));
+        cli.reply_session(&sid, "delete it").await.unwrap();
+        started(&fake, 1).await;
+        let mut v = json(&file);
+        v.as_object_mut().unwrap().remove("queuedPrompt");
+        v["state"] = "crashed".into();
+        crate::fsutil::atomic_write(&file, v.to_string().as_bytes(), 0o600).unwrap();
+        // It is known to be lost by now, and waits for a process to sit idle.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        std::fs::write(root.join("up"), "").unwrap();
+        cli.reply_session(&sid, "no, keep it").await.unwrap();
+        v["state"] = "running".into();
+        crate::fsutil::atomic_write(&file, v.to_string().as_bytes(), 0o600).unwrap();
+        let row = serde_json::json!([{"pid": std::process::id(), "id": "e32fa35d", "sessionId": sid,
+            "name": "n", "cwd": root, "kind": "background", "state": "working", "status": "idle"}]);
+        std::fs::write(root.join("agents.json"), row.to_string()).unwrap();
+        assert_eq!(given.recv().await.unwrap(), "no, keep it");
+        tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+        assert!(given.try_recv().is_err(), "the older one came after it");
     }
 
     #[tokio::test]

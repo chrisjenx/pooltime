@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::profiles::{ProfileCli, ProfileSet};
+use crate::fleet::claude::arrived::RESTARTED;
 use crate::fleet::claude::transcript::is_task_notification;
 use crate::fleet::claude::{actions::REPLY_QUEUED, board, jobfiles, lock, state};
 use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState, SessionStatus};
@@ -1255,9 +1256,6 @@ impl Resumer {
         looked.await.ok()
     }
 }
-
-/// What Claude Code tells a session that it started again after a crash.
-const RESTARTED: &str = "this session was automatically restarted after its process exited";
 
 struct Seen {
     /// The message is in its conversation, or waits for its start.

@@ -299,6 +299,7 @@ static REPLIED: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::d
 
 /// Note that a reply was just delivered to session `key` (or queued for its restart).
 pub fn note_reply(key: &str) {
+    super::lost::newer(key);
     let now = crate::util::now_ms();
     let mut m = REPLIED.lock().unwrap_or_else(|p| p.into_inner());
     m.retain(|_, at| now.saturating_sub(*at) < REPLY_SETTLE_MS);
