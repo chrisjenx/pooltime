@@ -176,6 +176,11 @@ fn marked(line: &str, strong: bool, files: &mut Files, out: &mut Text) {
             // there, if that is one.
             // Not where the address was cut at a bracket of its own, or goes on to a title.
             let file = to.split(" \"").next().unwrap_or_default();
+            let file = file
+                .split(" '")
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('>');
             let cut = file.matches('(').count() != file.matches(')').count();
             let link = files.address(file).filter(|_| !web && !cut).unwrap_or(NONE);
             out[from..].iter_mut().for_each(|c| c.2 = Some(link));

@@ -304,6 +304,7 @@ fn a_named_link_opens_its_address_and_nothing_else() {
         - [Makefile](Makefile)\n\
         - [page.tsx](src/app/(auth)/page.tsx)\n\
         - [notes](docs/t.md \"The title\")\n\
+        - [more](<docs/u.md> 'Another') and https://x.com/(g)/?file=docs/no.md\n\
         - /tmp/Bob’s.md and {\"url\":\"https://x.com\",\"file\":\"/tmp/j.md\"}\n\
         - http://localhost:8080/docs/index.html and https://x.com/?file=docs/q.md\n\n\
         | docs/h.md | x |\n|---|---|\n| y | z |";
@@ -328,6 +329,7 @@ fn a_named_link_opens_its_address_and_nothing_else() {
         (at("/Users/me/shop/Makefile"), "Makefile".to_owned()),
         (at("/Users/me/shop/docs/h.md"), "docs/h.md".to_owned()),
         (at("/Users/me/shop/docs/t.md"), "notes".to_owned()),
+        (at("/Users/me/shop/docs/u.md"), "more".to_owned()),
         (at("/tmp/Bob%E2%80%99s.md"), "/tmp/Bob’s.md".to_owned()),
         (at("/tmp/j.md"), "/tmp/j.md".to_owned()),
     ]);

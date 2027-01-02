@@ -67,7 +67,8 @@ fn search(text: &str, cwd: &str) -> Vec<(Range<usize>, String)> {
     let b = text.as_bytes();
     // What stands in a web address is none: `http://localhost:8080/a.html`.
     let in_address = |at: usize| {
-        let ends = |c: char| c.is_whitespace() || "\"'()[]{}<>,".contains(c);
+        // Not at a bracket: an address may have one before its path.
+        let ends = |c: char| c.is_whitespace() || "\"'<>".contains(c);
         let word = text[..at].rsplit(ends).next();
         word.is_some_and(|w| w.contains("://"))
     };
