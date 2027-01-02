@@ -2028,6 +2028,9 @@ pub const PASSED_ON_HEADER: &str = "x-pooltime-passed-on";
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
 pub mod server_capability {
+    /// Keeps copies of the pictures of a list's questions
+    /// (`GET /fleet/v1/lists/{id}/questions/{question}/pictures/{picture}`).
+    pub const QUESTION_PICTURES: &str = "question_pictures";
     /// Keeps the automated tag of sessions ([`SessionInfo::automated`],
     /// `POST /fleet/v1/sessions/{id}/automated`).
     pub const AUTOMATED: &str = "automated";

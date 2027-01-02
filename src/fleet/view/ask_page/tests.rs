@@ -161,6 +161,12 @@ impl Fake {
             .route("/fleet/v1/files/{machine}", get(file))
             .route("/fleet/v1/lists/{id}", get(list))
             .route("/fleet/v1/lists/{id}/questions/{q}/answer", post(answer))
+            .route(
+                "/fleet/v1/lists/{id}/questions/{q}/pictures/{n}",
+                get(async |Path((id, q, n)): Path<(String, String, String)>| {
+                    format!("copy {id} {q} {n}")
+                }),
+            )
             .route("/fleet/v1/dialogs/begun", post(async || ()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1496,6 +1502,92 @@ async fn a_long_plan_is_read_whole_before_its_yes() {
             state == "open"
         );
     }
+}
+
+/// A list's question has its pictures from the server's copy, which outlives the session that drew them.
+#[tokio::test]
+async fn a_lists_question_shows_the_copy_of_a_picture_whose_session_is_gone() {
+    let f = Fake::new();
+    let mut list = a_list(false);
+    list["questions"]["Q7"]["pictures"] = json!([{"path": "/w/shop/a.png", "session": "s-cards"},
+        {"path": "/w/shop/notes.md", "session": "s-cards"}]);
+    *f.list.lock().unwrap() = list;
+    f.snapshot.lock().unwrap()["server_capabilities"] = json!(["question_pictures"]);
+    let t = Tab::list(&f).await;
+    let before = t.now().await["ask"].clone();
+    let shown = async || t.call("shown", json!({"n": 0})).await;
+    assert_eq!(shown().await, (200, json!("copy l1 Q7 1")));
+
+    let cards = f.snapshot.lock().unwrap()["sessions"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    assert_eq!(cards["session_id"], "s-cards");
+    t.later();
+    let after = t.now().await["ask"].clone();
+    assert_eq!(after["version"], before["version"], "{before} {after}");
+    assert_eq!(after["pictures"][0]["caption"], "a.png");
+    assert_eq!(shown().await, (200, json!("copy l1 Q7 1")));
+    // No copy is made of another file, and there is no machine to link it on.
+    assert_eq!(after["pictures"][1]["link"], Value::Null, "{after}");
+    let (status, why) = t.call("shown", json!({"n": 1})).await;
+    assert_eq!((status, why), (404, json!("it is no picture")));
+}
+
+/// A server that keeps no copies has the file asked for, as long as its session is there.
+#[tokio::test]
+async fn a_server_without_copies_is_asked_for_the_file() {
+    let f = Fake::new();
+    let mut list = a_list(false);
+    list["questions"]["Q7"]["pictures"] = json!([{"path": "/w/shop/a.png", "session": "s-cards"}]);
+    *f.list.lock().unwrap() = list;
+    *f.board.lock().unwrap() = json!("the file");
+    let t = Tab::list(&f).await;
+    t.now().await;
+    let got = t.call("shown", json!({"n": 0})).await;
+    assert_eq!(got, (200, json!("the file")));
+}
+
+/// One message for two questions stands once, with the note that one of them has on its pictures.
+#[tokio::test]
+async fn a_message_with_a_note_on_one_question_stands_once() {
+    let f = Fake::new();
+    let note =
+        "The pictures here are those it drew or looked at since your last word: it may have \
+        meant others.";
+    let its = |said: String| json!({"said": said, "shown": []});
+    *f.dialog.lock().unwrap() = json!([one("This?"), one("That?")]);
+    *f.belongs.lock().unwrap() = json!([
+        its("The card is built.".into()),
+        its(format!("{note}\n\nThe card is built."))
+    ]);
+    let t = Tab::dialog(&f).await;
+    let wrote = t.now().await["ask"]["wrote"].as_str().unwrap().to_owned();
+    assert_eq!(wrote, format!("{note}\n\nThe card is built."));
+}
+
+/// "No picture was found" of one question is not said above the pictures of the other.
+#[tokio::test]
+async fn no_picture_found_is_not_said_above_pictures() {
+    let f = Fake::new();
+    let none = "No picture was found that goes with it.";
+    let picture = json!({"label": "After", "target": "/w/shop/after.png", "from": "message"});
+    *f.dialog.lock().unwrap() = json!([one("This?"), one("That?")]);
+    *f.belongs.lock().unwrap() = json!([
+        {"said": format!("{none}\n\nThe card is built."), "shown": []},
+        {"said": "The card is built.", "shown": [picture]}
+    ]);
+    let t = Tab::dialog(&f).await;
+    let wrote = t.now().await["ask"]["wrote"].as_str().unwrap().to_owned();
+    assert_eq!(wrote, "The card is built.");
+    // A note that was all one question had leaves nothing behind.
+    *f.belongs.lock().unwrap() = json!([
+        {"said": none, "shown": []},
+        {"said": "The card is built.", "shown": [picture]}
+    ]);
+    let t = Tab::dialog(&f).await;
+    let wrote = t.now().await["ask"]["wrote"].as_str().unwrap().to_owned();
+    assert_eq!(wrote, "The card is built.");
 }
 
 /// Three questions on the list, all of them open.
