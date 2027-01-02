@@ -80,7 +80,8 @@ can find something:
 - **A pull request's tests run on Macs only when it touches Mac code** (`scripts/ci-needs-macos.sh --pull-request`):
   a Rust file with code for macOS in it, before or after the change (the script searches for it: `target_os`,
   `launchctl`, the Keychain, process lists, `libc::` and the like), or anything it can't judge, such as dependencies,
-  scripts, workflows or a file that isn't Rust. Docs, the phone app and a release's version bump never do.
+  scripts or a file that isn't Rust. Docs, the phone app and a release's version bump never do. A portable call that
+  behaves differently on macOS (a path behind a link, a socket) is not found: `main` shows that.
 - `main` runs everything on Macs after each merge, unless the change can't matter there (docs, the phone app, a
   release's version bump), and a release waits for that. The same rule decides clippy for macOS on a pull request
   too, which runs on Linux.

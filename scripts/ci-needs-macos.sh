@@ -24,11 +24,14 @@
 # no changed file is part of the iPhone app or its build.
 set -eu
 
-# Code for one system, Apple's tools, paths behind links, process lists and calls to the system.
+# Code for one system, Apple's tools and folders, programs that differ there (its rsync is another),
+# process lists and calls to the system. Portable calls that behave differently on macOS, such as
+# resolving a path behind a link or a socket, aren't searched for: they are in too many files.
 MAC='target_os|target_vendor|consts::OS|os::(linux|macos|darwin)|"Darwin"|"macos"'
 MAC="$MAC|launchctl|launchd|LaunchAgents|/usr/bin/security|[Kk]eychain|sandbox-exec|osascript"
 MAC="$MAC|pmset|vm_stat|sw_vers|caffeinate|memory_pressure|codesign|diskutil|plutil|xcrun|xcodebuild"
-MAC="$MAC|/opt/homebrew|Cellar|/private/|/var/folders|/proc/|Command::new\\(\"(ps|lsof)\"\\)"
+MAC="$MAC|/opt/homebrew|Cellar|/private/|/var/folders|/proc/|Library/(Developer|Caches)|TCC|privacy_folder"
+MAC="$MAC|rsync|/bin/ps|Command::new\\(\"(/[a-z/]*/)?(ps|lsof)\"\\)"
 MAC="$MAC|libproc|sysctl|libc::|setsid|process_group|killpg"
 
 # Kotlin with another half on iOS.
@@ -124,6 +127,8 @@ if [ "$mode" = ios ]; then
         while IFS= read -r f; do
             case $f in
             .github/workflows/mobile.yml) answer true ;;
+            # The build puts it into the app's code.
+            src/fleet/view/cc_commands.json) answer true ;;
             apps/mobile/*.gradle.kts | apps/mobile/gradle* | apps/mobile/*/iosMain/* | apps/mobile/*/iosTest/*) answer true ;;
             apps/mobile/androidApp/* | apps/mobile/*/src/androidMain/* | apps/mobile/*/src/androidHostTest/*) ;;
             apps/mobile/*/src/commonMain/*.kt | apps/mobile/*/src/commonTest/*.kt)

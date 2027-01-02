@@ -68,7 +68,7 @@ write() {
     mkdir -p "$(dirname "$1")"
     printf '%s\n' "$2" >>"$1"
 }
-# shellcheck disable=SC2329 # called through try
+# shellcheck disable=SC2317,SC2329 # called through try
 writes() {
     for f in "$@"; do write "$f" "more"; done
 }
@@ -94,6 +94,9 @@ try true "a module that is for macOS" write src/os/gated.rs 'fn more() {}'
 try true "Mac code added" write src/plain.rs 'fn ps() { Command::new("ps"); }'
 echo "fn plain() {}" >src/plain.rs.new
 try true "Mac code taken out" mv src/plain.rs.new src/plain.rs
+try true "a process list by its path" write src/ps.rs 'Command::new("/bin/ps")'
+try true "a program that differs there" write src/copy.rs 'Command::new("rsync")'
+try true "one of Apple's folders" write src/caches.rs 'join("Library/Developer/Xcode")'
 try true "a file with Mac code deleted" git rm -q src/mac.rs
 try true "dependencies" write Cargo.lock 'more'
 try true "a crate's dependencies" write crates/x/Cargo.toml 'more'
@@ -121,6 +124,7 @@ try true "the Xcode project" write apps/mobile/iosApp/project.yml 'more'
 try true "the build" write apps/mobile/core/build.gradle.kts 'more'
 try true "the build of the Android app" write apps/mobile/androidApp/build.gradle.kts 'more'
 try true "versions" write apps/mobile/gradle/libs.versions.toml 'more'
+try true "what the build takes from the server" write src/fleet/view/cc_commands.json '[]'
 try true "its workflow" write .github/workflows/mobile.yml 'more'
 try true "something new in the app" write apps/mobile/new/x 'more'
 try true "shared Kotlin with an iPhone half" write $app/commonMain/kotlin/G.kt 'internal expect fun g()'
