@@ -192,12 +192,16 @@ impl Held {
     /// With a flag that waited already it is one push, which those are owed too.
     pub fn held_back(&mut self, t: Transition, reached: &[String], now: Instant) {
         let (id, what) = (t.session_id.clone(), t.what.clone());
+        let flag = self.items.get(&id).filter(|i| i.transition.flag_alone());
+        let had_flag = flag.map(|i| i.reached.clone()).unwrap_or_default();
         if self.hold(t, now).is_some() {
             return; // full: lost
         }
-        let alone = |i: &&mut Item| i.transition.what == what;
-        if let Some(i) = self.items.get_mut(&id).filter(alone) {
-            i.reached.extend(reached.iter().cloned());
+        if let Some(i) = self.items.get_mut(&id) {
+            // One that got the question is owed more only of a flag it has not heard of.
+            let all = i.transition.what == what;
+            let has = |d: &&String| all || had_flag.contains(*d);
+            i.reached.extend(reached.iter().filter(has).cloned());
         }
     }
 

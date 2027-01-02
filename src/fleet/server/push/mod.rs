@@ -1133,9 +1133,11 @@ pub fn spawn(state: &Arc<FleetState>) {
                         held.news_behind_wait(&t.session_id, now);
                     }
                     if !transitions.is_empty() {
-                        // A newer question takes the place of one that still waits to go.
+                        // A newer question takes the place of one that still waits to go, and
+                        // waits for none of its tries.
                         for t in transitions.iter().filter(|t| t.asks) {
                             held.superseded(&t.session_id);
+                            limiter.retry_now(&t.session_id);
                         }
                         let (tally, later) = deliver(
                             &state.auth,
@@ -5066,7 +5068,7 @@ mod tests {
             let fake = fake::fake_fcm().await;
             let d = tempfile::tempdir().unwrap();
             let every = match by {
-                By::Pause => Duration::from_secs(4),
+                By::Pause => Duration::from_secs(8),
                 _ => Duration::ZERO,
             };
             let state = flag_fleet_every(d.path(), &fake, every).await;
@@ -5082,7 +5084,7 @@ mod tests {
                 }
                 By::Cap => {
                     let mut sender = state.push.sender.as_ref().unwrap().lock().await;
-                    let now = Instant::now() - watch::GLOBAL_WINDOW + Duration::from_secs(3);
+                    let now = Instant::now() - watch::GLOBAL_WINDOW + Duration::from_secs(8);
                     for _ in 0..watch::GLOBAL_CAP {
                         assert!(sender.limiter.allow_catch_up("live-token", now));
                     }
@@ -5105,7 +5107,7 @@ mod tests {
                 let mut sender = state.push.sender.as_ref().unwrap().lock().await;
                 sender.limiter.retry_now("s0");
             }
-            for _ in 0..600 {
+            for _ in 0..2000 {
                 if questions(&fake) > before {
                     break;
                 }
@@ -5122,24 +5124,65 @@ mod tests {
         all.iter().filter(|(e, _)| e == "needs_input").count()
     }
 
-    /// A question that waits to go gives way to the session's next one: one push, once.
+    /// A question that waits to go gives way to the session's next one, also when the session never
+    /// stopped waiting: here one on its board, once its own is answered.
     #[tokio::test]
     async fn a_newer_question_takes_the_place_of_one_held_back() {
+        use crate::fleet::proto::SessionBoard;
         let fake = fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let state = flag_fleet(d.path(), &fake).await;
         fake.refuse(&["live-token"]);
         s0(&state, SessionState::Blocked);
         a_tick().await;
-        s0(&state, SessionState::Working);
-        a_tick().await;
         fake.refuse(&[]);
-        s0(&state, SessionState::Blocked);
-        told(&fake, 1).await;
+        let board = SessionBoard {
+            live: true,
+            waiting: 1,
+            version: "1".into(),
+            ..Default::default()
+        };
+        let on_board = SessionInfo {
+            board: Some(board),
+            ..info("s0", SessionState::Working, "claude-work", "Work")
+        };
+        report(&state, vec![on_board]);
+        fake.wait_for(1).await;
         a_tick().await;
         assert_eq!(questions(&fake), 1, "{:?}", fake.events());
         let sender = state.push.sender.as_ref().unwrap().lock().await;
         assert!(sender.held.is_empty());
+    }
+
+    /// A question that joins a flag still held for one phone does not reach the other one twice.
+    #[tokio::test]
+    async fn a_question_beside_a_held_flag_reaches_each_phone_once() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        let mut r = Reminders::default();
+        let now = Instant::now();
+        fake.refuse(&["other"]);
+        assert_eq!(look(&state, &mut r, now).await.sent, 1, "the flag");
+        {
+            let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+            let Sender {
+                limiter,
+                dispatcher,
+                held,
+                ..
+            } = &mut *sender;
+            let cfg = &state.push.cfg;
+            let asked = [needs("s0")];
+            let (_, later) = deliver(&state.auth, cfg, &asked, 1, limiter, dispatcher).await;
+            for (t, reached) in later {
+                held.held_back(t, &reached, now);
+            }
+        }
+        fake.refuse(&[]);
+        look(&state, &mut r, now + Duration::from_secs(3600)).await;
+        assert_eq!(to(&fake, "live-token").len(), 2, "the flag, the question");
+        assert_eq!(to(&fake, "other").len(), 1, "both in one");
     }
 
     /// A question a reminder reached first is not told of a second time.
