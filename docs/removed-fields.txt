@@ -1,0 +1,2 @@
+# Fields that were taken out of the messages on purpose, or whose type changed, since the newest
+# release: one `example.json path` to a line, as scripts/check-examples.py prints it.

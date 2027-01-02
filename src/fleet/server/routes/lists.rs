@@ -1176,7 +1176,7 @@ mod tests {
                 "6": {"title": "Empty cart", "words": "Say something nice there", "asked_at": T,
                     "passed": begun, "who": on("s1", "Shop: address")},
                 "7": {"title": "Postcode check", "words": "Check the postcode", "asked_at": T,
-                    "closed_at": T + 5, "note": "it is out"},
+                    "closed_at": T + 5, "note": "it is out", "own": "a customer asked for it"},
             }))),
             questions: all(read(json!({
                 "1": {"text": "Which line for the empty cart?", "options": [

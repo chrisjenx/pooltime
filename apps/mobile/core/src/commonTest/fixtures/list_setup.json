@@ -1,0 +1,371 @@
+{
+  "id": "l1",
+  "profile": "claude",
+  "project": "acme/shop",
+  "machine": "mini",
+  "rev": 8,
+  "made_at": 1796073776760,
+  "about": {
+    "title": "shop",
+    "assistant": "a2",
+    "running": "setting_up",
+    "stages": []
+  },
+  "questions": {},
+  "messages": {
+    "M1": {
+      "text": "We release on Fridays",
+      "at": 1796073776760,
+      "source": "pressed",
+      "key": "view:phone:1",
+      "sorted_at": 1796073776760,
+      "read_at": 1796073776760,
+      "left_out": [
+        {
+          "quote": "We release on Fridays",
+          "why": "about the set-up page, which was changed for it"
+        }
+      ],
+      "of_page": true
+    }
+  },
+  "requests": {},
+  "changes": {},
+  "rules": {},
+  "decisions": {},
+  "own_checks": [
+    {
+      "check": "pr-merged",
+      "does": "its pull requests are merged"
+    },
+    {
+      "check": "pr-checks",
+      "does": "all checks of its pull requests are green"
+    },
+    {
+      "check": "issue-closed",
+      "does": "its issues are closed"
+    },
+    {
+      "check": "in-release",
+      "does": "its pull requests are in the newest release"
+    }
+  ],
+  "areas": [
+    {
+      "area": "merge",
+      "name": "Merging",
+      "level": "ask",
+      "since": null,
+      "by": null,
+      "limit": null,
+      "offered": [
+        {
+          "level": "ask",
+          "name": "ask me",
+          "does": "It asks you before every merge.",
+          "brief": "before every merge"
+        },
+        {
+          "level": "some",
+          "name": "ask about some",
+          "does": "It merges fixes once all checks are green, and tells you. Anything else it still asks you about.",
+          "brief": "merges fixes, once all checks are green"
+        },
+        {
+          "level": "all",
+          "name": "don't ask",
+          "does": "It merges everything once all checks are green and another session has reviewed it, and tells you.",
+          "brief": "merges everything, once checked and reviewed"
+        }
+      ],
+      "note": "A fix repairs what is broken and adds or changes nothing else. What the repository itself demands, such as a review by somebody else, always holds."
+    },
+    {
+      "area": "release",
+      "name": "Releases",
+      "level": "ask",
+      "since": null,
+      "by": null,
+      "limit": null,
+      "offered": [
+        {
+          "level": "ask",
+          "name": "ask me",
+          "does": "It asks you before every release.",
+          "brief": "before every release"
+        },
+        {
+          "level": "some",
+          "name": "ask about some",
+          "does": "It releases fixes once all checks are green, and tells you. Anything new it still asks you about.",
+          "brief": "releases fixes, once all checks are green"
+        },
+        {
+          "level": "all",
+          "name": "don't ask",
+          "does": "It makes every release once all checks are green, and tells you.",
+          "brief": "makes every release, once all checks are green"
+        }
+      ],
+      "note": "A fix repairs what is broken and adds or changes nothing else."
+    },
+    {
+      "area": "look",
+      "name": "Visible changes",
+      "level": "ask",
+      "since": null,
+      "by": null,
+      "limit": null,
+      "offered": [
+        {
+          "level": "ask",
+          "name": "ask me",
+          "does": "It shows you pictures first, also for a fix.",
+          "brief": "shows you pictures first, also for a fix"
+        },
+        {
+          "level": "some",
+          "name": "ask about some",
+          "does": "It goes ahead with what matches pictures you approved. Anything else it still shows you first.",
+          "brief": "asks unless it matches approved pictures"
+        },
+        {
+          "level": "all",
+          "name": "don't ask",
+          "does": "It goes ahead, and shows you the pictures afterwards.",
+          "brief": "shows you the pictures afterwards"
+        }
+      ],
+      "note": null
+    },
+    {
+      "area": "start",
+      "name": "Starting work",
+      "level": "ask",
+      "since": null,
+      "by": null,
+      "limit": null,
+      "offered": [
+        {
+          "level": "ask",
+          "name": "ask me",
+          "does": "What it finds waits for you. What you ask for starts at once.",
+          "brief": "what it finds waits for you"
+        },
+        {
+          "level": "some",
+          "name": "ask about some",
+          "does": "It starts fixes it finds. Anything else it finds waits for you.",
+          "brief": "starts fixes it finds"
+        },
+        {
+          "level": "all",
+          "name": "don't ask",
+          "does": "It starts whatever it finds.",
+          "brief": "starts whatever it finds"
+        }
+      ],
+      "note": "A fix repairs what is broken and adds or changes nothing else."
+    },
+    {
+      "area": "cleanup",
+      "name": "Cleaning up",
+      "level": "some",
+      "since": null,
+      "by": null,
+      "limit": null,
+      "offered": [
+        {
+          "level": "ask",
+          "name": "ask me",
+          "does": "It asks you before it removes any session.",
+          "brief": "before it removes any session"
+        },
+        {
+          "level": "some",
+          "name": "ask about some",
+          "does": "It removes its own finished sessions, never yours.",
+          "brief": "removes its own finished sessions"
+        },
+        {
+          "level": "all",
+          "name": "don't ask",
+          "does": "It removes finished sessions, also ones you started.",
+          "brief": "removes finished sessions, also yours"
+        }
+      ],
+      "note": "Removing takes a session off your list, with the copy of the code it made for itself, never your own folder. One with work that isn't pushed stays."
+    },
+    {
+      "area": "money",
+      "name": "Spending money",
+      "level": "ask",
+      "since": null,
+      "by": null,
+      "limit": null,
+      "offered": [
+        {
+          "level": "ask",
+          "name": "ask me",
+          "does": "It asks you before it spends anything beyond your Claude plan.",
+          "brief": "anything beyond your Claude plan"
+        },
+        {
+          "level": "all",
+          "name": "don't ask",
+          "does": "It spends up to the limit you set for 30 days, and tells you.",
+          "brief": "up to the limit you set"
+        }
+      ],
+      "note": null
+    },
+    {
+      "area": "irreversible",
+      "name": "Can't be undone",
+      "level": "ask",
+      "since": null,
+      "by": null,
+      "limit": null,
+      "offered": [
+        {
+          "level": "ask",
+          "name": "ask me",
+          "does": "It asks you before each thing that can't be undone, such as deleting data.",
+          "brief": "before it deletes data or the like"
+        },
+        {
+          "level": "all",
+          "name": "don't ask",
+          "does": "It says first what it will do, and does it a day later unless you say no.",
+          "brief": "says it a day before, and waits for a no"
+        }
+      ],
+      "note": null
+    }
+  ],
+  "counts": {
+    "answer": 0,
+    "close": 0,
+    "stuck": 0,
+    "working": 0,
+    "waiting": 0,
+    "queued": 0
+  },
+  "mark": "7a38905296006c57",
+  "setup": {
+    "state": "ready",
+    "started_at": 1796073776760,
+    "looked": {
+      "at": 1796073776760,
+      "github": true,
+      "issues": 0,
+      "pulls": 0,
+      "sessions": 1
+    },
+    "page": {
+      "how": "your last merge went this way",
+      "stages": [
+        {
+          "name": "building",
+          "group": "moving",
+          "kinds": [
+            "bug"
+          ]
+        },
+        {
+          "name": "merge it",
+          "group": "yours",
+          "area": "merge"
+        },
+        {
+          "name": "merged",
+          "group": "done",
+          "check": "pr-merged"
+        }
+      ],
+      "levels": [
+        {
+          "area": "merge",
+          "name": "Merging",
+          "level": "some",
+          "does": "It merges fixes once all checks are green, and tells you. Anything else it still asks you about.",
+          "why": "you merged #7 as it was",
+          "kept": false,
+          "suggests": {
+            "level": "all",
+            "does": "It merges everything once all checks are green and another session has reviewed it, and tells you."
+          }
+        },
+        {
+          "area": "release",
+          "name": "Releases",
+          "level": "ask",
+          "does": "It asks you before every release.",
+          "why": "",
+          "kept": false
+        },
+        {
+          "area": "look",
+          "name": "Visible changes",
+          "level": "ask",
+          "does": "It shows you pictures first, also for a fix.",
+          "why": "",
+          "kept": false
+        },
+        {
+          "area": "start",
+          "name": "Starting work",
+          "level": "ask",
+          "does": "What it finds waits for you. What you ask for starts at once.",
+          "why": "",
+          "kept": false
+        },
+        {
+          "area": "cleanup",
+          "name": "Cleaning up",
+          "level": "some",
+          "does": "It removes its own finished sessions, never yours.",
+          "why": "",
+          "kept": false
+        },
+        {
+          "area": "money",
+          "name": "Spending money",
+          "level": "ask",
+          "does": "It asks you before it spends anything beyond your Claude plan.",
+          "why": "",
+          "kept": false
+        },
+        {
+          "area": "irreversible",
+          "name": "Can't be undone",
+          "level": "ask",
+          "does": "It asks you before each thing that can't be undone, such as deleting data.",
+          "why": "",
+          "kept": false
+        }
+      ],
+      "from": "3 open issues",
+      "found": [
+        {
+          "title": "Coupon",
+          "words": "A coupon counts once",
+          "link": "https://github.com/acme/shop/issues/7"
+        }
+      ],
+      "sessions": [
+        {
+          "id": "own1",
+          "name": "Shop: own1",
+          "watch": false,
+          "why": "you write in it"
+        }
+      ]
+    }
+  },
+  "runs_on": [],
+  "machines": [],
+  "closed": [],
+  "now": 1796073776760
+}

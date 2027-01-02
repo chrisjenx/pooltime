@@ -1,0 +1,29 @@
+{
+  "entries": [
+    {
+      "offset": 10,
+      "uuid": "u1",
+      "role": "user",
+      "agent_id": "a1",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "t1",
+          "text": "ok",
+          "is_error": true,
+          "images": 1,
+          "agent_id": "a2",
+          "truncated": true
+        }
+      ],
+      "origin": "task-notification",
+      "prompt_source": "typed",
+      "meta": true
+    }
+  ],
+  "before": 10,
+  "after": 20,
+  "more": true,
+  "reset": true,
+  "agent_id": "a1"
+}

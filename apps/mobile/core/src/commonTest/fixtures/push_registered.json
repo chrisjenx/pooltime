@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "prefs": {
+    "needs_input": true,
+    "finished": true,
+    "reminders": true,
+    "reminder_minutes": 15
+  }
+}

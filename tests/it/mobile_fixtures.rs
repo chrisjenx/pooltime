@@ -865,3 +865,157 @@ fn rewind_fixtures() {
     });
     check("rewind_error.json", &pretty(&failed));
 }
+
+/// `v` through the server's type, so that the example is what that type writes.
+fn typed<T: serde::de::DeserializeOwned + Serialize>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+fn written<T: serde::de::DeserializeOwned + Serialize>(name: &str, v: Value) {
+    check(name, &pretty(&typed::<T>(v)));
+}
+
+/// A session and a machine with every field the app reads set, which the other examples, built
+/// as a fleet would have them, leave out.
+#[test]
+fn full_fixtures() {
+    let dialog = json!({"tool_use_id": "t1", "at": T, "questions": [{
+        "question": "Which store?", "header": "Store", "multi_select": true,
+        "options": [{"label": "SQLite", "description": "One file", "preview": "shop.db"}],
+    }]});
+    written::<Snapshot>(
+        "snapshot_full.json",
+        json!({
+            "machines": [{
+                "name": "mini-1", "host": "mini-1.local", "user": "me", "ssh": "me@mini-1.local",
+                "claude_cmd": "claude", "cc_version": "2.1.0", "online": true, "repos": [],
+                "load": {"cores": 10, "custom": 0.5}, "capabilities": [], "location": "local",
+                "resources": {
+                    "cleaned": [{"at": T, "path": "/Users/me/src/app/target", "bytes": 1024, "reason": "merged"}],
+                    "disk_use": [{"name": "Gradle", "bytes": 1024, "trimmed": true}],
+                },
+            }],
+            "sessions": [{
+                "machine": "mini-1", "session_id": "s1", "job_id": "j1", "name": "every field",
+                "other_ids": ["s0"], "cwd": "/Users/me/src/app", "project_dir": "/Users/me/src/app",
+                "project": "example/app", "kind": "background", "state": "blocked",
+                "dialog_hook": "t1", "dialog": "t1", "dialogs": true,
+                "asked": {"text": "Which store?", "more": 1}, "question": dialog,
+                "prompt_hooks": ["p1"], "guessed": true, "dialog_ended": true,
+                "plan": {"id": "t2", "text": "1. Add the store", "cut": true},
+                "needs_you": {"what": "Plug in your iPhone", "source": "agent", "since": T},
+                "with": {"name": "shop", "session": "s2", "pending": true},
+                "ports": [{"port": 3000, "process": "node"}],
+                "moving": {"move_id": "m1", "to": "mini-2", "from": "mini-1", "step": "cloning",
+                    "detail": "cloning 40%", "error": "schedule not restored", "started_at": "2026-12-01T10:00:00Z"},
+                "moved_from": "mini-2",
+                "automated": {"waiting_on": "chat", "kept": "it has work that isn't pushed"},
+                "model_info": {"pending": {"since": T, "error": "the machine is offline"}},
+                "board": {"title": "shop", "waiting": 2, "version": "3", "path": "/Users/me/board.json", "live": true},
+                "alerts_with": {"list": "l1", "session": "s2", "waits": true, "since": T},
+            }],
+            "server_capabilities": ["lists"], "owner_active": true, "start_on": "remote",
+        }),
+    );
+    written::<pooltime::fleet::transcript::TranscriptPage>(
+        "transcript_page_full.json",
+        json!({
+            "before": 10, "after": 20, "more": true, "reset": true, "agent_id": "a1",
+            "entries": [{
+                "offset": 10, "uuid": "u1", "role": "user", "agent_id": "a1", "meta": true,
+                "origin": "task-notification", "prompt_source": "typed",
+                "blocks": [{"type": "tool_result", "tool_use_id": "t1", "text": "ok", "truncated": true,
+                    "is_error": true, "images": 1, "agent_id": "a2"}],
+            }],
+        }),
+    );
+    check(
+        "peek_outcome.json",
+        &pretty(
+            &json!({"machine": "mini-1", "result": typed::<CommandResult>(json!({
+                "ok": true,
+                "peek": {
+                "last": {"id": "u1", "text": "Shall I merge it?", "shown": [{"label": "Today", "target": "/Users/me/src/app/now.png", "from": "message"}]},
+                "last_text": "Shall I merge it?", "question": dialog, "last_user_at": T, "answered_at": T, "asked_at": T,
+                "belongs": [{"said": "Two stores would do.", "shown": [{"label": "New", "target": "https://example.com/new", "from": "dialog"}]}],
+                "plan": {"id": "t2", "text": "1. Add the store", "cut": true},
+                "wrote": {"asks": "Shall I merge it?", "line": "Shall I merge it?", "choices": ["Merge", "Wait"], "rest": "It is green."},
+            },
+            }))}),
+        ),
+    );
+    let prompt: pooltime::fleet::proto::PermissionPrompt = typed(json!({
+        "id": "p1", "digest": "d1", "tool": "Bash", "cwd": "/Users/me/src/app", "agent": "general-purpose",
+        "asked_at": T, "allowable": false, "gap": "cut", "hints": ["blank_run"], "odd_in": ["cwd"],
+        "asked_before": {"times": 1, "allowed_at": T},
+        "input": [{"name": "command", "type": "string", "text": "rm -rf build", "length": 12, "lines": 1,
+            "odd": [{"at": 0, "char": "r"}], "odd_more": true, "odd_name": true, "deletes": [1]}],
+    }));
+    check("prompt_list.json", &pretty(&json!({"prompts": [prompt]})));
+    check("prompt_taken.json", &pretty(&json!({"ok": true})));
+    written::<pooltime::fleet::proto::UploadStatus>(
+        "upload_status.json",
+        json!({"upload_id": "u1", "name": "clip.mp4", "size": 5, "sha256": "0".repeat(64), "mime": "video/mp4",
+            "chunk_size": 4194304, "chunks": 1, "received": [0], "state": "failed",
+            "path": ".pooltime-uploads/clip.mp4", "error": "the disk is full"}),
+    );
+    written::<pooltime::fleet::proto::TunnelGrant>(
+        "tunnel_grant.json",
+        json!({"id": "t1", "expires_in": 30}),
+    );
+    written::<pooltime::fleet::server::moves::MoveRecord>(
+        "move_record.json",
+        json!({"id": "m1", "session_id": "s1", "from": "mini-1", "to": "mini-2", "state": "aborted",
+            "detail": "given up", "error": "the target is offline",
+            "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-01T10:01:00Z"}),
+    );
+    // Answers the routes build by hand.
+    check(
+        "move_started.json",
+        &pretty(&json!({"move_id": "m1", "to": "mini-2"})),
+    );
+    check(
+        "file_list.json",
+        &pretty(&json!({"files": ["src/main.rs"]})),
+    );
+    check("list_changed.json", &pretty(&json!({"rev": 8})));
+    check(
+        "list_turned.json",
+        &pretty(&json!({"rev": 9, "waits": "mini-1 is offline: it is done when it is back"})),
+    );
+    check(
+        "models.json",
+        &pretty(&json!({"data": [{"id": "claude-a", "display_name": "Claude A"}]})),
+    );
+    check(
+        "error_coded.json",
+        &pretty(&json!({"error": "the session no longer asks that", "code": "reply_refused"})),
+    );
+    let app = pooltime::fleet::server::app::AppAnswer {
+        app: Some(pooltime::fleet::server::app::AppRelease {
+            version: "1.71.0".into(),
+            code: 1_071_000,
+            size: 20 << 20,
+            signer: "0".repeat(64),
+        }),
+        preparing: false,
+    };
+    check("app_offer.json", &pretty(&app));
+    check(
+        "join_code_system.json",
+        &pretty(&JoinCode::system(
+            "https://fleet.example.com",
+            "0123456789abcdef0123456789abcdef",
+        )),
+    );
+    let prefs = typed::<pooltime::fleet::server::push::PushPrefs>(json!({}));
+    check(
+        "push_registered.json",
+        &pretty(&json!({"enabled": true, "prefs": prefs})),
+    );
+    let mut rewound: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir().join("rewind_outcome.json")).unwrap())
+            .unwrap();
+    rewound["result"]["rewind"]["prompt_truncated"] = json!(true);
+    check("rewind_outcome_cut.json", &pretty(&rewound));
+}
