@@ -881,7 +881,7 @@ fn written<T: serde::de::DeserializeOwned + Serialize>(name: &str, v: Value) {
 fn full_fixtures() {
     let dialog = json!({"tool_use_id": "t1", "at": T, "questions": [{
         "question": "Which store?", "header": "Store", "multi_select": true,
-        "options": [{"label": "SQLite", "description": "One file"}],
+        "options": [{"label": "SQLite", "description": "One file", "preview": "shop.db"}],
     }]});
     written::<Snapshot>(
         "snapshot_full.json",
@@ -901,7 +901,9 @@ fn full_fixtures() {
                 "project": "example/app", "kind": "background", "state": "blocked",
                 "dialog_hook": "t1", "dialog": "t1", "dialogs": true,
                 "asked": {"text": "Which store?", "more": 1}, "question": dialog,
-                "prompt_hooks": ["p1"], "guessed": true,
+                "prompt_hooks": ["p1"], "guessed": true, "dialog_ended": true,
+                "plan": {"id": "t2", "text": "1. Add the store", "cut": true},
+                "needs_you": {"what": "Plug in your iPhone", "source": "agent", "since": T},
                 "with": {"name": "shop", "session": "s2", "pending": true},
                 "ports": [{"port": 3000, "process": "node"}],
                 "moving": {"move_id": "m1", "to": "mini-2", "from": "mini-1", "step": "cloning",
@@ -932,7 +934,13 @@ fn full_fixtures() {
         &pretty(
             &json!({"machine": "mini-1", "result": typed::<CommandResult>(json!({
                 "ok": true,
-                "peek": {"last": {"id": "u1", "text": "Shall I merge it?"}},
+                "peek": {
+                "last": {"id": "u1", "text": "Shall I merge it?", "shown": [{"label": "Today", "target": "/Users/me/src/app/now.png", "from": "message"}]},
+                "last_text": "Shall I merge it?", "question": dialog, "last_user_at": T, "answered_at": T, "asked_at": T,
+                "belongs": [{"said": "Two stores would do.", "shown": [{"label": "New", "target": "https://example.com/new", "from": "dialog"}]}],
+                "plan": {"id": "t2", "text": "1. Add the store", "cut": true},
+                "wrote": {"asks": "Shall I merge it?", "line": "Shall I merge it?", "choices": ["Merge", "Wait"], "rest": "It is green."},
+            },
             }))}),
         ),
     );

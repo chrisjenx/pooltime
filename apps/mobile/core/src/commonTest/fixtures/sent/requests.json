@@ -392,6 +392,14 @@
     "method": "POST",
     "path": "/sessions/s1/peek",
     "body": {
+      "tools": 1,
+      "shown": true
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/s1/peek",
+    "body": {
       "tools": 1
     }
   },

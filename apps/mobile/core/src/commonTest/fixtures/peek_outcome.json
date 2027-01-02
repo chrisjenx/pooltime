@@ -8,19 +8,71 @@
     "peek": {
       "session_id": "",
       "machine": "",
-      "question": null,
+      "question": {
+        "tool_use_id": "t1",
+        "questions": [
+          {
+            "question": "Which store?",
+            "header": "Store",
+            "multi_select": true,
+            "options": [
+              {
+                "label": "SQLite",
+                "description": "One file",
+                "preview": "shop.db"
+              }
+            ]
+          }
+        ],
+        "at": 1796073776760
+      },
+      "belongs": [
+        {
+          "said": "Two stores would do.",
+          "shown": [
+            {
+              "label": "New",
+              "target": "https://example.com/new",
+              "from": "dialog"
+            }
+          ]
+        }
+      ],
       "said": [],
-      "last_text": null,
+      "last_text": "Shall I merge it?",
       "last": {
         "id": "u1",
-        "text": "Shall I merge it?"
+        "text": "Shall I merge it?",
+        "shown": [
+          {
+            "label": "Today",
+            "target": "/Users/me/src/app/now.png",
+            "from": "message"
+          }
+        ]
       },
       "tools": [],
       "images": [],
-      "last_user_at": null,
+      "last_user_at": 1796073776760,
+      "answered_at": 1796073776760,
+      "asked_at": 1796073776760,
       "attached": false,
       "suggested_reply": null,
-      "transcript": false
+      "transcript": false,
+      "plan": {
+        "id": "t2",
+        "text": "1. Add the store",
+        "cut": true
+      },
+      "wrote": {
+        "asks": "Shall I merge it?",
+        "line": "Shall I merge it?",
+        "choices": [
+          "Merge",
+          "Wait"
+        ],
+        "rest": "It is green."
+      }
     }
   }
 }

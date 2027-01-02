@@ -120,6 +120,7 @@ class RequestsTest {
             { api.reply("s1", "SQLite", sendId = "send-1", dialog = "t1", answers = listOf(DialogAnswer("Which store?", listOf("SQLite"), "the file")), shown = listOf(shown)) },
             { api.reply("s1", "yes", sendId = "send-2", answers = listOf(DialogAnswer("Shall I merge it?", listOf("yes"))), after = After("u1", "Shall I merge it?")) },
             { api.lastMessage("s1") },
+            { api.peek("s1") },
             { api.prompts("s1") },
             { api.answerPrompt("s1", "p1", "d1", allow = false, words = "not that folder") },
             { api.answerPrompt("s1", "p1", "d1", allow = true) },

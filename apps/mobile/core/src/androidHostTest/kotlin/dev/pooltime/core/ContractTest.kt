@@ -85,6 +85,8 @@ class ContractTest {
     private val leftOut = setOf(
         // Put there by the example itself, as a newer agent would.
         "FleetSession.future_field",
+        // Where it was said, which the phone doesn't show.
+        "ShownFile.from",
         // For other views.
         "PushConfig.devices",
         "Resources.reclaimable_bytes",
@@ -106,10 +108,7 @@ class ContractTest {
         "MoveRecord.uploaded_at",
         "Peek.attached",
         "Peek.images",
-        "Peek.last_text",
-        "Peek.last_user_at",
         "Peek.machine",
-        "Peek.question",
         "Peek.said",
         "Peek.session_id",
         "Peek.suggested_reply",
@@ -141,6 +140,11 @@ class ContractTest {
         "Runway.warn_hours",
     )
 
+    /** The app reads these, and the server never sends them: each has an issue, which is to take it out again. */
+    private val notSent = setOf(
+        "NeedsYou.ended", // https://github.com/chrisjenx/pooltime/issues/993
+    )
+
     private val strict = Json(FleetJson) {
         ignoreUnknownKeys = false
         coerceInputValues = false
@@ -165,7 +169,7 @@ class ContractTest {
         for ((name, type) in types) examples[name]?.let { known(type.descriptor, FleetJson.parseToJsonElement(it)) }
         val all = sortedSetOf<String>()
         types.values.forEach { fields(it.descriptor, mutableSetOf(), all) }
-        assertEquals(emptyList(), (all - seen).toList(), "the app reads these, and no example has them")
+        assertEquals(notSent.toList(), (all - seen).toList(), "the app reads these, and no example has them")
         // Whatever the server's answers are decoded to belongs to `types`.
         val decoded = Regex("""decode(?:Quietly)?\(.*?\b(\w+)\.serializer\(\)""")
             .findAll(source("net/FleetApi.kt")).map { it.groupValues[1] }.toSet()

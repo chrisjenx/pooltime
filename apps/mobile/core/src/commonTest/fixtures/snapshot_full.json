@@ -103,6 +103,11 @@
       "prompt_hooks": [
         "p1"
       ],
+      "plan": {
+        "id": "t2",
+        "text": "1. Add the store",
+        "cut": true
+      },
       "board": {
         "title": "shop",
         "waiting": 2,
@@ -111,6 +116,7 @@
         "live": true
       },
       "dialog": "t1",
+      "dialog_ended": true,
       "dialogs": true,
       "asked": {
         "text": "Which store?",
@@ -126,7 +132,8 @@
             "options": [
               {
                 "label": "SQLite",
-                "description": "One file"
+                "description": "One file",
+                "preview": "shop.db"
               }
             ]
           }
@@ -138,6 +145,11 @@
         "name": "shop",
         "session": "s2",
         "pending": true
+      },
+      "needs_you": {
+        "what": "Plug in your iPhone",
+        "source": "agent",
+        "since": 1796073776760
       },
       "alerts_with": {
         "list": "l1",
